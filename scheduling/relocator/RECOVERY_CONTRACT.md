@@ -57,6 +57,8 @@ relocator는 원본의 `metadata.namespace`가 요청 네임스페이스와 다�
 
 ### 자기 펜싱 확인 `devoops/self-fence-verified` (ADR-49, GPU-255, relocator `SELF_FENCE_EVIDENCE=on`일 때만)
 
+relocator는 워커에 닿는지 스스로 확인하지 않는다(GPU-303). 볼 곳(`sourceCluster`+`seenClusters`)마다 이 확인이 맞으면 그 워커의 종료 증거로 쓴다. "워커 API가 살아 있으면 실제 소멸 확인이 먼저"(`self-fence-input.md`)는 주석을 붙이는 복구 컨트롤러가 지킨다.
+
 사이드카 기록은 RR을 만든 뒤에 생기고 spec은 만든 뒤 바꿀 수 없어서, 다른 제어 신호처럼 주석으로 받는다.
 복구 컨트롤러가 펜싱 표 `self_fence_*`를 읽어 확인한 뒤 값(JSON)을 붙인다.
 
@@ -132,7 +134,7 @@ relocator 확인 (하나라도 어긋나면 쓰지 않고 지금처럼 `WaitingF
 
 - 이 루프 시작 때 이미 `WaitingForStop`이고, 관리 Workload가 없고, 종료 마감 전일 때만 쓴다. `Held`를 이 주석으로 풀지 않는다(`Held` 재개는 `devoops/old-run-stop-verified`).
 - 받은 값을 **고치지 않고 그대로** `oldRunStopEvidence`로 쓴다. 컨트롤러 `validate_status`가 주석과 완전 일치·현재 워커 범위를 대조한다.
-- 쓰면 relocator 자체 워커 조회는 하지 않는다. 주석이 없으면 지금처럼 relocator가 워커를 조회한다. 자체 조회는 이 경로를 EKS에서 확인한 뒤 제거한다.
+- relocator는 워커 API로 옛 JobSet·Workload·Pod를 조회하지 않는다(GPU-303). 이 주석, `devoops/old-run-stop-verified`, `devoops/self-fence-verified`(볼 곳마다), 사람 확인 주석이 없으면 `WaitingForStop`으로 기다리다 마감 뒤 `Held`가 된다.
 - 이후 `recovery-stop-recorded` → 재제출 순서는 그대로다.
 - `test_worker_stop_evidence.py`가 컨트롤러 실제 코드(`WorkerStopInput`)로 만든 주석 → relocator status → 컨트롤러 status 검사까지 확인한다.
 
@@ -204,7 +206,20 @@ jobSet:
 
 **RBAC**
 - 복구 컨트롤러 Role `recovery-controller-relocation`: 지금 `create, get` → 주석을 붙이려면 `patch` 추가, status를 지켜보려면 `list`·`watch` 추가.
-- relocator: 변경 없음(RR `status` patch, JobSet get·create·delete 기존 그대로).
+- relocator 관리 클러스터: 변경 없음(RR `status` patch, JobSet get·create·delete 기존 그대로).
+
+**relocator 권한 정리 (GPU-303)**
+
+relocator는 AWS를 쓰지 않고, 워커에는 노드 cordon·taint 용도로만 접속한다. 옛 실행 종료 확인은 복구 컨트롤러가 워커 API로 하고 주석으로 넘긴다(GPU-318).
+
+| 대상 | 변경 | 담당 |
+| --- | --- | --- |
+| relocator Deployment | `aws-auth` 사이드카, `aws-cert` 볼륨, Secret `relocator-aws`, 9911 대기, env `AWS_REGION`·`AWS_EC2_METADATA_SERVICE_ENDPOINT`·`EC2_EVIDENCE` 제거. 이미지 CMD 그대로 실행 | Gitops |
+| IAM | relocator 역할(`ec2:DescribeInstances`·`eks:DescribeCluster`), Access Entry `devoops:relocator`, relocator 인증서 제거 | 인프라 |
+| 워커 RBAC | `relocator-nodes`(nodes get/list/patch) 유지. `relocator-stop-check`(training jobsets get·workloads list·pods list) 제거 | 인프라 |
+| 워커 접속 Secret | `kueue-system/<워커>-relocator-kubeconfig`(SA 토큰) 유지. AWS 인증(exec)을 쓰지 않아야 한다 | 인프라 |
+
+이미지에서 `boto3`를 뺐다(scheduling 이미지는 AWS SDK를 쓰지 않음).
 
 **입장 정책**: 변경 없음. RR 생성·수정은 복구 컨트롤러만, status는 relocator만이라는 기존 두 정책이 제어 주석과 status를 그대로 지킨다.
 

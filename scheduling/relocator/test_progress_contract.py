@@ -43,16 +43,25 @@ def as_request(x):
 @unittest.skipIf(RelocationStatusInput is None, WHY)
 class ControllerAcceptsRelocatorStatus(unittest.TestCase):
     def run_stop(self, x):
+        # 평소 경로: 복구 컨트롤러가 워커 API로 확인한 증거(GPU-318)를 받아 status로 옮긴다 (GPU-303)
         x.co.delete_namespaced_custom_object = mock.Mock()
+        x.st["phase"] = "WaitingForStop"
+        rec = {"schemaVersion": 1, "source": relocator.K.WORKER_STOP_SOURCE, "kind": "automatic",
+               "requestId": x.spec["requestId"], "requestUid": x.rr["metadata"].get("uid"), "jobId": x.job_id(),
+               "generation": x.old_gen(), "toGeneration": x.to_gen(), "namespace": "training",
+               "jobset_name": x.job()[1], "clusters": ["worker1"], "confirmed_at": relocator.kube.now_rfc3339(),
+               "checks": [{"cluster": "worker1", "kind": "automatic", "detail": "worker1에서도 사라짐"}]}
         with elapsed(30), on_worker(None), mock.patch.object(
-                relocator, "gone_on", return_value=(True, "worker1에서도 사라짐")):
+                relocator, "worker_stop_evidence", return_value=(rec, "컨트롤러 워커 종료 확인")):
             relocator.stop_old(x)
         x.st = dict(x.co.status)
         x.rr["status"] = dict(x.co.status)
 
     def projector(self):
+        # 워커 종료 증거 자체의 컨트롤러 검사는 test_worker_stop_evidence.py가 실제 코드로 본다. 여기서는 status 흐름만
         rec = Recorder()
-        return rec, RelocationStatusInput(rec, "training")
+        worker_stop = mock.Mock(validate_status=mock.Mock(return_value=True))
+        return rec, RelocationStatusInput(rec, "training", worker_stop_input=worker_stop)
 
     def test_old_run_stopped_then_new_run_submitted(self):
         co = FakeCO()
@@ -107,9 +116,7 @@ class ControllerAcceptsRelocatorStatus(unittest.TestCase):
         co = FakeCO()
         x = ctx(co, sourceCluster="worker1", isolatedAt="t")
         co.delete_namespaced_custom_object = mock.Mock()
-        with elapsed(30), on_worker(None), \
-                mock.patch.object(relocator, "gone_on", return_value=(False, relocator.Unreachable("끊김"))), \
-                mock.patch.object(relocator, "SELF_FENCE_EVIDENCE", False):
+        with elapsed(30), on_worker(None), mock.patch.object(relocator, "SELF_FENCE_EVIDENCE", False):
             relocator.stop_old(x)
         self.assertNotIn("stoppedAt", x.st)
         self.assertNotIn("recoveryProgress", x.st)

@@ -36,9 +36,9 @@ JobSet 생성도 같은 이름으로 다시 해도 결과가 같아서(409 -> �
 시간 값은 복구 컨트롤러 제한 시간(장애 복구 규약 2절)에 맞춘다:
   옛 실행 종료: 관리 클러스터 옛 Workload가 사라지면 바로 WaitingForStop. 컨트롤러가 이것을 보고 워커 API로 옛
     JobSet·Workload·Pod 소멸을 확인해 devoops/worker-stop-verified를 붙이면 그대로 종료 증거로 쓴다 (GPU-318, 마감 전만).
-    relocator 자체 워커 조회는 이 경로를 EKS에서 확인할 때까지 함께 둔다.
+    relocator는 워커 API를 조회하지 않는다 (GPU-303). 워커 접속은 노드 cordon·taint에만 쓴다.
     spec.stopDeadline(없으면 요청 생성 + 15분) -> 넘으면 Held, 컨트롤러 검증 증거·확인 어노테이션으로만 재개
-    워커 API에 접속이 안 되면 컨트롤러가 확인한 사이드카 자기 펜싱 기록(devoops/self-fence-verified,
+    워커 API가 끊긴 경우는 컨트롤러가 확인한 사이드카 자기 펜싱 기록(devoops/self-fence-verified,
     SELF_FENCE_EVIDENCE)를 종료 증거로 쓴다 (기본 on, 주석은 컨트롤러가 켰을 때만 붙음). EC2·S3·DynamoDB는 직접 조회하지 않는다.
     API는 살아 있는데 옛 객체가 남는 장애(노드그룹 0대 등)는 컨트롤러가 검증한 종료 증거
     (devoops/old-run-stop-verified)를 받으면 Held여도 진행한다. 값은 그대로 status에 옮긴다.
@@ -257,10 +257,6 @@ def isolate(x: Ctx):
     x.save(phase="Executing", isolatedAt=kube.now_rfc3339())
 
 
-class Unreachable(str):
-    """워커 API에 닿지 못해서 확인 못 했다는 이유 (컨트롤러가 준 종료 근거가 필요)"""
-
-
 def old_places(x: Ctx):
     """옛 잡의 복사본이 있을 수 있는 워커 = 입장했던 워커(sourceCluster) + 지명만 됐던 워커(seenClusters)"""
     return sorted({c for c in [x.st.get("sourceCluster"), *(x.st.get("seenClusters") or [])] if c})
@@ -358,57 +354,44 @@ def worker_stop_evidence(x: Ctx):
 
 
 def old_gone_on_worker(x: Ctx, ns, name):
-    """옛 잡의 복사본이 있을 수 있는 모든 워커에서 JobSet·Workload·Pod가 전부 없어졌는지. (멈춤확인, 이유)
-    볼 곳 = 입장했던 워커(sourceCluster) + 지명만 됐던 워커(seenClusters). 하나라도 확인 못 하면 멈췄다고 보지 않는다"""
-    x.stop_evidence = []  # 이번 조회에서 확인한 워커별 근거
+    """relocator 쪽에서 성립하는 옛 실행 종료 근거. (멈춤확인, 이유)
+    relocator는 워커 API를 조회하지 않는다 (GPU-303). 평소 종료 확인은 복구 컨트롤러가 워커 API로 하고
+    devoops/worker-stop-verified로 넘긴다 (stop_old에서 먼저 봄). 여기서는 워커에 보내지기 전이었던 경우와,
+    볼 곳(sourceCluster + seenClusters)마다 컨트롤러가 넘긴 자기 펜싱 확인이 있는 경우만 멈췄다고 본다"""
+    x.stop_evidence = []  # 워커별 근거
     places = old_places(x)
     if not places:
         return True, "워커에 보내지기 전이었음"
     whys = []
     for src in places:
-        gone, why = gone_on(x, src, ns, name)
-        kind = "automatic"
-        if not gone and isinstance(why, Unreachable):
-            # 정보는 복구 컨트롤러에서만 받는다. 없으면 별도 AWS 조회 없이 기다린다.
-            gone, why = self_fence_stop_evidence(x, why, src)
-            kind = "self_fence"
+        wait = f"{src}: 복구 컨트롤러 워커 종료 증거 대기 (relocator는 워커를 조회하지 않음)"
+        gone, why = self_fence_stop_evidence(x, wait, src)
         if not gone:
             return False, why
-        x.stop_evidence.append({"cluster": src, "kind": kind, "detail": str(why)})
+        x.stop_evidence.append({"cluster": src, "kind": "self_fence", "detail": str(why)})
         whys.append(why)
     return True, "; ".join(whys)
 
 
-def gone_on(x: Ctx, src, ns, name, api=None):
-    """워커 src에서 옛 잡이 사라졌는지. 워커에 접속이 안 되면 확인 불가 = 멈췄다고 보지 않는다"""
-    if api is None:
-        api = x.workers.get().get(src)
-    if api is None:
-        return False, Unreachable(f"{src} 접속 정보 없음")
+def gone_on_manager(x: Ctx, ns, name):
+    """관리 클러스터에서 JobSet·Workload·Pod가 사라졌는지. (사라짐, 이유). 워커는 보지 않는다 (GPU-303)"""
+    api = x.mgr
     try:
-        try:
-            kube.kueue(api).get_namespaced_custom_object(K.JOBSET_GROUP, K.JOBSET_VERSION, ns, "jobsets", name,
-                                                         _request_timeout=kube.TIMEOUT)
-            return False, f"{src}에 JobSet 남아 있음"
-        except client.ApiException as e:
-            if e.status != 404:
-                raise
-        wls = kube.kueue(api).list_namespaced_custom_object(K.KUEUE_GROUP, K.KUEUE_VERSION, ns, "workloads",
-                                                            _request_timeout=kube.TIMEOUT)["items"]
-        if any(kube.workload_owner(w) == ("JobSet", name) for w in wls):
-            return False, f"{src}에 Workload 남아 있음"
-        try:
-            pods = client.CoreV1Api(api).list_namespaced_pod(
-                ns, label_selector=f"jobset.sigs.k8s.io/jobset-name={name}", _request_timeout=kube.TIMEOUT).items
-        except client.ApiException as e:
-            if e.status != 403:   # 조회 권한 부족은 종료 증거가 아니다 (체크포인트 규약 8절)
-                raise
-            return False, f"{src} Pod 종료 확인 불가 (조회 권한 없음)"
-        if pods:
-            return False, f"{src}에 Pod {len(pods)}개 남아 있음"
-        return True, f"{src}에서도 사라짐"
-    except Exception as e:  # noqa: BLE001  끊김·타임아웃
-        return False, Unreachable(f"{src} 접속 안 됨 ({type(e).__name__})")
+        kube.kueue(api).get_namespaced_custom_object(K.JOBSET_GROUP, K.JOBSET_VERSION, ns, "jobsets", name,
+                                                     _request_timeout=kube.TIMEOUT)
+        return False, "관리 클러스터에 JobSet 남아 있음"
+    except client.ApiException as e:
+        if e.status != 404:
+            raise
+    wls = kube.kueue(api).list_namespaced_custom_object(K.KUEUE_GROUP, K.KUEUE_VERSION, ns, "workloads",
+                                                        _request_timeout=kube.TIMEOUT)["items"]
+    if any(kube.workload_owner(w) == ("JobSet", name) for w in wls):
+        return False, "관리 클러스터에 Workload 남아 있음"
+    pods = client.CoreV1Api(api).list_namespaced_pod(
+        ns, label_selector=f"jobset.sigs.k8s.io/jobset-name={name}", _request_timeout=kube.TIMEOUT).items
+    if pods:
+        return False, f"관리 클러스터에 Pod {len(pods)}개 남아 있음"
+    return True, "관리 클러스터에서 사라짐"
 
 
 def _epoch(value):
@@ -696,14 +679,10 @@ def withdraw(x: Ctx, ns, name, uid):
 
 
 def cancel_for_observe(x: Ctx):
-    """Withdraw both generations and wait for their Kubernetes resources to disappear."""
+    """옛·새 세대 JobSet을 철회하고 관리 클러스터에서 사라질 때까지 기다린 뒤 Cancelled.
+    워커 사본은 MultiKueue가 지우고, 워커 쪽 종료 확인은 복구 컨트롤러 몫이다 (relocator는 워커를 조회하지 않음, GPU-303)"""
     ns, old_name = x.job()
     new_name = R.jobset_name(x.job_id(), x.to_gen())
-    clusters = set(x.workers.get())
-    clusters.update(c for c in (x.spec.get("sourceCluster"), x.st.get("sourceCluster"),
-                               x.st.get("targetCluster"), *(x.st.get("seenClusters") or [])) if c)
-    registered = x.co.list_cluster_custom_object(K.KUEUE_GROUP, K.KUEUE_VERSION, "multikueueclusters")
-    clusters.update(item["metadata"]["name"] for item in registered["items"])
     for name, generation in ((old_name, x.old_gen()), (new_name, x.to_gen())):
         try:
             job = x.co.get_namespaced_custom_object(K.JOBSET_GROUP, K.JOBSET_VERSION, ns, "jobsets", name)
@@ -721,13 +700,12 @@ def cancel_for_observe(x: Ctx):
             x.save(message=f"Observe 취소: {ns}/{name} 소유권 또는 삭제 확인 대기")
             return
     for name in (old_name, new_name):
-        checks = [("manager", x.mgr), *((cluster, None) for cluster in sorted(clusters))]
-        for cluster, api in checks:
-            gone, why = gone_on(x, cluster, ns, name, api=api)
-            if not gone:
-                x.save(message=f"Observe 취소: {name} 종료 확인 대기 ({why})")
-                return
-    x.save(phase="Cancelled", cancelledAt=kube.now_rfc3339(), message="Observe 전환: 옛·새 실행 종료 확인")
+        gone, why = gone_on_manager(x, ns, name)
+        if not gone:
+            x.save(message=f"Observe 취소: {name} 종료 확인 대기 ({why})")
+            return
+    x.save(phase="Cancelled", cancelledAt=kube.now_rfc3339(),
+           message="Observe 전환: 옛·새 JobSet 철회, 관리 클러스터에서 사라짐 확인 (워커 쪽 확인은 복구 컨트롤러)")
 
 
 def cancel(x: Ctx):
