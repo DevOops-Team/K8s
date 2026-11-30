@@ -51,6 +51,10 @@ ANN_SELF_FENCE = "devoops/self-fence-verified"
 # 펜싱 표에 고정한 증거 (GPU-304). 워커에 옛 객체가 남아 있거나 Held여도 relocator는 이것을 종료 증거로 쓰고,
 # 값을 그대로 status.recoveryProgress.oldRunStopEvidence에 옮긴다 (컨트롤러가 완전 일치를 대조, GPU-297)
 ANN_STOP_VERIFIED = "devoops/old-run-stop-verified"
+# 값 = JSON(정규화). 평소 경로: 컨트롤러가 워커 API로 옛 JobSet·Workload·Pod 소멸을 확인한 증거 (GPU-318).
+# relocator는 WaitingForStop·마감 전에만, 현재 RR·세대·워커 합집합과 맞을 때 그대로 oldRunStopEvidence에 옮긴다
+ANN_WORKER_STOP = "devoops/worker-stop-verified"
+WORKER_STOP_SOURCE = "recovery-controller-worker-api"
 
 # --- 펜싱 / 노드
 LABEL_FENCED = "devoops/fenced"              # MultiKueueCluster에 "true" -> 새 잡 안 보냄

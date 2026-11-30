@@ -14,13 +14,15 @@ CANCEL_ANNOTATION = 'devoops/recovery-cancel'
 
 
 class RelocationClient:
-    def __init__(self, namespace, transport=None, inputs=None, status_input=None, self_fence_input=None, verified_stop_input=None):
+    def __init__(self, namespace, transport=None, inputs=None, status_input=None, self_fence_input=None,
+                 verified_stop_input=None, worker_stop_input=None):
         self.namespace = namespace
         self.transport = transport or self._request
         self.inputs = inputs
         self.status_input = status_input
         self.self_fence_input = self_fence_input
         self.verified_stop_input = verified_stop_input
+        self.worker_stop_input = worker_stop_input
 
     def _request(self, method, path, document=None):
         token = (SERVICE_ACCOUNT / 'token').read_text().strip()
@@ -141,6 +143,12 @@ class RelocationClient:
                 annotations = existing.get('metadata', {}).get('annotations') or {}
                 if annotations.get(CANCEL_ANNOTATION) or existing.get('status', {}).get('phase') in ('Cancelled', 'Duplicate'):
                     return
+        if self.worker_stop_input:
+            from integrations.worker_stop import ANNOTATION
+            value = self.worker_stop_input(event, existing)
+            if value and self._annotate(path, existing, ANNOTATION, value):
+                # Relocator will publish the result on its next poll. Do not project older status.
+                return
         if (self.status_input(event, existing)
                 and existing.get('status', {}).get('phase') not in ('Cancelled', 'Duplicate')
                 and not annotations.get(CANCEL_ANNOTATION)):
