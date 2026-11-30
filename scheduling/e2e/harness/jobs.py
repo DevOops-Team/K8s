@@ -45,6 +45,7 @@ def jobset_body(job_id, gpus, queue, duration, annotations=None):
             "network": {"enableDNSHostnames": True, "subdomain": name},
             "replicatedJobs": [{"name": "workers", "replicas": 1, "template": {"spec": {
                 "completionMode": "Indexed", "parallelism": gpus, "completions": gpus, "backoffLimit": 0,
+                "podReplacementPolicy": "Failed",
                 "template": {
                     "metadata": {"labels": labels,
                                  "annotations": {"pod-complete.stage.kwok.x-k8s.io/delay": _duration(duration)}},

@@ -212,6 +212,7 @@ class KindSubmitter:
                        "network": {"enableDNSHostnames": True, "subdomain": name},
                        "replicatedJobs": [{"name": "workers", "replicas": 1, "template": {"spec": {
                            "completionMode": "Indexed", "parallelism": gpus, "completions": gpus, "backoffLimit": 0,
+                           "podReplacementPolicy": "Failed",   # 자기 펜싱 증거 조건: 옛 Pod가 끝나기 전 대체 Pod 금지
                            "template": {
                                "metadata": {"labels": {"devoops/job-id": job_id, "devoops/generation": "1"},
                                             "annotations": {"pod-complete.stage.kwok.x-k8s.io/delay": dur}},
