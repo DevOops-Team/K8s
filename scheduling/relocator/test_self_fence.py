@@ -115,7 +115,7 @@ class Judge(unittest.TestCase):
 
 class StopPath(unittest.TestCase):
     """old_gone_on_worker: 워커를 조회하지 않고, 볼 곳마다 컨트롤러가 준 자기 펜싱 확인만 쓴다 (GPU-303).
-    워커 API가 살아 있으면 실제 소멸 확인이 먼저라는 규칙은 확인 주석을 붙이는 컨트롤러가 지킨다."""
+    기록이 완전하면 워커 API 도달 여부와 상관없이 종료 증거로 쓴다."""
 
     def gone(self, sf_ok, **st):
         sf_calls = []

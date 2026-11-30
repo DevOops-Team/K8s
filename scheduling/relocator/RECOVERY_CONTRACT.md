@@ -57,7 +57,7 @@ relocator는 원본의 `metadata.namespace`가 요청 네임스페이스와 다�
 
 ### 자기 펜싱 확인 `devoops/self-fence-verified` (ADR-49, GPU-255, relocator `SELF_FENCE_EVIDENCE=on`일 때만)
 
-relocator는 워커에 닿는지 스스로 확인하지 않는다(GPU-303). 볼 곳(`sourceCluster`+`seenClusters`)마다 이 확인이 맞으면 그 워커의 종료 증거로 쓴다. "워커 API가 살아 있으면 실제 소멸 확인이 먼저"(`self-fence-input.md`)는 주석을 붙이는 복구 컨트롤러가 지킨다.
+relocator는 워커에 닿는지 스스로 확인하지 않는다(GPU-303). 볼 곳(`sourceCluster`+`seenClusters`)마다 이 확인이 맞으면 그 워커의 종료 증거로 쓴다. 자기 펜싱 기록이 완전하면 워커 API 도달 여부와 상관없이 종료 증거로 쓴다(이중 실행 방지에 필요한 것은 학습 프로세스 종료이고, jobspec이 같은 번호 Pod 재생성을 막는다). 기록 자체의 정확성은 컨트롤러 `self_fence_input.producer_contract_confirmed`가 생산자 시험 통과 뒤에만 켜서 보장한다.
 
 사이드카 기록은 RR을 만든 뒤에 생기고 spec은 만든 뒤 바꿀 수 없어서, 다른 제어 신호처럼 주석으로 받는다.
 복구 컨트롤러가 펜싱 표 `self_fence_*`를 읽어 확인한 뒤 값(JSON)을 붙인다.
