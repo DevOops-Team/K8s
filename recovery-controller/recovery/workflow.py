@@ -327,7 +327,7 @@ class Workflow:
                                    action='HOLD', reason=reason)
         if verdict != 'ready':
             return self.store.save(rid, state='RESUMING', stage='RESUMING', reason=reason)
-        return self.store.save(rid, state='RECOVERED', stage='COMPLETED', action=action,
+        return self.store.save(rid, state='RECOVERED', stage='COMPLETED', action=action, reason=reason,
                                generation=generation, target_cluster=target, active_nodes=placement['active_nodes'],
                                evidence_jobset_uid=fencing['new_jobset_uid'],
                                evidence_progress_id=placement['progress']['event_id'],
