@@ -35,7 +35,7 @@ JobSet 생성도 같은 이름으로 다시 해도 결과가 같아서(409 -> �
 시간 값은 복구 컨트롤러 제한 시간(장애 복구 규약 2절)에 맞춘다:
   옛 실행 종료: spec.stopDeadline(없으면 요청 생성 + 15분) -> 넘으면 Held, 컨트롤러 검증 증거·확인 어노테이션으로만 재개
     워커 API에 접속이 안 되면 컨트롤러가 확인한 사이드카 자기 펜싱 기록(devoops/self-fence-verified,
-    SELF_FENCE_EVIDENCE)를 종료 증거로 쓴다 (기본 off). EC2·S3·DynamoDB는 직접 조회하지 않는다.
+    SELF_FENCE_EVIDENCE)를 종료 증거로 쓴다 (기본 on, 주석은 컨트롤러가 켰을 때만 붙음). EC2·S3·DynamoDB는 직접 조회하지 않는다.
     API는 살아 있는데 옛 객체가 남는 장애(노드그룹 0대 등)는 컨트롤러가 검증한 종료 증거
     (devoops/old-run-stop-verified)를 받으면 Held여도 진행한다. 값은 그대로 status에 옮긴다.
   입장 15분 (ADMIT_TIMEOUT_SECONDS)     -> 넘으면 AdmitDelayed, 실패로 끝내지 않음
@@ -66,7 +66,7 @@ STOP_HOLD_SECONDS = int(os.getenv("STOP_HOLD_SECONDS", "900"))
 # 복구 성공·실패 판단은 복구 컨트롤러 몫 (복원·학습 진행 확인 30분 뒤 HOLD)
 ADMIT_TIMEOUT_SECONDS = int(os.getenv("ADMIT_TIMEOUT_SECONDS", "900"))
 # 워커 API에 닿지 않을 때 컨트롤러가 넘긴 자기 펜싱 확인(ADR-49)을 그 워커의 종료 증거로 쓸지 (GPU-255). 시험 통과 전 off
-SELF_FENCE_EVIDENCE = os.getenv("SELF_FENCE_EVIDENCE", "off").strip().lower() == "on"
+SELF_FENCE_EVIDENCE = os.getenv("SELF_FENCE_EVIDENCE", "on").strip().lower() == "on"
 # EKS마다 따로 만든 relocator SA 토큰 kubeconfig (노드 권한을 MultiKueue와 나눔). 없으면 MultiKueue Secret
 OWN_SECRET = os.getenv("RELOCATOR_KUBECONFIG_SECRET", "{name}-relocator-kubeconfig")
 

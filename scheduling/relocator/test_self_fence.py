@@ -58,8 +58,10 @@ class Judge(unittest.TestCase):
         self.assertIn("Pod 0~1 전원 종료", why)
         self.assertIn("eks-a 접속 안 됨", why)
 
-    def test_off_by_default(self):
-        self.assertFalse(relocator.SELF_FENCE_EVIDENCE)
+    def test_on_by_default(self):
+        self.assertTrue(relocator.SELF_FENCE_EVIDENCE)
+
+    def test_off_ignores_annotation(self):
         self.assertEqual(judge(on=False), (False, WHY))
 
     def test_missing_or_broken_annotation(self):
@@ -155,3 +157,22 @@ class StopPath(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SubmitterJobspecTest(unittest.TestCase):
+    """잡 투입기 kind 모드가 만든 JobSet이 자기 펜싱 jobspec 검사를 통과하는지 (GPU-279)"""
+
+    def test_kind_submitter_jobset_passes_no_recreate_pods(self):
+        import importlib.util
+        from pathlib import Path
+        path = Path(__file__).resolve().parents[1] / "submitter" / "submit.py"
+        spec = importlib.util.spec_from_file_location("submitter_submit", path)
+        submit = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(submit)
+        kind = submit.KindSubmitter.__new__(submit.KindSubmitter)
+        kind.client, kind.co, kind.core = mock.Mock(), mock.Mock(), mock.Mock()
+        for gpus in (1, 2, 4):
+            with self.subTest(gpus=gpus):
+                kind(1, {"gpus": gpus, "steps": 100, "strategy": "fsdp", "duration": 60}, "t", "exp-1")
+                js = kind.co.create_namespaced_custom_object.call_args.args[-1]
+                self.assertEqual(relocator.no_recreate_pods(js), (gpus, ""))
