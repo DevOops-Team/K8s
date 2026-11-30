@@ -3,6 +3,7 @@ import threading
 import time
 from datetime import datetime
 from decimal import Decimal
+from recovery.evidence import whole
 
 
 
@@ -13,15 +14,16 @@ class HeartbeatMetrics:
         self.clock = clock
         self.lock = threading.Lock()
         self.rows = {}
+        self.attempts = {}
         self.success = 0
         self.errors = 0
         self.invalid = 0
         self.last_success = 0
 
     def refresh(self, table):
-        rows, invalid = {}, 0
+        rows, attempts, invalid = {}, {}, 0
         args = dict(ConsistentRead=True,
-                    ProjectionExpression='job_id, generation, heartbeat_at')
+                    ProjectionExpression='job_id, generation, heartbeat_at, recovery_attempts_total, retry_count')
         try:
             while True:
                 page = table.scan(**args)
@@ -51,7 +53,7 @@ class HeartbeatMetrics:
             self.failed()
             return False
         with self.lock:
-            self.rows, self.invalid, self.success = rows, invalid, 1
+            self.rows, self.attempts, self.invalid, self.success = rows, attempts, invalid, 1
             self.last_success = self.clock()
         return True
 
@@ -64,6 +66,7 @@ class HeartbeatMetrics:
         from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
         with self.lock:
             rows = dict(self.rows)
+            attempts = dict(self.attempts)
             success, errors, invalid = self.success, self.errors, self.invalid
             last = self.last_success
         now = self.clock()
@@ -75,6 +78,13 @@ class HeartbeatMetrics:
             for labels, stamp in sorted(rows.items()):
                 age.add_metric(list(labels), max(0, now - stamp))
         yield age
+        recovery = CounterMetricFamily('recovery_attempts_total',
+                                       'Durable automatic recovery attempts by job',
+                                       labels=['job_id'])
+        if fresh:
+            for job, count in sorted(attempts.items()):
+                recovery.add_metric([job], count)
+        yield recovery
         yield GaugeMetricFamily('recovery_fencing_heartbeat_scrape_success',
                                 'Latest fencing read succeeded and snapshot is fresh', value=int(bool(fresh)))
         yield CounterMetricFamily('recovery_fencing_heartbeat_read_errors',

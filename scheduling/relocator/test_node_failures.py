@@ -34,8 +34,7 @@ class NodeIsolation(unittest.TestCase):
         self.assertNotIn("stoppedAt", x.st)
         self.assertNotIn("recoveryProgress", x.st)
         # Missing Node objects do not authorize a new generation while old Pods remain.
-        with elapsed(121), on_worker(None), mock.patch.object(
-                relocator, "gone_on", return_value=(False, "old Pods still Terminating")):
+        with elapsed(121), on_worker(None):
             relocator.stop_old(x)
         self.assertEqual(x.st["phase"], "WaitingForStop")
         self.assertEqual(x.co.created, [])
@@ -131,7 +130,8 @@ class StopBarrier(unittest.TestCase):
                 self.assertNotIn("stoppedAt", x.st)
                 self.assertEqual(x.co.created, [])
 
-    def test_zero_nodes_does_not_override_remaining_jobset_or_workload(self):
+    def test_zero_nodes_does_not_override_missing_controller_evidence(self):
+        # 워커에 JobSet·Workload가 남았는지는 relocator가 보지 않는다 (GPU-303). 컨트롤러 증거 없이는 기다린다
         for resource in ("jobsets", "workloads"):
             with self.subTest(resource=resource):
                 remote = mock.Mock()
@@ -144,8 +144,9 @@ class StopBarrier(unittest.TestCase):
                 with elapsed(121), on_worker(None), mock.patch.object(relocator.kube, "kueue", return_value=remote):
                     relocator.stop_old(x)
                 self.assertEqual(x.st["phase"], "WaitingForStop")
-                self.assertIn("남아 있음", x.st["message"])
+                self.assertIn("relocator는 워커를 조회하지 않음", x.st["message"])
                 self.assertEqual(x.co.created, [])
+                x.workers.get.assert_not_called()
 
     def test_startup_and_unreachable_worker_never_import_aws_even_with_legacy_env(self):
         class EndLoop(Exception):

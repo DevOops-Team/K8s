@@ -64,8 +64,14 @@ def submitted_original(envelope):
         raise ValueError('gpus must be 1..4')
     if payload.get('jobset_name') != f'job-{job_id}-g{generation:04d}':
         raise ValueError('jobset_name must match job_id and generation')
-    return dict(job_id=job_id, jobset_uri=uri, jobset_sha256=digest, gpu_count=gpus,
-                event_id=envelope['event_id'])
+    fields = dict(job_id=job_id, jobset_uri=uri, jobset_sha256=digest, gpu_count=gpus,
+                  event_id=envelope['event_id'])
+    if 'checkpoint_every_steps' in payload:
+        interval = payload['checkpoint_every_steps']
+        if type(interval) is not int or interval < 1:
+            raise ValueError('checkpoint_every_steps must be a positive integer')
+        fields['checkpoint_every_steps'] = interval
+    return fields
 
 
 def actual_placement(envelope):
