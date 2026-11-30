@@ -74,8 +74,14 @@ class RelocationClient:
         document = {'apiVersion': 'scheduling.devoops.site/v1alpha1',
                     'kind': 'RelocationRequest',
                     'metadata': {'name': name, 'namespace': self.namespace}, 'spec': spec}
+        from runtime.tracing import traceparent
+        annotations = {}
         if old_placement is not None:
-            document['metadata']['annotations'] = {'devoops/recovery-old-placement': old_placement}
+            annotations['devoops/recovery-old-placement'] = old_placement
+        if parent := traceparent(event.get('traceparent')):
+            annotations['devoops/traceparent'] = parent
+        if annotations:
+            document['metadata']['annotations'] = annotations
         try:
             self.transport('POST', path, document)
         except urllib.error.HTTPError as exc:
