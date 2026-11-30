@@ -471,3 +471,10 @@ job.failed 자체가 오지 않는 모든 네트워크 장애를 감지한다고
 `RecoveryBlocked`가 발생하면 펜싱 세대를 되돌리지 않고 HOLD로 남긴다.
 RR 생성 후 추가 장애는 이 RR의 spec을 변경하지 않으며 별도 후속 처리가 필요하다.
 
+
+자동 복구 횟수는 현재 복구 세대가 완료 처리된 후, 그 세대의 승인 체크포인트가
+`recovery_resume_step + checkpoint_every_steps` 이상일 때 세대당 한 번 초기화한다.
+`checkpoint_every_steps`는 Backend `job.submitted` payload의 선택적 양의 정수다.
+입력이 없는 작업에는 기존 제한을 유지한다. 분류기의 step 지표나 이전 세대 승인은
+사용하지 않는다. 컨트롤러가 완료 작업을 주기적으로 점검하고 다음 복구 판단 전에도
+조건을 확인한다. `recovery_attempts_total{job_id}`에는 초기화와 독립적인 누적값을 노출한다.
