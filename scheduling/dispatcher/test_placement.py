@@ -52,6 +52,20 @@ class Choose(unittest.TestCase):
         self.assertEqual(choose(4, cs, recovery=True), "worker1")
         self.assertIsNone(choose(4, cs))
 
+    def test_recovery_tie_prefers_free_spare(self):
+        # 남는 쿼터가 같으면(둘 다 4-3=1) 예비가 빈 곳. 이름순이면 worker1이지만 worker2로 간다
+        cs = [c("worker1", 4, 4), c("worker2", 4, 3, spare_free=1)]
+        self.assertEqual(choose(3, cs, recovery=True), "worker2")
+
+    def test_recovery_binpack_beats_spare(self):
+        # 3장 복구 잡: worker1은 예비가 비었지만 넣고 나서 2 남음, worker2는 0 남음 -> 빈 패킹이 먼저
+        cs = [c("worker1", 4, 4, recovery_free=1, spare_free=1), c("worker2", 3, 3)]
+        self.assertEqual(choose(3, cs, recovery=True), "worker2")
+
+    def test_training_ignores_spare_tie(self):
+        cs = [c("worker1", 4, 4), c("worker2", 4, 4, spare_free=1)]
+        self.assertEqual(choose(3, cs), "worker1")
+
 
 class Place(unittest.TestCase):
     def test_recovery_takes_own_quota_and_spare_first(self):
