@@ -147,7 +147,7 @@ class Resubmit(unittest.TestCase):
 
 
 class PinNodes(unittest.TestCase):
-    """restartInPlace는 복구 컨트롤러가 spec으로 준 노드·클러스터에만 고정한다. relocator는 조회하지 않는다 (GPU-280)"""
+    """restartInPlace는 복구 컨트롤러가 spec으로 준 노드·클러스터를 우선한다(GPU-312). relocator는 조회하지 않는다 (GPU-280)"""
 
     @staticmethod
     def orig(pods=2):
@@ -162,19 +162,27 @@ class PinNodes(unittest.TestCase):
         with mock.patch.object(relocator.client, "CoreV1Api", side_effect=AssertionError("워커 조회 금지")):
             new = relocator.build_new(x)
         spec = new["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]["spec"]
-        terms = ((((spec.get("affinity") or {}).get("nodeAffinity") or {}).get(
-            "requiredDuringSchedulingIgnoredDuringExecution") or {}).get("nodeSelectorTerms") or [])
-        pins = [e["values"] for t in terms for e in t["matchExpressions"] if e["key"] == R.HOSTNAME]
+        node = (spec.get("affinity") or {}).get("nodeAffinity") or {}
+        self.assertNotIn("requiredDuringSchedulingIgnoredDuringExecution", node)   # 고정 없음 (GPU-312)
+        pins = [e["values"] for t in node.get("preferredDuringSchedulingIgnoredDuringExecution") or []
+                for e in t["preference"]["matchExpressions"] if e["key"] == R.HOSTNAME]
         return new["metadata"]["annotations"], pins, x.st["pinnedNodes"]
 
     NODES = [{"name": "node-2", "instanceId": "i-2"}, {"name": "node-1"}]
 
-    def test_pinned_to_spec_nodes_and_cluster(self):
+    def test_prefers_spec_nodes_and_cluster(self):
         ann, pins, recorded = self.build(nodes=self.NODES, sourceCluster="eks-b")
         self.assertEqual(pins, [["node-1", "node-2"]])
         self.assertEqual(recorded, ["node-1", "node-2"])
-        self.assertEqual(ann[K.ANN_TARGET], "eks-b")   # status.sourceCluster(worker1)가 아니라 spec 값
-        self.assertNotIn(K.ANN_PREFERRED, ann)
+        # 원래 클러스터는 우선 힌트. 고정(target-cluster)이 아니라 디스패처가 다른 클러스터도 고를 수 있다
+        self.assertNotIn(K.ANN_TARGET, ann)
+        self.assertEqual(ann[K.ANN_PREFERRED], "eks-b")   # status.sourceCluster(worker1)가 아니라 spec 값
+
+    def test_fewer_nodes_than_pods_is_allowed(self):
+        """옛 노드가 Pod보다 적어도 남는 Pod는 예비·학습 노드로 가면 된다 (GPU-312)"""
+        ann, pins, recorded = self.build(pods=2, nodes=[{"name": "node-1"}], sourceCluster="eks-a")
+        self.assertEqual((pins, recorded), ([["node-1"]], ["node-1"]))
+        self.assertEqual(ann[K.ANN_PREFERRED], "eks-a")
 
     def test_no_spec_nodes_keeps_old_behavior(self):
         ann, pins, recorded = self.build()
@@ -185,7 +193,6 @@ class PinNodes(unittest.TestCase):
     def test_unrunnable_spec_fails(self):
         cases = {
             "no cluster": dict(nodes=self.NODES, sourceCluster=None),
-            "too few": dict(nodes=[{"name": "node-1"}], sourceCluster="eks-a"),
             "no name": dict(nodes=[{"name": "node-1"}, {"instanceId": "i-2"}], sourceCluster="eks-a"),
             "duplicate": dict(nodes=[{"name": "node-1"}, {"name": "node-1"}], sourceCluster="eks-a"),
         }
@@ -202,7 +209,8 @@ class PinNodes(unittest.TestCase):
 
     def test_accept_rejects_before_touching_old_job(self):
         x = ctx(FakeCO(), action="restartInPlace",
-                spec={"jobSet": self.orig(2), "nodes": [{"name": "node-1"}], "sourceCluster": "eks-a"})
+                spec={"jobSet": self.orig(2), "nodes": [{"name": "node-1"}, {"name": "node-1"}],
+                      "sourceCluster": "eks-a"})
         with mock.patch.object(relocator.kube, "workload_for_jobset",
                                side_effect=AssertionError("거부할 요청은 Workload도 안 봄")):
             with self.assertRaises(PermissionError):

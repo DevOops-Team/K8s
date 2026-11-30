@@ -1,17 +1,23 @@
 # 스케줄링 컨트롤러 2개 (최소 기능)
 
 `restartInPlace`(Pod만 죽은 경우)는 제자리 재시작이다. 복구 컨트롤러가 RR `spec.sourceCluster`·`spec.nodes`로 옛 세대 노드를
-주면, 재제출본은 `kubernetes.io/hostname` required nodeAffinity와 `target-cluster`로 그 노드에만 뜬다(1·2에서 돌던 잡은 1·2로만).
-relocator는 노드·클러스터를 조회하거나 판단하지 않는다. 노드가 Pod 수보다 적은 등 실행할 수 없으면 접수 단계에서 `Failed`.
-`spec.nodes`가 없으면(노드 소실·NotReady) 노드를 고정하지 않고 아래 `moveToSpare`처럼 원래 EKS 우선이다. 고정한 노드는 `status.pinnedNodes`.
+주면, 재제출본은 그 노드를 먼저 쓴다. 고정이 아니라 우선이다(GPU-312): `kubernetes.io/hostname` preferred nodeAffinity(가중치 100)와
+`recovery-source-cluster`(원래 클러스터 우선 힌트)를 넣고, `target-cluster`는 넣지 않는다.
+옛 노드를 다른 잡이 먼저 차지했으면 예비 노드, 그다음 같은 클러스터 학습 노드로 가고, 원래 클러스터에 자리가 없으면
+디스패처가 다른 클러스터를 고른다. 옛 JobSet은 Pod 하나만 죽어도 Failed가 돼 쿼터가 풀리므로, 재제출 전에 대기 학습 잡이
+옛 노드를 가져갈 수 있다. 고정이면 그때 복구 잡이 영영 Pending이었다.
+relocator는 노드·클러스터를 조회하거나 판단하지 않는다. `sourceCluster` 없음, 노드 name 없음·중복이면 접수 단계에서 `Failed`.
+노드 수가 Pod 수보다 적어도 된다(남는 Pod는 예비·학습 노드로). 선호한 옛 노드는 `status.pinnedNodes`에 남는다.
+`spec.nodes`가 없으면(노드 소실·NotReady) 옛 노드 선호 없이 아래 `moveToSpare`처럼 원래 EKS 우선이다.
+preferred는 점수라 다른 스케줄러 점수와 합쳐진다. 순서가 뒤집힐 가능성은 낮지만 0은 아니다.
 
 두 action의 차이는 고장 노드 격리 여부 하나다. `restartInPlace` = 같은 클러스터에서 새 세대로 다시 시작(격리 없음),
 `moveToSpare` = 고장 노드를 격리하고 다시 시작(이름과 달리 꼭 예비 노드로 가지는 않음). 어느 action이 오는지와
 `spec.nodes`를 보낼지는 복구 컨트롤러가 정한다(Pod 장애는 nodes 있음, 노드 장애는 없음).
 
-모든 복구 재제출본은 예비 노드 toleration을 가진다. 노드 고정이 없으면 예비 노드 선호
-(`preferred nodeAffinity devoops/spare In [true]`, weight 100)도 넣어 예비를 먼저 쓰고, 예비가 모자라면 학습 노드로 간다.
-예비는 복구 잡만 쓸 수 있으므로, 복구가 예비를 먼저 써야 학습 노드가 학습 잡 몫으로 남는다. 노드 고정이 있으면 선호를 넣지 않는다(GPU-306).
+모든 복구 재제출본은 예비 노드 toleration과 예비 노드 선호(`preferred nodeAffinity devoops/spare In [true]`, 가중치 50)를 가진다.
+예비를 먼저 쓰고, 예비가 모자라면 학습 노드로 간다. 예비는 복구 잡만 쓸 수 있으므로, 복구가 예비를 먼저 써야 학습 노드가
+학습 잡 몫으로 남는다(GPU-306). 옛 노드 선호(100)가 있으면 옛 노드 > 예비 > 학습 순이다(GPU-312).
 
 ADR-38: `moveToSpare` 재제출본은 `devoops/recovery-source-cluster`로 원래 EKS를 우선한다.
 원래 EKS가 부족하면 디스패처가 다른 EKS를 검토하고, 모두 부족하면 대기한다. 일반 `target-cluster`는 계속 강제 제한이다.

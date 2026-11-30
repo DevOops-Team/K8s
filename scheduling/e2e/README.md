@@ -174,6 +174,7 @@ def test_something(kube, check, info):
 | 12 fencing_gate | 세대 +1 전 RR은 Pending, 아무것도 안 함 -> 세대 +1 뒤 진행 | R7·I6 |
 | 13 admission_policy | 권한 없는 사용자는 복구 큐·우선순위·디스패처 어노테이션·RR 못 만듦, 학습 잡은 관리자도 예비 toleration 못 닮 (dry-run) | 3.1·I4 |
 | 17 prefer_spare | 학습 노드에 여유가 있는 워커에서 2장 잡의 노드 하나 cordon(NotReady 흉내) + nodes 없는 restartInPlace -> 고정 없음, 새 세대 하나는 예비 노드, 고장 노드에 Pod 없음 | R7·GPU-306 |
+| 18 restart_prefer_old_nodes | 2장 잡 restartInPlace + spec.nodes, 옛 실행 종료 뒤 재제출 전에 노드를 다른 Pod로 점유 -> 옛 노드가 비면 옛 노드 / 하나 점유면 남은 옛 노드+예비 / 예비까지 점유면 학습 노드 / 원래 클러스터에 1장만 남으면 다른 클러스터. target-cluster 없음 | R7·GPU-312 |
 
 옛 bash 시나리오와 다른 점: 04는 queue-recovery 잡을 손으로 넣던 것을 restartInPlace 재제출로 바꿈(예비 taint 때문에 손으로 넣은 잡은 예비 노드에 못 감).
 11은 "복구 잡이 wait-c보다 먼저 쿼터"를 기대하던 것을 "복구 몫으로 쿼터·원래 워커 입장"으로 바꿈(풀린 Heavy 몫은 옛 잡을 내리는 순간 wait-c가 먼저 받는 게 정상).

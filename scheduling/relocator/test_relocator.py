@@ -197,63 +197,70 @@ def required_terms(spec):
         "requiredDuringSchedulingIgnoredDuringExecution") or {}).get("nodeSelectorTerms")
 
 
+PREFER_OLD = {"weight": 100, "preference": {"matchExpressions": [
+    {"key": "kubernetes.io/hostname", "operator": "In", "values": ["node-1", "node-2"]}]}}
 PIN = {"key": "kubernetes.io/hostname", "operator": "In", "values": ["node-1", "node-2"]}
 
 
-class PinNodes(unittest.TestCase):
-    """restartInPlace 재제출본은 옛 노드에만 뜬다 (GPU-280)"""
+class PreferOldNodes(unittest.TestCase):
+    """restartInPlace 재제출본은 옛 노드 > 예비 노드 > 학습 노드 순으로 선호한다. 고정(required)은 없다 (GPU-312)"""
 
-    def test_pins_old_nodes(self):
-        spec = pod_spec(R.render(ORIG, "3f9a1c2e", 2, "r", "worker1", [], pin_nodes=["node-2", "node-1"]))
-        self.assertEqual(required_terms(spec), [{"matchExpressions": [PIN]}])
+    def test_prefers_old_nodes_then_spare(self):
+        spec = pod_spec(R.render(ORIG, "3f9a1c2e", 2, "r", None, [], pin_nodes=["node-2", "node-1"]))
+        self.assertIsNone(required_terms(spec))
+        self.assertEqual(preferred_terms(spec), [PREFER_OLD, R.PREFER_SPARE])
         self.assertIn(R.SPARE_TOLERATION, spec["tolerations"])
-        # 고정이 있으면 예비 선호를 넣지 않는다 (옛 노드로만)
-        self.assertIsNone(preferred_terms(spec))
+        self.assertGreater(PREFER_OLD["weight"], R.PREFER_SPARE["weight"])
 
     def test_no_pin_prefers_spare_only(self):
-        """고정 없는 재제출(노드 장애 restartInPlace·moveToSpare·evacuateCluster)은 예비 허용 + 예비 선호 (GPU-306)"""
+        """옛 노드 없는 재제출(노드 장애 restartInPlace·moveToSpare·evacuateCluster)은 예비 허용 + 예비 선호 (GPU-306)"""
         spec = pod_spec(R.render(ORIG, "3f9a1c2e", 2, "r", None, []))
         self.assertEqual(spec["affinity"], ONLY_PREFER)
         self.assertIn(R.SPARE_TOLERATION, spec["tolerations"])
 
-    def test_prefer_spare_added_once_and_dropped_when_pinned(self):
-        once = R.render(ORIG, "3f9a1c2e", 2, "r", None, [])
-        twice = R.render(once, "3f9a1c2e", 3, "r2", None, [])
-        self.assertEqual(preferred_terms(pod_spec(twice)), [R.PREFER_SPARE])
-        pinned = pod_spec(R.render(twice, "3f9a1c2e", 4, "r3", "worker1", [], pin_nodes=["node-1", "node-2"]))
-        self.assertIsNone(preferred_terms(pinned))
-        self.assertEqual(required_terms(pinned), [{"matchExpressions": [PIN]}])
+    def test_rerender_keeps_one_of_each(self):
+        once = R.render(ORIG, "3f9a1c2e", 2, "r", None, [], pin_nodes=["node-1", "node-2"])
+        twice = R.render(once, "3f9a1c2e", 3, "r2", None, [], pin_nodes=["node-1", "node-2"])
+        self.assertEqual(preferred_terms(pod_spec(twice)), [PREFER_OLD, R.PREFER_SPARE])
+        moved = pod_spec(R.render(twice, "3f9a1c2e", 4, "r3", None, []))
+        self.assertEqual(moved["affinity"], ONLY_PREFER)
+        other = pod_spec(R.render(twice, "3f9a1c2e", 4, "r3", None, [], pin_nodes=["node-3"]))
+        self.assertEqual([t["preference"]["matchExpressions"][0]["values"] for t in preferred_terms(other)],
+                         [["node-3"], ["true"]])
 
-    def test_and_with_original_terms_and_keep_other_affinity(self):
+    def test_removes_old_required_pin_and_old_spare_weight(self):
+        """예전 버전 재제출본(required hostname 고정, 가중치 100 예비 선호)에서 다시 만들어도 고정이 남지 않는다"""
+        orig = copy.deepcopy(ORIG)
+        old_spare = {"weight": 100, "preference": R.PREFER_SPARE["preference"]}
+        pod_spec(orig)["affinity"] = {"nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": [PIN]}]},
+            "preferredDuringSchedulingIgnoredDuringExecution": [old_spare]}}
+        spec = pod_spec(R.render(orig, "3f9a1c2e", 3, "r2", None, [], pin_nodes=["node-1", "node-2"]))
+        self.assertIsNone(required_terms(spec))
+        self.assertEqual(preferred_terms(spec), [PREFER_OLD, R.PREFER_SPARE])
+
+    def test_keeps_original_conditions(self):
         orig = copy.deepcopy(ORIG)
         gpu = {"key": "devoops/gpu", "operator": "In", "values": ["true"]}
         zone = {"key": "zone", "operator": "In", "values": ["a"]}
+        theirs = {"weight": 1, "preference": {"matchExpressions": [zone]}}
         pod_spec(orig)["affinity"] = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
-            "nodeSelectorTerms": [{"matchExpressions": [gpu]}, {"matchExpressions": [zone]}]},
-            "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 1, "preference": {}}]},
+            "nodeSelectorTerms": [{"matchExpressions": [gpu, PIN]}, {"matchExpressions": [zone]}]},
+            "preferredDuringSchedulingIgnoredDuringExecution": [theirs]},
             "podAntiAffinity": {"x": 1}}
-        once = R.render(orig, "3f9a1c2e", 2, "r", "worker1", [], pin_nodes=["node-1", "node-2"])
-        twice = R.render(once, "3f9a1c2e", 3, "r2", "worker1", [], pin_nodes=["node-1", "node-2"])
+        once = R.render(orig, "3f9a1c2e", 2, "r", None, [], pin_nodes=["node-1", "node-2"])
+        twice = R.render(once, "3f9a1c2e", 3, "r2", None, [], pin_nodes=["node-1", "node-2"])
         spec = pod_spec(twice)
-        self.assertEqual(required_terms(spec), [{"matchExpressions": [gpu, PIN]}, {"matchExpressions": [zone, PIN]}])
+        self.assertEqual(required_terms(spec), [{"matchExpressions": [gpu]}, {"matchExpressions": [zone]}])
         self.assertEqual(spec["affinity"]["podAntiAffinity"], {"x": 1})
-        self.assertEqual(preferred_terms(spec), [{"weight": 1, "preference": {}}])
-        # 다음 세대가 다른 action(고정 없음)이면 hostname 고정만 빠지고 원래 조건은 남는다. 예비 선호가 더해진다
-        moved = pod_spec(R.render(twice, "3f9a1c2e", 4, "r3", None, []))
-        self.assertEqual(required_terms(moved), [{"matchExpressions": [gpu]}, {"matchExpressions": [zone]}])
-        self.assertEqual(preferred_terms(moved), [{"weight": 1, "preference": {}}, R.PREFER_SPARE])
+        self.assertEqual(preferred_terms(spec), [theirs, PREFER_OLD, R.PREFER_SPARE])
+        # 원본은 바꾸지 않는다
         self.assertEqual(pod_spec(orig)["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][
-            "nodeSelectorTerms"], [{"matchExpressions": [gpu]}, {"matchExpressions": [zone]}])
+            "nodeSelectorTerms"], [{"matchExpressions": [gpu, PIN]}, {"matchExpressions": [zone]}])
 
     def test_strip_pin_only_term(self):
-        pinned = R.render(ORIG, "3f9a1c2e", 2, "r", "worker1", [], pin_nodes=["node-1"])
+        pinned = R.render(ORIG, "3f9a1c2e", 2, "r", None, [], pin_nodes=["node-1"])
         self.assertEqual(pod_spec(R.render(pinned, "3f9a1c2e", 3, "r2", None, []))["affinity"], ONLY_PREFER)
-
-    def test_pod_count(self):
-        js = {"spec": {"replicatedJobs": [{"replicas": 2, "template": {"spec": {"parallelism": 2}}},
-                                          {"template": {"spec": {}}}]}}
-        self.assertEqual(R.pod_count(js), 5)
-        self.assertEqual(R.pod_count(ORIG), 4)   # replicas 1 x parallelism 4
 
 
 class Names(unittest.TestCase):
