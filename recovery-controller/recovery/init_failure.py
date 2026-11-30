@@ -19,6 +19,16 @@ def _integer(value):
             and value == int(value))
 
 
+def failure_detail(value):
+    """Keep only the typed retry hint; arbitrary SDK details may contain DynamoDB-invalid floats."""
+    if not isinstance(value, dict):
+        return None
+    if 'transient' not in value:
+        return {}
+    hint = value['transient']
+    return {'transient': hint if type(hint) is bool else None}
+
+
 def decision(event):
     if event.get('component') != 'ckpt-init':
         return None
@@ -34,6 +44,15 @@ def decision(event):
                for key in ('jobset_uid', 'pod_uid')):
         return dict(action='HOLD', failure_class='INIT_IDENTITY_MISSING',
                     reason='ckpt-init requires pod_uid and jobset_uid from the producer')
+    if code == 4 and 'detail' in event:
+        detail = event['detail']
+        if (not isinstance(detail, dict)
+                or ('transient' in detail and type(detail['transient']) is not bool)):
+            return dict(action='HOLD', failure_class='INIT_FAILURE_DETAIL_INVALID',
+                        reason='init transient hint must be a boolean; inspect failure details before retry')
+        if detail.get('transient') is False:
+            return dict(action='HOLD', failure_class='INIT_NON_TRANSIENT_FAILURE',
+                        reason='init failure is not transient; verify permissions and configuration before retry')
     if code == 7:
         checkpoint = event.get('checkpoint')
         if (not isinstance(checkpoint, dict)
@@ -79,6 +98,8 @@ def collect(pod, *, cluster, job_id, generation, jobset_uid, checkpoint=None):
         except (ValueError, TypeError, RecursionError):
             report = None
         if isinstance(report, dict) and report.get('exit_code', event['exit_code']) == event['exit_code']:
+            if 'detail' in report:
+                event['detail'] = failure_detail(report['detail'])
             reason = report.get('reason')
             allowed_reasons = {
                 2: ('generation_mismatch',),
@@ -98,3 +119,4 @@ def collect(pod, *, cluster, job_id, generation, jobset_uid, checkpoint=None):
         event['checkpoint'] = checkpoint
     decision(event)
     return event
+

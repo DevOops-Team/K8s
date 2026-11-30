@@ -30,7 +30,8 @@ def validate_event(event):
 
 
 class Workflow:
-    def __init__(self, store, executor, execute=False, evidence_policy=None, clock=time.time, straggler_capacity=None):
+    def __init__(self, store, executor, execute=False, evidence_policy=None, clock=time.time, straggler_capacity=None, tracer=None):
+        self.tracer = tracer
         self.straggler_capacity = straggler_capacity
         self.store, self.executor, self.execute = store, executor, execute
         self.evidence_policy, self.clock = policy_config(evidence_policy), clock
@@ -93,8 +94,8 @@ class Workflow:
         validate_event(event)
         # New envelope context must not change an existing payload's inbox digest
         # across upgrades or refresh ordering when Kafka redelivers the same ID.
-        payload = {key: value for key, value in event.items()
-                   if key not in ('classification_type', 'classification_occurred_at')}
+        from runtime.tracing import business_event
+        payload = business_event(event)
         canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'))
         self.store.accept(event, hashlib.sha256(canonical.encode()).hexdigest())
 
@@ -216,9 +217,13 @@ class Workflow:
                 placement = self.store.placement(e['job_id'])
                 expected_uid = fence.get('new_jobset_uid') if fence.get('recovery_id') else placement.get('jobset_uid')
                 expected_cluster = fence.get('owner') or placement.get('cluster')
-                placement_current = fence.get('recovery_id') or placement.get('placement_generation') == e['generation']
+                placement_current = fence.get('recovery_id') or (
+                    placement.get('placement_generation') == e['generation']
+                    and placement.get('cluster') == e['cluster'])
                 if (not fence or not placement_current or expected_uid != e['jobset_uid'] or expected_cluster != e['cluster']):
-                    return self.store.save(rid, state='HOLD', action='HOLD', reason='verified current init JobSet identity required')
+                    return self.store.save(rid, state='HOLD', action='HOLD',
+                                           failure_class='INIT_IDENTITY_UNVERIFIED',
+                                           reason='verified current init JobSet identity required')
             if e['exit_code'] == 7 and not own_replay:
                 failed = e['checkpoint']
                 expected_gen = fence.get('recovery_resume_gen') if fence.get('recovery_id') else fence.get('approved_gen')
@@ -333,3 +338,4 @@ class Workflow:
                                evidence_progress_id=placement['progress']['event_id'],
                                evidence_placement_id=placement['placement_evidence']['event_id'],
                                evidence_completed_step=placement['progress']['completed_step'])
+

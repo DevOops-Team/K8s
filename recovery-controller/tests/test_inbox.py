@@ -91,6 +91,60 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(result['event']['rank'], 0)
         self.assertEqual(store.adapter.fencing.calls, [])
 
+    def test_init_non_transient_hint_survives_kafka_and_holds_without_retry(self):
+        import copy
+        import json
+        from unittest.mock import Mock
+        from recovery.workflow import Workflow
+        from test_init_failure import ConnectedStore, Requests
+        store, requests = ConnectedStore(), Requests()
+        workflow = Workflow(store, requests, execute=True)
+        before = copy.deepcopy(store.fencing.item)
+        message, consumer = Mock(), Mock()
+        message.topic.return_value = 'job.lifecycle'
+        message.headers.return_value = []
+        message.value.return_value = json.dumps(dict(
+            schema_version=1, type='job.init_failed', event_id='s3-permission-denied',
+            job_id='j1', generation=1, cluster='eks-a', node='node-1',
+            payload=dict(exit_code=4, reason='download_failed', rank=0,
+                         jobset_uid='initial-uid', pod_uid='pod-uid',
+                         detail={'transient': False, 'elapsed': 0.1, 'error': 'AccessDenied'}))).encode()
+        self.assertFalse(accept_message(consumer, workflow, message))
+        consumer.commit.assert_called_once()
+        record = store.events['s3-permission-denied']
+        self.assertEqual(record['event']['detail'], {'transient': False})
+        result = workflow.tick(record)
+        self.assertEqual(result['state'], 'HOLD')
+        self.assertEqual(result['failure_class'], 'INIT_NON_TRANSIENT_FAILURE')
+        self.assertEqual(store.fencing.item, before)
+        self.assertEqual(store.fencing.calls, [])
+        self.assertEqual(requests.calls, [])
+
+    def test_invalid_init_transient_hints_are_durable_hold_not_partition_blockers(self):
+        import json
+        from unittest.mock import Mock
+        from recovery.workflow import Workflow
+        from test_init_failure import ConnectedStore, Requests
+        for detail in [None, 'false', [], {'transient': 'false'}, {'transient': 0.5}]:
+            with self.subTest(detail=detail):
+                store, requests = ConnectedStore(), Requests()
+                workflow = Workflow(store, requests, execute=True)
+                message, consumer = Mock(), Mock()
+                message.topic.return_value = 'job.lifecycle'
+                message.headers.return_value = []
+                message.value.return_value = json.dumps(dict(
+                    schema_version=1, type='job.init_failed', event_id='invalid-hint',
+                    job_id='j1', generation=1, cluster='eks-a',
+                    payload=dict(exit_code=4, reason='download_failed',
+                                 jobset_uid='initial-uid', pod_uid='pod-uid', detail=detail))).encode()
+                accept_message(consumer, workflow, message)
+                consumer.commit.assert_called_once()
+                result = workflow.tick(store.events['invalid-hint'])
+                self.assertEqual(result['state'], 'HOLD')
+                self.assertEqual(result['failure_class'], 'INIT_FAILURE_DETAIL_INVALID')
+                self.assertEqual(store.fencing.calls, [])
+                self.assertEqual(requests.calls, [])
+
     def test_cancelled_and_failed_do_not_initiate_recovery(self):
         import json
         from unittest.mock import Mock
@@ -102,3 +156,4 @@ class InboxTests(unittest.TestCase):
                 self.assertFalse(accept_message(consumer, workflow, message))
                 workflow.accept.assert_not_called()
                 consumer.commit.assert_called_once()
+

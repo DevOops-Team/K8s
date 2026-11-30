@@ -11,6 +11,15 @@ from recovery.retry_policy import Runner
 
 
 def run(config, stop, health):
+    from runtime.tracing import Exporter
+    tracer = Exporter(config.get('tracing'))
+    try:
+        return _run(config, stop, health, tracer)
+    finally:
+        tracer.close()
+
+
+def _run(config, stop, health, tracer):
     import boto3
     from botocore.config import Config
     dynamodb = boto3.resource('dynamodb', region_name=config['aws_region'],
@@ -55,7 +64,7 @@ def run(config, stop, health):
     capacity = (DispatcherCapacity(config.get('dispatcher_capacity_url'))
                 if execute and config.get('straggler_auto_migration_enabled', False) else None)
     workflow = Workflow(store, executor, execute, evidence_policy=config.get('evidence_policy'),
-                        straggler_capacity=capacity)
+                        straggler_capacity=capacity, tracer=tracer)
     watchdog_config = config.get('watchdog', {})
     guard = Watchdog(store, watchdog_config['url'],
                      watchdog_config.get('timeout_seconds', 300),
@@ -112,3 +121,4 @@ def run(config, stop, health):
         stop.set()
         consumer.close()
         thread.join(timeout=15)
+

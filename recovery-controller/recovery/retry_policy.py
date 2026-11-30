@@ -73,6 +73,21 @@ class Runner:
                                result_sequence=int(record.get('result_sequence', 0)) + 1)
 
     def operation(self, record, now, monitoring_hold):
+        tracer = getattr(self.workflow, 'tracer', None)
+        if tracer is None:
+            return self._operation(record, now, monitoring_hold)
+        names = {'RECEIVED': 'decide', 'CLAIMED': 'recovery.claim',
+                 'REQUESTED': 'recovery.stop', 'SUBMITTED': 'recovery.resume',
+                 'RESUMING': 'recovery.resume', 'RECOVERED': 'recovery.finalize', 'HOLD': 'recovery.hold'}
+        with tracer.span(names.get(record['state'], 'recovery.reconcile'), record['event']) as span:
+            result = self._operation(record, now, monitoring_hold)
+            span['result'] = result
+            # Unchanged successful polling emits nothing; phase changes and errors do.
+            span['emit'] = any(result.get(k) != record.get(k) for k in
+                               ('state', 'stage', 'waiting_phase', 'last_api_error', 'finalized'))
+            return result
+
+    def _operation(self, record, now, monitoring_hold):
         from recovery.workflow import TERMINAL
         rid = record['event']['event_id']
         if record['event'].get('lifecycle_type') == 'job.failed':
@@ -197,6 +212,9 @@ class Runner:
                        stage=record.get('stopped_stage', record.get('stage', record.get('waiting_phase', record.get('budget_stage', record['state'])))),
                        retry_count=int(record['retry_count']) if record.get('retry_count') is not None else None,
                        exit_code=int(record['exit_code']) if record.get('exit_code') is not None else None, failure_class=record.get('failure_class'))
+        if record['state'] in ('HOLD', 'REVIEW'):
+            from recovery.hold_reason import hold_reason_code
+            payload['reason_code'] = hold_reason_code(record.get('reason'))
         # fault.held is the classifier's input; recovery.held is this controller's decision.
         # Keep legacy flat result fields while adding the collector's event envelope.
         envelope = dict(payload, schema_version=1,
@@ -215,3 +233,4 @@ class Runner:
             persist(publish_error=type(exc).__name__)
             return
         persist(published=True)
+

@@ -223,7 +223,7 @@ Pod Running, owner 선점, RR Done, heartbeat만으로 COMPLETED로 처리하지
 |---|---|---|
 | 2 | GENERATION_MISMATCH | HOLD. 현재 실행 세대와 다르면 STALE. 세대/owner 선점 강행 안 함 |
 | 3 | OWNER_CONFLICT | HOLD. owner를 지우거나 덮어쓰지 않음 |
-| 4 | TRANSIENT_CONNECTION | 현재 JobSet 동일성 확인 후 RETRY_GROUP → restartInPlace. 기존 세대 전환·작업당 최대 3회 규칙 사용 |
+| 4 | TRANSIENT_CONNECTION / INIT_NON_TRANSIENT_FAILURE / INIT_FAILURE_DETAIL_INVALID | transient=true 또는 힌트 미제공인 기존 생산자는 현재 JobSet 동일성 확인 후 제한된 RETRY_GROUP. 명시적 false 또는 형식 오류는 HOLD |
 | 5 | CONFIG_MISMATCH | NEEDS_CONFIG_FIX / REJECTED. 자동 재제출 안 함 |
 | 6 | REGISTRATION_MISSING | NEEDS_CONFIG_FIX / REJECTED. fencing 항목을 생성하지 않음 |
 | 7 | CHECKPOINT_CORRUPT | 손상 승인본 격리 → prev_approved 복원, 없거나 손상 시 처음부터 학습. 기존 재시도 한도 유지 |
@@ -234,9 +234,31 @@ Pod Running, owner 선점, RR Done, heartbeat만으로 COMPLETED로 처리하지
 
 복구 컨트롤러는 `job.lifecycle`을 함께 구독하며 `job.init_failed`와 안전망용 `job.failed`를 inbox에 저장한다. `job.submitted`(Backend, 원본 해시)·`job.placement`(감시기, 실제 배치)는 recovery_table `job#ID` 등록에 쓴다(`integrations/job_registration.py`, GPU-276). 다른 작업 사건은 오프셋만 커밋한다. Watchdog의 장애 수신 시각은 기존 장애 토픽으로만 갱신한다. 생산자는 발행과 S3 재전송에 동일한 envelope event_id를 사용하고, payload에 pod_uid·jobset_uid·exit_code·reason과 실제 시도한 checkpoint_gen·checkpoint_step을 넣는다. 코드 4·7은 현재 배치 신원과 펜싱을 다시 검사한다. 운영에서 생산자와 토픽 접근 권한을 함께 검증한다.
 
+### 최초 실행 UID와 일시 오류 힌트 (GPU-322, 2026-11-30)
+
+- 첫 실행의 manager JobSet UID는 관리 감시기의 `job.placement` → `JobRegistry` →
+  `recovery_table job#<job_id>`의 `jobset_uid`·`placement_generation`·`cluster` 경로를 대조 원본으로 사용한다.
+  Pod의 로컬 워커 JobSet UID와 관리 JobSet UID를 같은 것으로 간주하지 않는다.
+- `job.init_failed` 생산자도 동일 관리 실행의 UID를 제공해야 한다. 최초 실행에서 이를 전달하는
+  생산자 연결이 아직 없으면 `jobset_uid`를 비워 보낼 수 있으나 결과는 `INIT_IDENTITY_MISSING/HOLD`다.
+  컨트롤러가 현재 배치 UID를 누락 사건에 자동 채워 넣거나 UID 검사를 생략하지 않는다.
+- UID가 있어도 해당 세대·클러스터의 등록 배치와 불일치하거나 배치 기록이 없으면
+  `INIT_IDENTITY_UNVERIFIED/HOLD`다. 첫 실행에서는 fencing.owner가 같아도 배치 cluster 불일치를 무시하지 않는다.
+  배치 생산자 신뢰는 기존 Kafka 인증/접근 계약에 의존하며 문자열 source만으로 인증됐다고 보지 않는다.
+- 코드 4의 `payload.detail.transient`가 명시적인 JSON boolean `false`이면
+  `INIT_NON_TRANSIENT_FAILURE/HOLD`로 권한·설정 확인을 요청한다. 세대·owner·승인본·retry_count를
+  바꾸거나 RR을 생성하지 않는다. S3 403을 단순 연결 재시도로 반복하지 않는다.
+- `true`는 기존 제한된 그룹 재시도와 UID 검증을 유지한다. `detail` 또는 `transient`가 없으면
+  기존 생산자 호환을 위해 코드 4 정책을 유지한다. 제공했는데 null/문자열/숫자 등 잘못된 형식이면
+  `INIT_FAILURE_DETAIL_INVALID/HOLD`다. 형식 오류도 저장 후 offset을 커밋하므로 파티션을 막지 않는다.
+- UID 누락은 transient 판단보다 우선하며 옛 세대는 STALE로 처리한다. 코드 7의 손상본 fallback은
+  transient=false 때문에 막지 않는다. 두 필드가 같은 False라는 이유로 오류 종류를 섞지 않는다.
+- HOLD는 자격 증명을 고쳤다고 자동 해제되지 않는다. 생산자 UID 전달·실제 S3 권한 수정 및
+  운영 재개는 담당자 연결이 필요하며 이번 변경은 AWS IAM이나 학습 이미지 수정이 아니다.
+
 ### Pod 상태 수집 어댑터
 
-`init_failure.collect(pod, cluster=..., job_id=..., generation=..., jobset_uid=..., checkpoint=...)`는 신뢰된 탐지기에서 호출할 순수 변환 함수다. `training` Pod의 job/generation 레이블을 검증하고 `status.initContainerStatuses[name=ckpt-init].state.terminated.exitCode`를 읽는다. 성공·실행 중·lastState의 과거 실패는 사건으로 만들지 않는다. Pod UID·컨테이너 종료 정보로 안정된 event_id를 만든다. GPU-120의 termination-log JSON은 현재 terminated.message에서 읽는다. 종료 코드는 Kubernetes의 exitCode를 기준으로 하고, 코드와 일치하는 reason을 init_reason에 남긴다. checkpoint_gen과 checkpoint_step은 실제 복원을 시도한 승인본의 값이며 유효한 쌍만 checkpoint로 전달한다. detail은 복구 판단에 사용하지 않는다. 메시지가 없는 이전 이미지에 한해 신뢰된 생산자가 전달한 checkpoint 인자를 사용할 수 있다.
+`init_failure.collect(pod, cluster=..., job_id=..., generation=..., jobset_uid=..., checkpoint=...)`는 신뢰된 탐지기에서 호출할 순수 변환 함수다. `training` Pod의 job/generation 레이블을 검증하고 `status.initContainerStatuses[name=ckpt-init].state.terminated.exitCode`를 읽는다. 성공·실행 중·lastState의 과거 실패는 사건으로 만들지 않는다. Pod UID·컨테이너 종료 정보로 안정된 event_id를 만든다. GPU-120의 termination-log JSON은 현재 terminated.message에서 읽는다. 종료 코드는 Kubernetes의 exitCode를 기준으로 하고, 코드와 일치하는 reason을 init_reason에 남긴다. checkpoint_gen과 checkpoint_step은 실제 복원을 시도한 승인본의 값이며 유효한 쌍만 checkpoint로 전달한다. detail에서는 boolean transient만 추출해 코드 4의 재시도 여부를 판단한다. SDK 오류 문자열·응답 본문·소수 시간 등 다른 detail 필드는 이 어댑터의 inbox에 복사하지 않는다. 메시지가 없는 이전 이미지에 한해 신뢰된 생산자가 전달한 checkpoint 인자를 사용할 수 있다.
 
 **생산자가 Pod → Job → JobSet의 ownerReference/UID를 검증해야 한다.** 함수의 jobset_uid 인자만으로 소유 관계를 검증했다고 볼 수 없다. 생산자는 실제 복원 기준도 확인해야 하며 컨트롤러는 클라이언트 로그가 주장하는 승인본을 임의로 신뢰하지 않는다. Kafka 생산 ACL·생산자 인증·탐지기 배포는 담당 파트에서 연결한다. 이 함수가 EKS Watch를 시작하거나 자동 발행하지 않는다.
 
@@ -448,3 +470,4 @@ job.failed 자체가 오지 않는 모든 네트워크 장애를 감지한다고
 옛 배치와 사건이 불일치하면 세대 증가 전 HOLD한다. 세대 증가 이후에도
 `RecoveryBlocked`가 발생하면 펜싱 세대를 되돌리지 않고 HOLD로 남긴다.
 RR 생성 후 추가 장애는 이 RR의 spec을 변경하지 않으며 별도 후속 처리가 필요하다.
+

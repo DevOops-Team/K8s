@@ -6,6 +6,8 @@ COPY main.py /app/main.py
 COPY recovery/ /app/recovery/
 COPY integrations/ /app/integrations/
 COPY runtime/ /app/runtime/
+COPY tools/inspect_holds.py /app/tools/inspect_holds.py
 USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["python", "-u", "/app/main.py"]
+

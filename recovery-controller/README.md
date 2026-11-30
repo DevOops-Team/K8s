@@ -208,3 +208,11 @@ site 대피·OOM 거절·HOLD·straggler 조건은 유지한다. [상세 정책�
 서명된 전체 실행 범위·재생성 차단 attestation과 선택적인 EC2 조회를 결합해 RR annotation으로 전달한다.
 동일 증거가 status로 반환된 뒤에만 펜싱/ACK를 기록한다. IAM·KMS·성모 담당 수신부 연계 전에는 활성화하지 않는다.
 [계약과 운영 도구](docs/verified-stop-evidence.md). 서버 종료·강제 Pod 삭제·완전 자동 재생성 차단은 하지 않는다.
+
+
+## 트레이스와 HOLD 진단 (GPU-325 · GPU-322)
+
+분류기 traceparent를 이어받는 OTLP/HTTP 전송은 새 이미지에서 기본 활성화된다.
+기본 목적지는 `http://172.30.0.35:4318/v1/traces`이고 `tracing.enabled=false`로 끌 수 있다.
+설정·보안 경계·단계 span 의미·읽기 전용 HOLD 진단 명령·Evicted 정책은
+[tracing-and-hold-diagnostics.md](docs/tracing-and-hold-diagnostics.md)를 따른다.

@@ -109,7 +109,7 @@ Git revision 반영 여부와 Argo Synced·Healthy는 Argo 담당자가 확인�
 
 | 워커 리소스 | 확인 기준 |
 |---|---|
-| Kueue v0.20.4 | `kueue-system/kueue-controller-manager` Deployment availableReplicas ≥ 1 |
+| Kueue v0.20.8 | `kueue-system/kueue-controller-manager` Deployment availableReplicas ≥ 1 |
 | JobSet v0.13.0 | `jobset-system/jobset-controller-manager`(kind) 또는 `jobset-controller`(EKS) Deployment availableReplicas ≥ 1 |
 | ClusterQueue | `train-cq`, `recovery-cq` |
 | LocalQueue | `training/queue-heavy`, `queue-light`, `queue-recovery` |

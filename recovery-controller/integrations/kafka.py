@@ -22,6 +22,9 @@ def lifecycle_failure(envelope):
     event.update(component='ckpt-init', category='app',
                  exit_code=payload.get('exit_code'), pod_uid=payload.get('pod_uid'),
                  jobset_uid=payload.get('jobset_uid'))
+    if 'detail' in payload:
+        from recovery.init_failure import failure_detail
+        event['detail'] = failure_detail(payload['detail'])
     rank = payload.get('rank')
     if rank is not None:
         if type(rank) is not int or rank < 0:
@@ -72,6 +75,12 @@ def accept_message(consumer, workflow, msg, registry=None):
     headers = dict(msg.headers() or []) if hasattr(msg, 'headers') else {}
     if headers.get('rule_version'):
         event = dict(event, rule_version=headers['rule_version'].decode('utf-8'))
+    from runtime.tracing import traceparent
+    parent = traceparent(event.get('traceparent')) or traceparent(envelope.get('traceparent')) or traceparent(headers.get('traceparent'))
+    if parent:
+        event = dict(event, traceparent=parent)
+    else:
+        event = {key: value for key, value in event.items() if key not in ('traceparent', 'tracestate')}
     workflow.accept(event)
     consumer.commit(message=msg, asynchronous=False)
     return not lifecycle
@@ -86,3 +95,4 @@ def create_clients(config):
         'auto.offset.reset':'earliest'}))
     producer = Producer(base)
     return consumer, producer
+

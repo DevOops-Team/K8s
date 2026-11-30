@@ -26,6 +26,24 @@ class RoutingTests(unittest.TestCase):
                     self.assertEqual(plan(event)['suggested_action'], 'RETRY_GROUP')
                     self.assertEqual(native_node_restart(event), source == 'node')
 
+    def test_evicted_infra_pod_does_not_become_gpu_migration(self):
+        event = dict(BASE, source='pod', category='infra', suggested_action='restart_in_place',
+                     raw={'exit_code': None, 'xid': None, 'log_line': None})
+        self.assertEqual(plan(event)['suggested_action'], 'RETRY_GROUP')
+        self.assertFalse(native_node_restart(event))
+
+    def test_evicted_node_pressure_hold_has_no_claim_or_relocation(self):
+        event = dict(BASE, source='pod', category='infra', suggested_action='hold')
+        store, requests = MemoryStore(), Mock()
+        flow = Workflow(store, requests, execute=True)
+        flow.accept(event)
+        result = flow.tick(store.get(event['event_id']))
+        self.assertEqual(result['state'], 'HOLD')
+        self.assertEqual(store.fence, {})
+        self.assertEqual(store.job['generation'], 1)
+        requests.submit.assert_not_called()
+        requests.prepare_failed_nodes.assert_not_called()
+
     def test_gpu_and_driver_migrations_keep_spare(self):
         for source in ('dcgm', 'dmesg', 'xid', 'gpu', 'driver'):
             event = dict(BASE, source=source, category='hw', suggested_action='isolate_migrate')
@@ -140,3 +158,4 @@ class NativeRestartRequestTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
