@@ -410,9 +410,22 @@ class StopOld(unittest.TestCase):
             relocator.stop_old(x)
         return co
 
-    def test_110_seconds_still_allows_graceful_stop(self):
-        co = self.run_stop(110, gone=False)
-        self.assertIsNone(co.status)
+    def test_manager_gone_waits_for_stop_immediately(self):
+        # 관리 Workload가 사라지면 바로 WaitingForStop: 컨트롤러가 워커 조회를 시작한다 (GPU-318). 재제출은 안 함
+        co = self.run_stop(5, gone=False)
+        self.assertEqual(co.status["phase"], "WaitingForStop")
+        self.assertNotIn("recoveryProgress", co.status)
+        self.assertNotIn("stoppedAt", co.status)
+
+    def test_manager_workload_left_is_not_waiting_for_stop(self):
+        # 관리 Workload가 남아 있으면 다시 지명될 수 있어 컨트롤러 조회 대상(WaitingForStop)으로 두지 않는다
+        co = FakeCO()
+        co.delete_namespaced_custom_object = mock.Mock()
+        x = ctx(co, phase="Executing", sourceCluster="worker1", isolatedAt="2026-11-06T00:00:01Z")
+        with elapsed(relocator.STOP_WAIT_SECONDS + 1), on_worker("worker1"):
+            relocator.stop_old(x)
+        self.assertEqual(co.status["phase"], "Executing")
+        self.assertIn("사라지지 않음", co.status["message"])
 
     def test_stop_evidence_is_reported_in_status(self):
         co = self.run_stop(30, gone=True)

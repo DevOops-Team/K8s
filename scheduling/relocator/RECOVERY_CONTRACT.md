@@ -108,6 +108,34 @@ relocator 확인 (하나라도 어긋나면 쓰지 않고 지금처럼 `WaitingF
 - 이후 `recovery-stop-recorded` → 재제출 순서는 그대로다.
 - `test_verified_stop.py`가 컨트롤러 실제 코드로 만든 주석 → relocator status → 컨트롤러 status 검사까지 확인한다.
 
+### 워커 종료 증거 `devoops/worker-stop-verified` (평소 경로, GPU-318)
+
+옛 실행 종료 확인(워커 API 조회)을 복구 컨트롤러로 옮기는 경로다. 생산 쪽 계약은 `recovery-controller/docs/worker-stop-evidence.md`,
+코드는 `integrations/worker_stop.py`다. 컨트롤러는 `worker_stop_input` 설정이 켜져야 붙인다(기본 off).
+
+1. relocator는 관리 클러스터 옛 Workload가 사라지면(다시 지명될 일이 없으면) 바로 `status.phase=WaitingForStop`을 쓴다.
+   관리 Workload가 남아 있으면 `STOP_WAIT_SECONDS`가 지나도 `WaitingForStop`으로 두지 않고 `message`만 남긴다.
+2. 컨트롤러가 `status.sourceCluster`·`status.seenClusters` 합집합의 워커 전부에서 옛 JobSet 404, Workload·Pod 없음을 확인하고 주석을 붙인다.
+3. relocator 확인 (하나라도 어긋나면 쓰지 않고 기다림, 이유는 status `message`):
+
+| 칸 | relocator 확인 |
+| --- | --- |
+| `schemaVersion` | `1` (정수) |
+| `source` | `recovery-controller-worker-api` |
+| `kind` | `automatic` |
+| `requestId`·`requestUid` | = spec.requestId·RR metadata.uid |
+| `jobId`·`namespace`·`jobset_name` | = jobRef의 작업·네임스페이스·옛 JobSet 이름 |
+| `generation`·`toGeneration` | = 옛 세대·spec.toGeneration (정수) |
+| `confirmed_at` | 비어 있지 않음 |
+| `clusters` | 정렬된 `sourceCluster`+`seenClusters`와 **정확히 같음**. 워커가 추가되면 새 증거를 기다린다 |
+| `checks` | 워커마다 `kind: automatic` 검사 하나, `detail` 있음 |
+
+- 이 루프 시작 때 이미 `WaitingForStop`이고, 관리 Workload가 없고, 종료 마감 전일 때만 쓴다. `Held`를 이 주석으로 풀지 않는다(`Held` 재개는 `devoops/old-run-stop-verified`).
+- 받은 값을 **고치지 않고 그대로** `oldRunStopEvidence`로 쓴다. 컨트롤러 `validate_status`가 주석과 완전 일치·현재 워커 범위를 대조한다.
+- 쓰면 relocator 자체 워커 조회는 하지 않는다. 주석이 없으면 지금처럼 relocator가 워커를 조회한다. 자체 조회는 이 경로를 EKS에서 확인한 뒤 제거한다.
+- 이후 `recovery-stop-recorded` → 재제출 순서는 그대로다.
+- `test_worker_stop_evidence.py`가 컨트롤러 실제 코드(`WorkerStopInput`)로 만든 주석 → relocator status → 컨트롤러 status 검사까지 확인한다.
+
 ## 4. RR status.recoveryProgress (relocator가 씀)
 
 복구 컨트롤러 `integrations/relocation_status.py` 계약 v1과 같다. 단위 테스트 `test_progress_contract.py`가 그 검사 코드에 실제로 넣어 확인한다.
