@@ -74,11 +74,16 @@ def _run(config, stop, health, tracer):
     runner = Runner(store, workflow, producer, config['result_topic'], config.get('retry_policy'))
 
     def worker():
+        next_budget_scan = 0
         while not stop.is_set():
             try:
                 with guard_lock:
                     monitoring_hold = guard.check(int(time.time())) if guard else False
                 health['monitoring_hold'] = monitoring_hold
+                now = time.monotonic()
+                check_budgets = execute and now >= next_budget_scan
+                if check_budgets:
+                    next_budget_scan = now + 30
                 for record in store.records():
                     if stop.is_set(): break
                     try:
@@ -92,6 +97,9 @@ def _run(config, stop, health, tracer):
                             record = evidence_input.reconcile(record, int(time.time()))
                         record = runner.operation(record, int(time.time()), monitoring_hold)
                         runner.deliver(record, int(time.time()))
+                        if (check_budgets and record['state'] == 'RECOVERED'
+                                and record.get('finalized') and not record.get('retry_budget_checked')):
+                            store.reconcile_retry_budget(record)
                     except Exception as exc:
                         # Preserve current stage. Next scan retries with the same idempotency key.
                         print(json.dumps({'event_id':record['event']['event_id'],'error_type':type(exc).__name__}),flush=True)

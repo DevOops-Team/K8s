@@ -239,6 +239,49 @@ class Store:
                 conditions.append('attribute_not_exists(' + name + ')')
         return ' AND '.join(conditions)
 
+    def reset_retry_budget(self, job_id, current, interval):
+        """Use only the current recovered generation's durable checkpoint approval."""
+        generation = current.get('generation')
+        baseline = current.get('recovery_resume_step')
+        approved = current.get('approved_step')
+        if (not whole(interval) or interval < 1 or not whole(generation)
+                or current.get('recovery_phase') != 'COMPLETED'
+                or current.get('recovery_id') is not None
+                or current.get('approved_gen') != generation
+                or not whole(baseline) or baseline < 0 or not whole(approved)
+                or approved < baseline + interval
+                or not whole(current.get('retry_count')) or current['retry_count'] < 1
+                or current.get('retry_reset_generation') == generation):
+            return current
+        try:
+            result = self.fencing.update_item(Key={'job_id': job_id},
+                UpdateExpression=('SET retry_count = :zero, retry_reset_generation = :gen, '
+                                  'recovery_attempts_total = if_not_exists(recovery_attempts_total, :count)'),
+                ConditionExpression=('generation = :gen AND approved_gen = :gen AND approved_step >= :threshold '
+                                     'AND recovery_resume_step = :baseline AND recovery_phase = :completed '
+                                     'AND attribute_not_exists(recovery_id) AND retry_count = :count '
+                                     'AND (attribute_not_exists(retry_reset_generation) OR retry_reset_generation < :gen)'),
+                ExpressionAttributeValues={':zero': 0, ':gen': generation, ':threshold': baseline + interval,
+                    ':baseline': baseline, ':completed': 'COMPLETED', ':count': current['retry_count']},
+                ReturnValues='ALL_NEW')
+        except Exception as exc:
+            if not self._conditional_failed(exc):
+                raise
+            return self.fencing_record(job_id)
+        return result['Attributes']
+
+    def reconcile_retry_budget(self, record):
+        """Revisit finalized jobs until their current generation earns a reset."""
+        event = record['event']
+        job_id, generation = event['job_id'], record['generation']
+        current = self.fencing_record(job_id)
+        if current.get('generation') == generation:
+            interval = self.placement(job_id).get('checkpoint_every_steps')
+            current = self.reset_retry_budget(job_id, current, interval)
+        if (current.get('retry_reset_generation') == generation
+                or whole(current.get('generation')) and current['generation'] > generation):
+            self.save(event['event_id'], retry_budget_checked=True)
+
     def claim(self, event):
         key = {'job_id':event['job_id']}
         current = self.fencing.get_item(Key=key, ConsistentRead=True).get('Item')
@@ -271,6 +314,13 @@ class Store:
                         checkpoint_warning=current.get('recovery_checkpoint_warning',
                             'NO_APPROVED_CHECKPOINT_RESTART_FROM_SCRATCH' if current.get('recovery_resume_gen') is None else None))
         if int(current.get('generation',0)) != event['generation']:
+            return None
+        if current.get('recovery_id') and not handoff:
+            raise RecoveryBlocked('another recovery holds job lock')
+        if 'owner' in current and current['owner'] != event['cluster']:
+            raise RecoveryBlocked('source cluster does not own this generation')
+        current = self.reset_retry_budget(event['job_id'], current, metadata.get('checkpoint_every_steps'))
+        if current.get('generation') != event['generation']:
             return None
         if current.get('recovery_id') and not handoff:
             raise RecoveryBlocked('another recovery holds job lock')
@@ -340,6 +390,7 @@ class Store:
         self.fencing.update_item(Key={'job_id':event['job_id']},
             UpdateExpression=('SET generation = :new, recovery_phase = :phase, recovery_updated_at = :now, '
                               'retry_count = if_not_exists(retry_count, :zero) + :one, '
+                              'recovery_attempts_total = if_not_exists(recovery_attempts_total, :prior_count) + :one, '
                               'stop_wait_started_at = :stop_started, stop_wait_deadline = :stop_deadline'
                               + count_update + ' REMOVE #owner'),
             ConditionExpression=('generation = :old AND recovery_id = :rid AND recovery_phase = :claimed '
@@ -350,7 +401,7 @@ class Store:
             ExpressionAttributeValues={':old':old, ':new':old+1, ':rid':event['event_id'],
                 ':claimed':'CLAIMED', ':phase':'GENERATION_ADVANCED', ':source':event['cluster'],
                 ':now':datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), ':zero':0, ':one':1, ':limit':self.max_recovery_attempts,
-                ':stop_started':stop_started, ':stop_deadline':stop_deadline})
+                ':stop_started':stop_started, ':stop_deadline':stop_deadline, ':prior_count':current.get('retry_count', 0)})
         return dict(metadata, generation=old+1, retry_count=int(current.get('retry_count', 0))+1,
                     stop_wait_started_at=stop_started, stop_wait_deadline=stop_deadline,
                     resume_step=int(current.get('recovery_resume_step', 0)),
@@ -400,17 +451,23 @@ class Store:
     def _conditional_failed(exc):
         return getattr(exc, 'response', {}).get('Error', {}).get('Code') == 'ConditionalCheckFailedException'
 
-    def register_original(self, job_id, jobset_uri, jobset_sha256, gpu_count, event_id):
+    def register_original(self, job_id, jobset_uri, jobset_sha256, gpu_count, event_id, checkpoint_every_steps=None):
         """job.submitted: first original wins; a different original latches a conflict (HOLD)."""
         values = {':kind': 'job', ':uri': jobset_uri, ':sha': jobset_sha256, ':gpus': gpu_count,
                   ':event': event_id, ':now': int(self.clock())}
+        interval_update = interval_condition = ''
+        if checkpoint_every_steps is not None:
+            values[':interval'] = checkpoint_every_steps
+            interval_update = ', checkpoint_every_steps = if_not_exists(checkpoint_every_steps, :interval)'
+            interval_condition = (' AND (attribute_not_exists(checkpoint_every_steps) '
+                                  'OR checkpoint_every_steps = :interval)')
         try:
             self.table.update_item(Key={'pk': 'job#' + job_id},
                 UpdateExpression=('SET #kind = :kind, jobset_uri = :uri, jobset_sha256 = :sha, '
                                   'gpu_count = :gpus, registration_event_id = if_not_exists('
-                                  'registration_event_id, :event), registered_at = if_not_exists(registered_at, :now)'),
-                ConditionExpression=('attribute_not_exists(jobset_sha256) OR (jobset_sha256 = :sha '
-                                     'AND jobset_uri = :uri AND gpu_count = :gpus)'),
+                                  'registration_event_id, :event), registered_at = if_not_exists(registered_at, :now)' + interval_update),
+                ConditionExpression=('(attribute_not_exists(jobset_sha256) OR (jobset_sha256 = :sha '
+                                     'AND jobset_uri = :uri AND gpu_count = :gpus))' + interval_condition),
                 ExpressionAttributeNames={'#kind': 'kind'}, ExpressionAttributeValues=values)
             return True
         except Exception as exc:
