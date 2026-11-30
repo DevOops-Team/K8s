@@ -72,7 +72,9 @@ def eligible(c: Cluster, target=None, exclude=frozenset()) -> bool:
 
 
 def choose(gpus: int, clusters: list, *, recovery=False, target=None, exclude=frozenset()):
-    """빈 패킹: 들어가는 클러스터 중 넣고 나서 남는 GPU가 가장 적은 곳 (같으면 이름순). 없으면 None."""
+    """빈 패킹: 들어가는 클러스터 중 넣고 나서 남는 GPU가 가장 적은 곳. 없으면 None.
+    남는 GPU가 같으면 복구 잡은 예비 GPU가 빈 곳을 먼저 고른다 (학습 노드를 덜 쓴다). 그래도 같으면 이름순.
+    예비를 1순위로 두지 않는 이유: 빈 패킹을 깨면 빈자리가 클러스터마다 쪼개져 4장 학습 잡이 못 들어갈 수 있다."""
     best = None
     for c in clusters:
         if not eligible(c, target, exclude):
@@ -80,7 +82,8 @@ def choose(gpus: int, clusters: list, *, recovery=False, target=None, exclude=fr
         quota = c.quota_for(recovery)
         if quota < gpus or c.nodes_for(recovery) < gpus:
             continue
-        key = (quota - gpus, c.name)
+        no_spare = recovery and c.spare_free <= 0
+        key = (quota - gpus, no_spare, c.name)
         if best is None or key < best[0]:
             best = (key, c)
     return best[1].name if best else None
