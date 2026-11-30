@@ -1,7 +1,9 @@
 import copy
+import json
 import time
 import unittest
 from decimal import Decimal
+from unittest.mock import Mock
 from recovery.evidence import EvidenceWriter, assess, DEFAULT_POLICY
 from integrations.dynamodb import Store, RecoveryBlocked
 from test_workflow import MemoryStore, Requests, EVENT
@@ -126,10 +128,27 @@ class ControllerEvidenceTests(unittest.TestCase):
         self.store.fence.update(recovery_phase='NEW_RUN_SUBMITTED',owner='eks-a')
     def tick(self):return self.flow.tick(self.store.get('e1'))
     def test_success_keeps_evidence_audit_ids(self):
+        progress = self.store.nodes.pop('progress')
+        waiting = self.tick()
+        self.assertEqual(waiting['state'], 'RESUMING')
+        self.assertEqual(waiting['reason'], 'training progress evidence required')
+        self.store.nodes['progress'] = progress
         result=self.tick()
         self.assertEqual(result['state'],'RECOVERED')
         self.assertEqual(result['evidence_jobset_uid'],'new-uid')
         self.assertEqual(result['evidence_completed_step'],1200)
+        self.assertEqual(result['reason'], 'verified placement, restore and first completed step')
+
+        producer = Mock()
+        producer.produce.side_effect = lambda *args, on_delivery, **kwargs: on_delivery(None, None)
+        producer.flush.return_value = 0
+        finalized = self.store.save('e1', finalized=True)
+        Runner(self.store, self.flow, producer, 'result').deliver(finalized, NOW)
+        message = json.loads(producer.produce.call_args.kwargs['value'])
+        self.assertEqual((message['type'], message['stage'], message['state']),
+                         ('recovery.decided', 'COMPLETED', 'RECOVERED'))
+        self.assertEqual(message['reason'], result['reason'])
+        self.assertEqual(message['payload']['reason'], result['reason'])
     def test_missing_forged_stale_and_wrong_placement_do_not_complete(self):
         original=copy.deepcopy(self.store.nodes)
         cases=[('placement_evidence','producer','unknown'),('progress','received_at',NOW-301),
