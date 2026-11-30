@@ -50,10 +50,18 @@ relocator는 원본의 `metadata.namespace`가 요청 네임스페이스와 다�
 | --- | --- | --- |
 | `devoops/recovery-stop-recorded` | `"true"` | 펜싱 표에 `OLD_RUN_STOPPED`를 기록함. 재제출해도 됨 |
 | `devoops/recovery-cancel` | 이유 문자열 | 취소. relocator는 새 세대 이름 JobSet 중 `devoops/recovery-id`가 이 요청인 것만 uid 조건으로 지우고 `Cancelled`. 철회 실패 시 다음 루프에서 다시 |
+| `devoops/traceparent` | W3C traceparent (`00-<trace-id 32>-<span-id 16>-<flags 2>`) | 선택. 복구 컨트롤러가 RR을 만들 때 한 번 쓰고 재시도 때 바꾸지 않는다(GPU-325). relocator는 유효하고 sampled면 이 문맥의 자식 span을 보낸다. 없거나 틀리면 추적만 생략하고 처리는 그대로 |
 
 - 취소는 `Done`·`Failed` 요청에도 받는다(재제출·입장 뒤 권한을 잃은 경우).
 - RR 수정은 기존 입장 정책 `scheduling-relocation-request-writers`로 복구 컨트롤러 SA(와 관리자)만 할 수 있다.
 - 사람 확인 주석 `devoops/old-execution-stopped`는 그대로 받는다(아래 5. 주의).
+
+### 추적 `devoops/traceparent` (GPU-325)
+
+- span 하나 = 한 RR의 한 단계 처리(`relocator.accept`·`isolate`·`stop`·`resubmit`·`admit`·`cancel`). 단계·phase가 바뀌었거나 오류가 난 루프만 보낸다. 변화 없는 대기 폴링은 보내지 않는다.
+- 서비스 이름 `relocator`. 속성은 `event_id`(spec.requestId)·`job_id`·`generation`(옛 세대)·`cluster`(sourceCluster)·`relocator.action`·`relocator.phase`만. 원본 JobSet·종료 증거·오류 본문은 넣지 않는다.
+- OTLP/HTTP JSON을 별도 스레드·크기 제한 큐로 보낸다. 큐가 차거나 전송이 실패하면 버린다. 추적은 판단·완료 증거로 쓰지 않는다.
+- env(배포에서 바꿀 때만): `TRACING_ENABLED`(기본 `on`), `TRACING_ENDPOINT`(기본 `http://172.30.0.35:4318/v1/traces`, 복구 컨트롤러와 같음), `TRACING_TIMEOUT_SECONDS`(2, 1~5), `TRACING_QUEUE_SIZE`(128, 1~1024). 값이 틀리면 추적만 끄고 시작한다.
 
 ### 자기 펜싱 확인 `devoops/self-fence-verified` (ADR-49, GPU-255, relocator `SELF_FENCE_EVIDENCE=on`일 때만)
 
