@@ -1,0 +1,54 @@
+# GPU-318 평상시 워커 종료 증거
+
+복구 컨트롤러가 워커 API에서 옛 실행의 JobSet·Workload·Pod 소멸을 확인한다. relocator는 관리 JobSet 삭제, 노드 격리, 새 JobSet 제출을 맡는다. 이 계약은 자기 펜싱과 서명된 수동·EC2 증거 경로에 영향을 주지 않는다.
+
+## RelocationRequest 계약
+
+1. relocator는 옛 복사본이 갔을 가능성이 있는 워커를 `status.sourceCluster`와 `status.seenClusters`에 보존한다. 관리 Workload를 정리하고 옛 실행이 다시 지명되지 않도록 한 다음, 워커 조회를 시작할 수 있게 `status.phase=WaitingForStop`을 표시한다. 새 수신부는 이 상태를 지연 없이 표시한다.
+2. 복구 컨트롤러는 두 목록의 합집합에 있는 워커 전체를 읽는다. JobSet은 해당 이름의 404, Workload는 옛 JobSet 소유 객체 없음, Pod는 `jobset.sigs.k8s.io/jobset-name` 라벨 결과 없음이 필요하다. 조회 타임아웃·권한 오류·불완전한 응답은 증거를 생산하지 않는다. 강제로 API 객체를 삭제하는 절차에 대한 증거로 사용하지 않는다.
+3. 복구 컨트롤러가 RR `resourceVersion`으로 보호된 PATCH로 **`devoops/worker-stop-verified`** 에 아래 형태의 JSON 문자열을 기록한다. 새 RR 또는 다른 실행 세대에 재사용할 수 없다.
+
+```json
+{
+  "schemaVersion": 1,
+  "source": "recovery-controller-worker-api",
+  "kind": "automatic",
+  "requestId": "fault-1",
+  "requestUid": "rr-uid",
+  "jobId": "j1",
+  "generation": 2,
+  "toGeneration": 3,
+  "namespace": "training",
+  "jobset_name": "job-j1-g0002",
+  "clusters": ["eks-a", "eks-b"],
+  "confirmed_at": "2026-11-30T03:00:00+00:00",
+  "checks": [
+    {"cluster": "eks-a", "kind": "automatic", "detail": "JobSet, Workload and Pod absent"},
+    {"cluster": "eks-b", "kind": "automatic", "detail": "JobSet, Workload and Pod absent"}
+  ]
+}
+```
+
+4. relocator는 현재 RR UID·요청 ID·옛 JobSet·옛/새 세대·현재 워커 합집합을 대조하고, 모든 워커에 검사가 하나씩 있어야 수용한다. 워커 목록이 바뀌면 새 증거를 기다린다. 종료 마감 전 `WaitingForStop`에서만 수용하고 `Held`를 이 주석으로 해제하지 않는다. 수용한 객체는 수정 없이 `status.recoveryProgress.oldRunStopEvidence`에 담고 `OLD_RUN_STOPPED`를 보고한다.
+5. 복구 컨트롤러는 status 객체와 RR 주석을 대조해 펜싱 표에 `OLD_RUN_STOPPED`를 조건부 기록한 뒤 기존 `devoops/recovery-stop-recorded: "true"`로 ACK한다. relocator는 ACK 뒤 새 JobSet을 제출한다.
+
+## 활성화 및 전환
+
+`worker_stop_input` 기본값은 비활성이다. 활성화는 execute 모드와 `relocation_status_input`을 필요로 한다. 각 워커에서 `training`의 `jobsets/get`, `workloads/list`, `pods/list`만 허용하는 자격 증명을 발급하고 토큰·CA를 컨트롤러에 파일로 마운트한다. 토큰 값은 JSON 설정에 저장하지 않는다.
+
+```json
+{
+  "worker_stop_input": {
+    "enabled": true,
+    "workers": {
+      "eks-a": {
+        "server": "https://worker-api.example.invalid",
+        "ca_file": "/var/run/worker-stop/eks-a/ca.crt",
+        "token_file": "/var/run/worker-stop/eks-a/token"
+      }
+    }
+  }
+}
+```
+
+배포 전에 관리 클러스터 입장 정책에서 신규 어노테이션의 작성 권한을 복구 컨트롤러로 제한하고, 워커 재지명이 중단된 뒤에만 수신부가 `WaitingForStop`에 진입하는지 확인한다. 실제 대상 워커를 모두 등록한다. 기존 relocator 조회는 새 수신부와 읽기 권한을 배포하고 전체 경로를 EKS에서 확인한 뒤 제거한다.
