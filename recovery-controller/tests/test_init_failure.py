@@ -131,6 +131,63 @@ class InitPolicyTests(unittest.TestCase):
         self.flow.tick(self.store.get(signal['event_id']))
         self.assertEqual(self.store.fencing.item['retry_count'], 1)
 
+    def test_non_transient_connection_failure_holds_without_any_recovery_side_effect(self):
+        before = copy.deepcopy(self.store.fencing.item)
+        signal = event(4, detail={'transient': False})
+        result = self.process(signal)
+        self.assertEqual(result['state'], 'HOLD')
+        self.assertEqual(result['failure_class'], 'INIT_NON_TRANSIENT_FAILURE')
+        self.assertEqual(self.store.fencing.item, before)
+        self.assertEqual(self.store.fencing.calls, [])
+        self.assertEqual(self.store.table.blocks, {})
+        self.assertEqual(self.requests.calls, [])
+        self.assertEqual(self.flow.tick(self.store.get(signal['event_id']))['state'], 'HOLD')
+
+    def test_explicit_transient_failure_keeps_bounded_group_retry(self):
+        signal = event(4, detail={'transient': True})
+        self.assertEqual(self.process(signal)['state'], 'CLAIMED')
+        self.assertEqual(self.flow.tick(self.store.get(signal['event_id']))['state'], 'REQUESTED')
+        self.assertEqual(self.store.fencing.item['retry_count'], 1)
+
+    def test_invalid_transient_hint_holds_instead_of_coercing_truthiness(self):
+        for detail in [None, [], 'false', {'transient': None}, {'transient': 'false'},
+                       {'transient': 0}, {'transient': 1}]:
+            with self.subTest(detail=detail):
+                self.store.events.clear()
+                result = self.process(event(4, detail=detail))
+                self.assertEqual(result['state'], 'HOLD')
+                self.assertEqual(result['failure_class'], 'INIT_FAILURE_DETAIL_INVALID')
+                self.assertEqual(self.store.fencing.item['generation'], 1)
+                self.assertEqual(self.store.fencing.calls, [])
+                self.assertEqual(self.requests.calls, [])
+
+    def test_first_run_missing_uid_is_never_filled_from_registered_placement(self):
+        for key in ['pod_uid', 'jobset_uid']:
+            with self.subTest(key=key):
+                self.store.events.clear()
+                signal = event(4, **{key: None})
+                result = self.process(signal)
+                self.assertEqual(result['state'], 'HOLD')
+                self.assertEqual(result['failure_class'], 'INIT_IDENTITY_MISSING')
+                self.assertIsNone(result['event'][key])
+                self.assertEqual(self.store.fencing.calls, [])
+
+    def test_first_run_uid_requires_current_placement_generation_and_cluster(self):
+        for changes in [dict(jobset_uid=None), dict(jobset_uid='other'),
+                        dict(placement_generation=2), dict(cluster='eks-b')]:
+            with self.subTest(changes=changes):
+                self.store.events.clear()
+                self.store.nodes.update(placement_generation=1, jobset_uid='initial-uid', cluster='eks-a')
+                self.store.nodes.update(changes)
+                result = self.process(event(4))
+                self.assertEqual(result['state'], 'HOLD')
+                self.assertEqual(result['failure_class'], 'INIT_IDENTITY_UNVERIFIED')
+                self.assertEqual(self.store.fencing.calls, [])
+                self.assertEqual(self.requests.calls, [])
+
+    def test_non_transient_hint_does_not_disable_corrupt_checkpoint_fallback(self):
+        self.assertEqual(decision(event(7, detail={'transient': False}))['action'], 'RETRY_GROUP')
+
     def test_connection_failure_limit_emits_actual_count(self):
         self.store.fencing.item['retry_count'] = 3
         result = self.process(event(4))
@@ -328,6 +385,15 @@ class PodAdapterTests(unittest.TestCase):
         self.assertEqual(signal['checkpoint'], {'generation': 1, 'step': 750})
         self.assertEqual(signal['init_reason'], 'corrupt')
 
+    def test_termination_report_non_transient_failure_holds(self):
+        pod = self.pod()
+        pod['status']['initContainerStatuses'][0]['state']['terminated']['message'] = json.dumps({
+            'exit_code': 4, 'reason': 'download_failed',
+            'detail': {'transient': False, 'elapsed': 1.5, 'error': 'AccessDenied'}})
+        signal = self.collect(pod)
+        self.assertEqual(signal['detail'], {'transient': False})
+        self.assertEqual(decision(signal)['action'], 'HOLD')
+
     def test_bad_report_never_uses_legacy_checkpoint(self):
         pod = self.pod()
         terminated = pod['status']['initContainerStatuses'][0]['state']['terminated']
@@ -337,3 +403,4 @@ class PodAdapterTests(unittest.TestCase):
                              checkpoint={'generation': 1, 'step': 1000})
             self.assertEqual(signal['exit_code'], 7)
             self.assertEqual(decision(signal)['action'], 'HOLD')
+

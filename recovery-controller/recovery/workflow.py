@@ -216,9 +216,13 @@ class Workflow:
                 placement = self.store.placement(e['job_id'])
                 expected_uid = fence.get('new_jobset_uid') if fence.get('recovery_id') else placement.get('jobset_uid')
                 expected_cluster = fence.get('owner') or placement.get('cluster')
-                placement_current = fence.get('recovery_id') or placement.get('placement_generation') == e['generation']
+                placement_current = fence.get('recovery_id') or (
+                    placement.get('placement_generation') == e['generation']
+                    and placement.get('cluster') == e['cluster'])
                 if (not fence or not placement_current or expected_uid != e['jobset_uid'] or expected_cluster != e['cluster']):
-                    return self.store.save(rid, state='HOLD', action='HOLD', reason='verified current init JobSet identity required')
+                    return self.store.save(rid, state='HOLD', action='HOLD',
+                                           failure_class='INIT_IDENTITY_UNVERIFIED',
+                                           reason='verified current init JobSet identity required')
             if e['exit_code'] == 7 and not own_replay:
                 failed = e['checkpoint']
                 expected_gen = fence.get('recovery_resume_gen') if fence.get('recovery_id') else fence.get('approved_gen')
@@ -333,3 +337,4 @@ class Workflow:
                                evidence_progress_id=placement['progress']['event_id'],
                                evidence_placement_id=placement['placement_evidence']['event_id'],
                                evidence_completed_step=placement['progress']['completed_step'])
+

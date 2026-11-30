@@ -22,6 +22,9 @@ def lifecycle_failure(envelope):
     event.update(component='ckpt-init', category='app',
                  exit_code=payload.get('exit_code'), pod_uid=payload.get('pod_uid'),
                  jobset_uid=payload.get('jobset_uid'))
+    if 'detail' in payload:
+        from recovery.init_failure import failure_detail
+        event['detail'] = failure_detail(payload['detail'])
     rank = payload.get('rank')
     if rank is not None:
         if type(rank) is not int or rank < 0:
@@ -86,3 +89,4 @@ def create_clients(config):
         'auto.offset.reset':'earliest'}))
     producer = Producer(base)
     return consumer, producer
+
