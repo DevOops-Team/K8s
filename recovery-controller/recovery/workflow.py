@@ -30,7 +30,8 @@ def validate_event(event):
 
 
 class Workflow:
-    def __init__(self, store, executor, execute=False, evidence_policy=None, clock=time.time, straggler_capacity=None):
+    def __init__(self, store, executor, execute=False, evidence_policy=None, clock=time.time, straggler_capacity=None, tracer=None):
+        self.tracer = tracer
         self.straggler_capacity = straggler_capacity
         self.store, self.executor, self.execute = store, executor, execute
         self.evidence_policy, self.clock = policy_config(evidence_policy), clock
@@ -93,8 +94,8 @@ class Workflow:
         validate_event(event)
         # New envelope context must not change an existing payload's inbox digest
         # across upgrades or refresh ordering when Kafka redelivers the same ID.
-        payload = {key: value for key, value in event.items()
-                   if key not in ('classification_type', 'classification_occurred_at')}
+        from runtime.tracing import business_event
+        payload = business_event(event)
         canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'))
         self.store.accept(event, hashlib.sha256(canonical.encode()).hexdigest())
 

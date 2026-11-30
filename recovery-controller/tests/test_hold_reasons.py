@@ -1,0 +1,85 @@
+import copy
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from integrations.dynamodb import Store
+from recovery.hold_reason import hold_reason_code
+from recovery.retry_policy import Runner
+from test_checkpoint_contract import WarningProducer
+
+
+class HoldReasonTests(unittest.TestCase):
+    def test_init_and_stage_reasons_have_finite_labels(self):
+        cases = {
+            'ckpt-init requires pod_uid and jobset_uid from the producer': 'init_identity_missing',
+            'init failure is not transient; verify permissions and configuration before retry': 'init_non_transient_failure',
+            'init transient hint must be a boolean; inspect failure details before retry': 'init_detail_invalid',
+            'verified current init JobSet identity required': 'init_jobset_unverified',
+            'stage deadline exceeded: REQUESTED': 'stage_timeout',
+            'API attempt budget exhausted: REQUESTED (OSError)': 'api_attempts_exhausted',
+            'straggler_capacity_unknown': 'straggler_capacity_unknown',
+            'HOLD': 'classifier_hold',
+        }
+        for reason, code in cases.items():
+            self.assertEqual(hold_reason_code(reason), code)
+        for unknown in ['secret-token-abc', 'job-123-node-1', None, ['bad']]:
+            self.assertEqual(hold_reason_code(unknown), 'other')
+
+    def test_durable_hold_reason_and_counter_count_transitions_not_retry_number(self):
+        item = dict(state='RECEIVED', event={'event_id':'e1', 'job_id':'j1'}, retry_count=1)
+        class Table:
+            def update_item(self, **kw):
+                old = copy.deepcopy(item)
+                for name, key in kw['ExpressionAttributeNames'].items():
+                    item[key] = kw['ExpressionAttributeValues'][':'+name[1:]]
+                return {'Attributes': old if kw['ReturnValues']=='ALL_OLD' else copy.deepcopy(item)}
+        metrics = SimpleNamespace(record_hold=Mock(), record_rejected=Mock())
+        with patch.dict('sys.modules', {'runtime.metrics': metrics}), patch('builtins.print'):
+            store = Store(Table(), Mock())
+            reason = 'ckpt-init requires pod_uid and jobset_uid from the producer'
+            first = store.save('e1', state='HOLD', reason=reason)
+            store.save('e1', state='HOLD', reason=reason)
+        self.assertEqual(first['hold_reason_code'], 'init_identity_missing')
+        self.assertEqual(first['retry_count'], 1)
+        metrics.record_hold.assert_called_once_with('j1', reason)
+
+    def test_hold_outbox_carries_reason_code_without_restarting_recovery(self):
+        store = Mock()
+        record = dict(event={'event_id':'e1', 'job_id':'j1', 'generation':1},
+                      state='HOLD', reason='ckpt-init requires pod_uid and jobset_uid from the producer')
+        store.save.side_effect = lambda rid, **v: record.update(v) or copy.deepcopy(record)
+        producer = WarningProducer()
+        Runner(store, Mock(), producer, 'recovery.action').deliver(record, 0)
+        self.assertEqual(producer.payload['type'], 'recovery.held')
+        self.assertEqual(producer.payload['reason_code'], 'init_identity_missing')
+        self.assertEqual(producer.payload['payload']['reason_code'], 'init_identity_missing')
+
+
+class DiagnosticTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = Path(__file__).resolve().parents[1] / 'tools/inspect_holds.py'
+        spec = importlib.util.spec_from_file_location('inspect_holds', path)
+        cls.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.tool)
+
+    def test_scan_reads_all_pages_and_never_writes(self):
+        table = Mock()
+        table.scan.side_effect = [{'Items':[{'id':1}], 'LastEvaluatedKey':{'pk':'next'}}, {'Items':[{'id':2}]}]
+        self.assertEqual(list(self.tool.records(table, '22ef4b25')), [{'id':1}, {'id':2}])
+        self.assertEqual(table.scan.call_args.kwargs['ExclusiveStartKey'], {'pk':'next'})
+        table.put_item.assert_not_called()
+        table.update_item.assert_not_called()
+
+    def test_summary_excludes_raw_credential_and_progress_payloads(self):
+        result = self.tool.summarize(dict(state='HOLD', retry_count=1,
+            reason='ckpt-init requires pod_uid and jobset_uid from the producer',
+            event=dict(job_id='22ef4b25', event_id='e1', raw={'token':'DO-NOT-PRINT'}),
+            progress={'secret':'DO-NOT-PRINT'}))
+        self.assertEqual(result['reason_code'], 'init_identity_missing')
+        self.assertEqual(result['retry_count'], 1)
+        self.assertNotIn('DO-NOT-PRINT', json.dumps(result))

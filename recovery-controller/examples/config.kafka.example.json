@@ -55,5 +55,11 @@
   "self_fence_input": {
     "enabled": false,
     "producer_contract_confirmed": false
+  },
+  "tracing": {
+    "enabled": true,
+    "endpoint": "http://172.30.0.35:4318/v1/traces",
+    "timeout_seconds": 2,
+    "queue_size": 128
   }
 }

@@ -75,6 +75,12 @@ def accept_message(consumer, workflow, msg, registry=None):
     headers = dict(msg.headers() or []) if hasattr(msg, 'headers') else {}
     if headers.get('rule_version'):
         event = dict(event, rule_version=headers['rule_version'].decode('utf-8'))
+    from runtime.tracing import traceparent
+    parent = traceparent(event.get('traceparent')) or traceparent(envelope.get('traceparent')) or traceparent(headers.get('traceparent'))
+    if parent:
+        event = dict(event, traceparent=parent)
+    else:
+        event = {key: value for key, value in event.items() if key not in ('traceparent', 'tracestate')}
     workflow.accept(event)
     consumer.commit(message=msg, asynchronous=False)
     return not lifecycle

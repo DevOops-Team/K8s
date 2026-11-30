@@ -97,6 +97,8 @@ def validate_config(config):
         raise ValueError('API policy requires 3 total attempts')
     if merged['kafka_max_backoff_seconds'] < merged['kafka_backoff_seconds']:
         raise ValueError('Kafka maximum backoff must be >= initial backoff')
+    from runtime.tracing import settings as tracing_settings
+    tracing_settings(config.get('tracing'))
     return config
 
 
@@ -178,3 +180,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+

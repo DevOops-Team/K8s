@@ -72,12 +72,19 @@ class Store:
                 raise
             old = self.get(event['event_id'])
             if old.get('digest') != digest:
-                raise ValueError('event_id reused with different content') from exc
+                from runtime.tracing import business_event
+                if dynamo_value(business_event(old['event'])) != dynamo_value(business_event(event)):
+                    raise ValueError('event_id reused with different content') from exc
+                # Older inbox digests included traceparent. Keep the first record/context immutable.
+
 
     def get(self, rid):
         return inbox_record(self.table.get_item(Key={'pk':'event#'+rid}, ConsistentRead=True)['Item'])
 
     def save(self, rid, **values):
+        if values.get('state') == 'HOLD':
+            from recovery.hold_reason import hold_reason_code
+            values['hold_reason_code'] = hold_reason_code(values.get('reason'))
         values['updated_at'] = int(time.time())
         names = {'#'+str(i):k for i,k in enumerate(values)}
         vals = {':'+str(i):v for i,v in enumerate(values.values())}
@@ -92,6 +99,10 @@ class Store:
                 from runtime.metrics import record_hold, record_rejected
                 record = record_hold if state == 'HOLD' else record_rejected
                 record(previous['event'].get('job_id'), values.get('reason'))
+                print(json.dumps(dict(component='recovery-transition', event_id=rid,
+                    job_id=previous['event'].get('job_id'), previous_state=previous.get('state'), state=state,
+                    reason_code=values.get('hold_reason_code'),
+                    failure_class=values.get('failure_class', previous.get('failure_class')))), flush=True)
             return inbox_record({**previous, **values})
         return inbox_record(previous)
 
@@ -611,3 +622,4 @@ class Store:
         else:
             from runtime.metrics import record_hold
             record_hold(None, 'watchdog_missing_and_no_gpu_fault')
+
