@@ -64,7 +64,9 @@ def original(kube, job_id):
     return json.loads(cm.data['jobset.json'])
 
 
-def create_rr(kube, name, recovery_id, action, job_id, gen, nodes=None, clusters=None, reason="hardware"):
+def create_rr(kube, name, recovery_id, action, job_id, gen, nodes=None, clusters=None, reason="hardware",
+              source=None, old_nodes=None):
+    """source·old_nodes는 복구 컨트롤러가 spec.sourceCluster·spec.nodes로 주는 원래 클러스터·옛 세대 노드 (GPU-295)"""
     spec = {"requestId": recovery_id, "action": action, "jobRef": f"{NS}/{jsname(job_id, gen)}", "reason": reason,
             "toGeneration": gen + 1}
     orig = original(kube, job_id)
@@ -77,6 +79,10 @@ def create_rr(kube, name, recovery_id, action, job_id, gen, nodes=None, clusters
         spec["excludeNodes"] = list(nodes)
     if clusters:
         spec["excludeClusters"] = list(clusters)
+    if source:
+        spec["sourceCluster"] = source
+    if old_nodes:
+        spec["nodes"] = [{"name": n} for n in old_nodes]
     body = {"apiVersion": f"{K.RR_GROUP}/{K.RR_VERSION}", "kind": "RelocationRequest",
             "metadata": {"name": name, "namespace": NS}, "spec": spec}
     try:
@@ -89,10 +95,11 @@ def create_rr(kube, name, recovery_id, action, job_id, gen, nodes=None, clusters
              f", 격리 {nodes}" if nodes else "")
 
 
-def relocate(kube, name, recovery_id, action, job_id, nodes=None, clusters=None, reason="hardware"):
+def relocate(kube, name, recovery_id, action, job_id, nodes=None, clusters=None, reason="hardware",
+             source=None, old_nodes=None):
     """세대 +1 -> RR 생성 (복구 컨트롤러가 하는 순서). 반환: 새 세대 JobSet 이름"""
     gen = advance_generation(kube, job_id, recovery_id)
-    create_rr(kube, name, recovery_id, action, job_id, gen, nodes, clusters, reason)
+    create_rr(kube, name, recovery_id, action, job_id, gen, nodes, clusters, reason, source, old_nodes)
     return jsname(job_id, gen + 1)
 
 
@@ -220,6 +227,21 @@ def prefers_spare(js):
     return True
 
 
+def preferred_nodes(js):
+    """Pod 템플릿의 옛 노드 선호(preferred hostname In) 노드 목록, 없으면 []. required hostname 고정이 있으면 None (GPU-312)"""
+    found = []
+    for rj in js["spec"]["replicatedJobs"]:
+        node = ((rj["template"]["spec"]["template"]["spec"].get("affinity") or {}).get("nodeAffinity") or {})
+        required = (node.get("requiredDuringSchedulingIgnoredDuringExecution") or {}).get("nodeSelectorTerms") or []
+        if any(e.get("key") == "kubernetes.io/hostname" for t in required for e in t.get("matchExpressions") or []):
+            return None
+        for p in node.get("preferredDuringSchedulingIgnoredDuringExecution") or []:
+            for e in (p.get("preference") or {}).get("matchExpressions") or []:
+                if e.get("key") == "kubernetes.io/hostname" and e.get("operator") == "In":
+                    found = sorted(set(found) | set(e.get("values") or []))
+    return found
+
+
 def tolerates_spare(js):
     for rj in js["spec"]["replicatedJobs"]:
         for t in rj["template"]["spec"]["template"]["spec"].get("tolerations") or []:
@@ -335,6 +357,41 @@ def placeholder_phase(kube, worker):
     return ps[0].status.phase if ps else None
 
 
+OCCUPIER_NS = "default"
+OCCUPIER_LABEL = "e2e-occupier"
+
+
+def occupy(kube, worker, node_name, timeout=60):
+    """다른 잡이 그 노드 GPU를 먼저 차지한 상황. 스케줄러를 거치지 않고 nodeName으로 GPU 1장 Pod를 올린다.
+    Kueue·디스패처와 무관한 Pod지만 디스패처의 노드 빈자리 계산과 스케줄러는 이 Pod를 센다."""
+    name = f"occupy-{node_name}"[:63]
+    body = {"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": OCCUPIER_NS, "labels": {"app": OCCUPIER_LABEL}},
+            "spec": {"nodeName": node_name, "restartPolicy": "Never", "terminationGracePeriodSeconds": 0,
+                     "tolerations": [{"operator": "Exists"}],
+                     "containers": [{"name": "c", "image": "busybox",
+                                     "resources": {"requests": {K.GPU: 1}, "limits": {K.GPU: 1}}}]}}
+    kube.wcore(worker).create_namespaced_pod(OCCUPIER_NS, body, _request_timeout=T)
+    ok = C.wait_until(lambda: kube.wcore(worker).read_namespaced_pod(name, OCCUPIER_NS, _request_timeout=T)
+                      .status.phase == "Running", timeout)
+    precondition(ok is not None, f"{worker}/{node_name} 점유 Pod가 {timeout}s 안에 Running 안 됨")
+    log.info("  %s/%s를 다른 Pod가 점유", worker, node_name)
+
+
+def release_occupiers(kube, workers=None):
+    for w in workers or WORKERS:
+        kube.wcore(w).delete_collection_namespaced_pod(OCCUPIER_NS, label_selector=f"app={OCCUPIER_LABEL}",
+                                                       grace_period_seconds=0, _request_timeout=T)
+
+
+def gpu_nodes(kube, worker):
+    """예비가 아닌 GPU(학습) 노드 이름"""
+    spare = set(spare_nodes(kube, worker))
+    return sorted(n.metadata.name for n in kube.wcore(worker).list_node(label_selector=K.GPU_NODE_SELECTOR,
+                                                                         _request_timeout=T).items
+                  if n.metadata.name not in spare)
+
+
 def first_node(kube, worker, js_name):
     """잡 Pod 하나가 올라간 노드 (고장 노드로 쓸 것)"""
     nodes = running_nodes(kube, worker, js_name)
@@ -404,8 +461,8 @@ def check_resubmission(check, kube, job_id, new, rr_name, recovery_id, *, target
     check.eq("재제출본 우선순위", labels.get(K.LABEL_PRIORITY), K.PRIORITY_RECOVERY)
     check.eq("재제출본 recovery-id", ann.get(K.ANN_RECOVERY_ID), recovery_id)
     check.true("재제출본 예비 노드 toleration", tolerates_spare(js))
-    pinned = bool(st.get("pinnedNodes"))
-    check.eq("재제출본 예비 선호 (노드 고정 없을 때만)", prefers_spare(js), not pinned)
+    check.true("재제출본 예비 선호", prefers_spare(js))
+    check.eq("재제출본 옛 노드 선호 = status.pinnedNodes (고정 아님)", preferred_nodes(js), sorted(st.get("pinnedNodes") or []))
     check.eq("재제출본 target-cluster", ann.get(K.ANN_TARGET), target)
     check.eq("재제출본 원래 클러스터 선호", ann.get(K.ANN_PREFERRED), preferred)
     if exclude is not None:
