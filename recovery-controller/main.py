@@ -55,6 +55,9 @@ def validate_config(config):
     from integrations.stop_evidence import stop_config
     if stop_config(config.get('verified_stop_input'))['enabled'] and not relocation_status['enabled']:
         raise ValueError('verified stop input requires relocation status input and execute mode')
+    from integrations.worker_stop import worker_stop_config
+    if worker_stop_config(config.get('worker_stop_input'))['enabled'] and not relocation_status['enabled']:
+        raise ValueError('worker stop input requires relocation status input and execute mode')
     from integrations.self_fence import self_fence_config
     if self_fence_config(config.get('self_fence_input'))['enabled'] and not relocation_status['enabled']:
         raise ValueError('self fence input requires relocation status input and execute mode')

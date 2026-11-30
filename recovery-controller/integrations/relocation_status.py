@@ -4,6 +4,7 @@ import json
 import time
 
 from integrations.dynamodb import RecoveryBlocked
+from integrations.worker_stop import SOURCE as WORKER_STOP_SOURCE
 
 
 def status_config(value=None):
@@ -19,10 +20,12 @@ def status_config(value=None):
 
 
 class RelocationStatusInput:
-    def __init__(self, store, namespace, clock=time.time, allow_self_fence=False, verified_stop_input=None):
+    def __init__(self, store, namespace, clock=time.time, allow_self_fence=False, verified_stop_input=None,
+                 worker_stop_input=None):
         self.store, self.namespace, self.clock = store, namespace, clock
         self.allow_self_fence = allow_self_fence
         self.verified_stop_input = verified_stop_input
+        self.worker_stop_input = worker_stop_input
 
     def __call__(self, event, request):
         """No field inference from phase/message/timestamps in the old status format."""
@@ -62,6 +65,11 @@ class RelocationStatusInput:
                        for c in evidence['checks'])
                 or set(c['cluster'] for c in evidence['checks']) != set(evidence['clusters'])):
             raise RecoveryBlocked('complete old-run stop evidence required')
+        if evidence.get('source') == WORKER_STOP_SOURCE:
+            if self.worker_stop_input is None:
+                raise RecoveryBlocked('worker stop input is disabled')
+            if not self.worker_stop_input.validate_status(event, request, evidence):
+                return False
         if (evidence['kind'] == 'manual' or evidence.get('verificationId')
                 or (self.verified_stop_input is not None and
                     (evidence['kind'] == 'ec2' or any(c['kind'] == 'ec2' for c in evidence['checks'])))
