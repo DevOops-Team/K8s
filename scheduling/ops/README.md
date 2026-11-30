@@ -116,7 +116,7 @@ Git revision 반영 여부와 Argo Synced·Healthy는 Argo 담당자가 확인�
 | 클러스터 이름 | `training/devoops-cluster-info` ConfigMap의 `CLUSTER_NAME=eks-a/b/c` |
 | 예비 Pod (kind) | `training/spare-placeholder` Deployment, priorityClassName `spare-placeholder`, 라벨 `app=spare-placeholder`. EKS는 예비 노드그룹으로 대신 |
 | 예비 용량 | 학습 노드와 분리한 예비 GPU 노드, `devoops/spare=true:NoSchedule` taint와 해당 toleration |
-| relocator | `platform/relocator`(kind) · `kueue-system/relocator`(EKS) ServiceAccount, nodes get/list/patch, training의 jobsets get·workloads list·pods list |
+| relocator | `platform/relocator`(kind) · `kueue-system/relocator`(EKS) ServiceAccount, nodes get/list/patch만 (노드 cordon·taint). 옛 실행 종료 조회 권한은 복구 컨트롤러 쪽 `recovery-worker-stop` (GPU-303) |
 
 MultiKueue가 JobSet을 복사할 수 있는 워커 접속 권한과 학습/복구 GPU 용량에 맞는 큐 quota도 구성한다.
 예비 Pod는 GPU를 요청하고 낮은 우선순위로 복구 잡에 선점돼야 한다. 실제 EKS에는 KWOK 설정을 넣지 않는다.

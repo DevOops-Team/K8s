@@ -443,19 +443,21 @@ class StopOld(unittest.TestCase):
         self.assertEqual(ev["confirmed_by"], "relocator")
         self.assertTrue(ev["recorded_by"])
 
-    def test_mixed_api_and_controller_self_fence_evidence(self):
+    def test_self_fence_evidence_for_every_worker(self):
+        # relocator는 워커를 조회하지 않으므로 워커마다 컨트롤러가 준 자기 펜싱 확인이 있어야 한다 (GPU-303)
         co = FakeCO()
         co.delete_namespaced_custom_object = mock.Mock()
         x = ctx(co, sourceCluster="worker1", seenClusters=["worker2"], isolatedAt="t")
+        x.workers = mock.Mock()
         with elapsed(30), on_worker(None), mock.patch.object(
-                relocator, "gone_on", side_effect=[(True, "absent"), (False, relocator.Unreachable("offline"))]), \
-                mock.patch.object(relocator, "self_fence_stop_evidence", return_value=(True, "controller verified stop")):
+                relocator, "self_fence_stop_evidence", return_value=(True, "controller verified stop")):
             relocator.stop_old(x)
+        x.workers.get.assert_not_called()
         ev = co.status["recoveryProgress"]["oldRunStopEvidence"]
         self.assertEqual(ev["kind"], "self_fence")
         self.assertEqual(ev["clusters"], ["worker1", "worker2"])
         self.assertEqual(ev["checks"], [
-            {"cluster": "worker1", "kind": "automatic", "detail": "absent"},
+            {"cluster": "worker1", "kind": "self_fence", "detail": "controller verified stop"},
             {"cluster": "worker2", "kind": "self_fence", "detail": "controller verified stop"}])
 
     def test_spec_deadline_controls_stop_transition(self):
@@ -560,7 +562,7 @@ if __name__ == "__main__":
 
 
 class ObserveCancel(unittest.TestCase):
-    def test_cancels_both_generations_and_waits_for_worker(self):
+    def test_cancels_both_generations_and_waits_on_manager_only(self):
         from types import SimpleNamespace
 
         co = FakeCO()
@@ -572,13 +574,14 @@ class ObserveCancel(unittest.TestCase):
         ])
         x = ctx(co, annotations={K.ANN_CANCEL: "observe_mode_cancel"})
         x.mgr = object()
-        x.workers = SimpleNamespace(get=lambda: {"worker1": object()})
-        with mock.patch.object(relocator, "gone_on", side_effect=[(True, ""), (False, "unreachable")]):
+        x.workers = mock.Mock()
+        with mock.patch.object(relocator, "gone_on_manager", side_effect=[(True, ""), (False, "남아 있음")]):
             relocator.step(x, [])
         self.assertEqual([item[2] for item in co.deleted], ["old", "new"])
         self.assertNotEqual(co.status.get("phase"), "Cancelled")
         co.get_namespaced_custom_object.side_effect = client.ApiException(status=404)
-        with mock.patch.object(relocator, "gone_on", return_value=(True, "")) as gone:
+        with mock.patch.object(relocator, "gone_on_manager", return_value=(True, "")) as gone:
             relocator.step(x, [])
-        self.assertEqual(gone.call_count, 4)
+        self.assertEqual(gone.call_count, 2)   # 옛·새 세대, 관리 클러스터만
         self.assertEqual(co.status["phase"], "Cancelled")
+        x.workers.get.assert_not_called()
