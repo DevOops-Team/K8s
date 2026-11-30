@@ -34,7 +34,10 @@ JobSet 생성도 같은 이름으로 다시 해도 결과가 같아서(409 -> �
   acceptedAt -> isolatedAt -> stoppedAt -> resubmittedAt -> admittedAt (Done)
 
 시간 값은 복구 컨트롤러 제한 시간(장애 복구 규약 2절)에 맞춘다:
-  옛 실행 종료: spec.stopDeadline(없으면 요청 생성 + 15분) -> 넘으면 Held, 컨트롤러 검증 증거·확인 어노테이션으로만 재개
+  옛 실행 종료: 관리 클러스터 옛 Workload가 사라지면 바로 WaitingForStop. 컨트롤러가 이것을 보고 워커 API로 옛
+    JobSet·Workload·Pod 소멸을 확인해 devoops/worker-stop-verified를 붙이면 그대로 종료 증거로 쓴다 (GPU-318, 마감 전만).
+    relocator 자체 워커 조회는 이 경로를 EKS에서 확인할 때까지 함께 둔다.
+    spec.stopDeadline(없으면 요청 생성 + 15분) -> 넘으면 Held, 컨트롤러 검증 증거·확인 어노테이션으로만 재개
     워커 API에 접속이 안 되면 컨트롤러가 확인한 사이드카 자기 펜싱 기록(devoops/self-fence-verified,
     SELF_FENCE_EVIDENCE)를 종료 증거로 쓴다 (기본 on, 주석은 컨트롤러가 켰을 때만 붙음). EC2·S3·DynamoDB는 직접 조회하지 않는다.
     API는 살아 있는데 옛 객체가 남는 장애(노드그룹 0대 등)는 컨트롤러가 검증한 종료 증거
@@ -59,7 +62,7 @@ import leader
 import recovery_render as R
 
 INTERVAL = int(os.getenv("INTERVAL_SECONDS", "5"))
-STOP_WAIT_SECONDS = int(os.getenv("STOP_WAIT_SECONDS", "120"))    # 옛 잡이 이 시간 안에 안 내려가면 WaitingForStop으로 알림
+STOP_WAIT_SECONDS = int(os.getenv("STOP_WAIT_SECONDS", "120"))    # 관리 클러스터 옛 Workload가 이 시간 안에 안 사라지면 message로 알림
 # 복구 컨트롤러는 옛 실행 종료를 15분 기다린 뒤 HOLD한다 (장애 복구 규약 2절). 그 뒤에 실행기가 혼자 재제출하지 않게
 # spec.stopDeadline(없으면 RR 생성 + 이 시간)이 지나면 Held. 확인 어노테이션(수동 재개)만 받는다
 STOP_HOLD_SECONDS = int(os.getenv("STOP_HOLD_SECONDS", "900"))
@@ -313,6 +316,47 @@ def verified_stop_evidence(x: Ctx):
     return rec, f"복구 컨트롤러 검증 종료 증거 ({kind}, {', '.join(sorted(clusters))}, {rec['verificationId'][:12]})"
 
 
+def worker_stop_evidence(x: Ctx):
+    """복구 컨트롤러가 워커 API로 확인한 평소 종료 증거(devoops/worker-stop-verified, GPU-318). (증거 dict 또는 None, 이유)
+    relocator가 워커를 조회하는 대신 받는 경로다 (판단은 컨트롤러, ADR-50). 이 요청·옛 세대·옛 잡과 묶이고,
+    clusters가 지금 relocator가 아는 옛 복사본 워커(sourceCluster+seenClusters)와 정확히 같고,
+    워커마다 automatic 검사가 하나씩 있을 때만 쓴다. 워커 목록이 바뀌었으면 새 증거를 기다린다.
+    컨트롤러가 status와 주석의 완전 일치를 대조하므로 받은 값을 고치지 않고 그대로 돌려준다."""
+    raw = x.ann(K.ANN_WORKER_STOP)
+    if not raw:
+        return None, "컨트롤러 워커 종료 증거 없음"
+    try:
+        rec = json.loads(raw)
+    except ValueError:
+        return None, "컨트롤러 워커 종료 증거가 JSON이 아님"
+    if not isinstance(rec, dict):
+        return None, "컨트롤러 워커 종료 증거 형식 오류"
+    ns, name = x.job()
+    uid = x.rr["metadata"].get("uid")
+    expect = {"source": K.WORKER_STOP_SOURCE, "kind": "automatic", "requestId": x.spec["requestId"],
+              "jobId": x.job_id(), "namespace": ns, "jobset_name": name}
+    for k, v in expect.items():
+        if rec.get(k) != v:
+            return None, f"컨트롤러 워커 종료 증거 {k}={rec.get(k)!r} ({v!r} 아님)"
+    if not uid or rec.get("requestUid") != uid:
+        return None, f"컨트롤러 워커 종료 증거 requestUid {rec.get('requestUid')!r}가 이 요청 UID가 아님"
+    for k, v in (("schemaVersion", 1), ("generation", x.old_gen()), ("toGeneration", x.to_gen())):
+        if type(rec.get(k)) is not int or rec[k] != v:
+            return None, f"컨트롤러 워커 종료 증거 {k}={rec.get(k)!r} ({v} 아님)"
+    if not isinstance(rec.get("confirmed_at"), str) or not rec["confirmed_at"]:
+        return None, "컨트롤러 워커 종료 증거 확인 시각 없음"
+    places = old_places(x)
+    if not x.st.get("sourceCluster") or rec.get("clusters") != places:
+        return None, f"컨트롤러 워커 종료 증거 clusters {rec.get('clusters')!r} != 옛 복사본 워커 {places}"
+    checks = rec.get("checks")
+    if (not isinstance(checks, list) or len(checks) != len(places)
+            or any(not isinstance(c, dict) or c.get("kind") != "automatic"
+                   or not isinstance(c.get("detail"), str) or not c["detail"] for c in checks)
+            or sorted(c.get("cluster") for c in checks) != places):
+        return None, "컨트롤러 워커 종료 증거 checks가 워커마다 automatic 검사 하나가 아님"
+    return rec, f"복구 컨트롤러 워커 API 종료 확인 ({', '.join(places)}, {rec['confirmed_at']})"
+
+
 def old_gone_on_worker(x: Ctx, ns, name):
     """옛 잡의 복사본이 있을 수 있는 모든 워커에서 JobSet·Workload·Pod가 전부 없어졌는지. (멈춤확인, 이유)
     볼 곳 = 입장했던 워커(sourceCluster) + 지명만 됐던 워커(seenClusters). 하나라도 확인 못 하면 멈췄다고 보지 않는다"""
@@ -417,11 +461,21 @@ def stop_old(x: Ctx):
                recoveryProgress=progress(x, "OLD_RUN_STOPPED", verified))
         log.info("%s: 옛 실행 멈춤 (%s) -> status OLD_RUN_STOPPED", x.name, vwhy)
         return
+    held = stop_held(x)
+    # 평소 경로 (GPU-318): 컨트롤러가 WaitingForStop을 보고 워커 API로 확인한 증거. 마감 전에만 쓰고 Held는 풀지 않는다.
+    # 컨트롤러가 조회를 시작한 상태(이 루프 시작 때 이미 WaitingForStop)에서 받은 것만 쓴다
+    wrec, wwhy = worker_stop_evidence(x) if mgr_gone and not held else (None, "")
+    if wrec is not None and x.st.get("phase") == "WaitingForStop":
+        x.save(phase="Executing", stoppedAt=kube.now_rfc3339(), message=wwhy,
+               recoveryProgress=progress(x, "OLD_RUN_STOPPED", wrec))
+        log.info("%s: 옛 실행 멈춤 (%s) -> status OLD_RUN_STOPPED", x.name, wwhy)
+        return
     worker_gone, why = (old_gone_on_worker(x, ns, name) if mgr_gone else (False, "관리 클러스터 Workload 남아 있음"))
     if x.ann(K.ANN_STOP_VERIFIED) and verified is None:
         why = f"{why}; {vwhy}"   # 주석은 있는데 못 쓰는 이유를 status에서 보이게
+    if x.ann(K.ANN_WORKER_STOP) and wrec is None and wwhy:
+        why = f"{why}; {wwhy}"
     confirmed = x.ann(K.ANN_STOP_CONFIRMED) == "true"
-    held = stop_held(x)
     if confirmed or (mgr_gone and worker_gone and not held):
         how = f"요청자가 {K.ANN_STOP_CONFIRMED}=true로 확인" if confirmed else f"옛 Workload 삭제 확인 ({why})"
         stopped_at = kube.now_rfc3339()
@@ -450,12 +504,18 @@ def stop_old(x: Ctx):
             x.save(phase="Held", message=msg)
         return
     # 멈춘 게 확인되지 않으면 재제출하지 않는다 (contracts.md: 종료 확인 전 restart 금지 = 이중 실행 방지)
-    # 관리 클러스터 Workload는 워커가 끊겨 있어도 지워진다. 워커 쪽에서 사라진 걸 봐야 멈춘 것
-    if kube.since(x.st["isolatedAt"]) > STOP_WAIT_SECONDS and x.st.get("phase") != "WaitingForStop":
-        msg = (f"옛 실행 종료를 {STOP_WAIT_SECONDS}s 안에 확인 못 함 ({why}) -> 재제출 보류. 옛 실행이 멈춘 걸 확인했으면 "
-               "복구 컨트롤러를 통한 종료 증거 전달이 필요함 (별도 EC2·저장소 조회 안 함)")
-        log.warning("%s: %s", x.name, msg)
+    # 관리 클러스터 Workload는 워커가 끊겨 있어도 지워진다. 워커 쪽에서 사라진 걸 봐야 멈춘 것.
+    # 관리 Workload가 사라져 다시 지명될 일이 없으면 바로 WaitingForStop: 컨트롤러가 이것을 보고 워커 조회를 시작한다 (GPU-318)
+    if mgr_gone and x.st.get("phase") != "WaitingForStop":
+        msg = (f"옛 실행 종료 확인 대기 ({why}) -> 재제출 보류. 복구 컨트롤러의 워커 종료 확인 또는 "
+               "종료 증거 전달이 필요함 (별도 EC2·저장소 조회 안 함)")
+        log.info("%s: %s", x.name, msg)
         x.save(phase="WaitingForStop", message=msg)
+    elif not mgr_gone and kube.since(x.st["isolatedAt"]) > STOP_WAIT_SECONDS:
+        msg = f"관리 클러스터 옛 Workload가 {STOP_WAIT_SECONDS}s 안에 사라지지 않음 -> 재제출 보류"
+        if x.st.get("message") != msg:
+            log.warning("%s: %s", x.name, msg)
+            x.save(message=msg)
 
 
 def stop_kind(checks):
