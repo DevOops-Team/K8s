@@ -44,6 +44,7 @@ JobSet 생성도 같은 이름으로 다시 해도 결과가 같아서(409 -> �
     (devoops/old-run-stop-verified)를 받으면 Held여도 진행한다. 값은 그대로 status에 옮긴다.
   입장 15분 (ADMIT_TIMEOUT_SECONDS)     -> 넘으면 AdmitDelayed, 실패로 끝내지 않음
 """
+import contextlib
 import json
 import os
 import sys
@@ -60,6 +61,7 @@ import keys as K
 import kube
 import leader
 import recovery_render as R
+import relocator_tracing as T
 
 INTERVAL = int(os.getenv("INTERVAL_SECONDS", "5"))
 STOP_WAIT_SECONDS = int(os.getenv("STOP_WAIT_SECONDS", "120"))    # 관리 클러스터 옛 Workload가 이 시간 안에 안 사라지면 message로 알림
@@ -797,7 +799,7 @@ def wanted(rr):
     return phase in ("Done", "Failed") and bool((rr["metadata"].get("annotations") or {}).get(K.ANN_CANCEL))
 
 
-def reconcile(mgr, workers):
+def reconcile(mgr, workers, tracer=None):
     co = kube.kueue(mgr)
     rrs = co.list_cluster_custom_object(K.RR_GROUP, K.RR_VERSION, K.RR_PLURAL)["items"]
     for rr in rrs:
@@ -805,7 +807,9 @@ def reconcile(mgr, workers):
             continue
         x = Ctx(mgr, workers, rr)
         try:
-            step(x, rrs)
+            # 복구 컨트롤러가 남긴 devoops/traceparent가 있으면 그 자식 span (GPU-325). 없거나 틀리면 추적만 생략
+            with (tracer.span(rr, x.st) if tracer else contextlib.nullcontext()):
+                step(x, rrs)
         except PermissionError as e:   # 규칙 위반 요청은 재시도하지 않고 끝냄
             log.warning("%s: 거부 - %s", x.name, e)
             x.save(phase="Failed", message=f"거부: {e}")
@@ -821,13 +825,19 @@ def main():
     mgr = kube.manager_client()
     elector = leader.Elector(kube.manager_client(), "relocator")
     workers = kube.Workers(mgr, own_secret=OWN_SECRET)
-    log.info("시작: interval=%ss (복구 입력은 RR, 외부 저장소·EC2 직접 조회 없음)", INTERVAL)
+    try:
+        tracer = T.Tracer(log=log)
+    except ValueError as e:   # 추적 설정이 틀려도 복구는 돌린다
+        log.warning("추적 끔: %s", e)
+        tracer = None
+    log.info("시작: interval=%ss (복구 입력은 RR, 외부 저장소·EC2 직접 조회 없음) tracing=%s",
+             INTERVAL, "on" if tracer and tracer.config["enabled"] else "off")
     while True:
         if not elector.is_leader():
             time.sleep(1)
             continue
         try:
-            reconcile(mgr, workers)
+            reconcile(mgr, workers, tracer)
         except Exception:  # noqa: BLE001
             log.exception("루프 실패")
         time.sleep(INTERVAL)
