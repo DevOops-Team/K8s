@@ -1,4 +1,5 @@
 import unittest
+from decimal import Decimal
 from unittest.mock import Mock
 from runtime.heartbeat_metrics import HeartbeatMetrics
 
@@ -20,12 +21,13 @@ class HeartbeatMetricsTests(unittest.TestCase):
         self.assertEqual(self.metrics.success, 1)
 
     def test_failed_page_discards_partial_and_old_snapshot(self):
-        self.table.scan.return_value = dict(Items=[self.item])
+        self.table.scan.return_value = dict(Items=[dict(self.item, retry_count=2)])
         self.metrics.refresh(self.table)
         self.table.scan.side_effect = [dict(Items=[self.item], LastEvaluatedKey={'job_id':'j1'}),
                                        OSError('AWS unavailable')]
         self.metrics.refresh(self.table)
         self.assertEqual(self.metrics.rows, {})
+        self.assertEqual(self.metrics.attempts, {})
         self.assertEqual(self.metrics.success, 0)
         self.assertEqual(self.metrics.errors, 1)
 
@@ -70,6 +72,28 @@ class HeartbeatMetricsTests(unittest.TestCase):
         self.assertIn('recovery_fencing_heartbeat_scrape_success 0.0', output())
         self.metrics.failed()
         self.assertIn('recovery_fencing_heartbeat_read_errors_total 1.0', output())
+
+
+    def test_exports_durable_attempts_independently_of_heartbeat(self):
+        from prometheus_client import CollectorRegistry, generate_latest
+        registry = CollectorRegistry()
+        registry.register(self.metrics)
+        without_heartbeat = dict(job_id='j2', generation=4, recovery_attempts_total=Decimal('3'), retry_count=0)
+        self.table.scan.side_effect = [
+            dict(Items=[dict(self.item, retry_count=2)], LastEvaluatedKey={'job_id': 'j1'}),
+            dict(Items=[without_heartbeat, dict(self.item, job_id='j3', recovery_attempts_total=Decimal('1.5')),
+                        dict(self.item, job_id='j4', recovery_attempts_total=-1),
+                        dict(self.item, job_id='j5', recovery_attempts_total=True)]),
+        ]
+        self.assertTrue(self.metrics.refresh(self.table))
+        output = generate_latest(registry).decode()
+        self.assertIn('recovery_attempts_total{job_id="j1"} 2.0', output)
+        self.assertIn('recovery_attempts_total{job_id="j2"} 3.0', output)
+        for job in ('j3', 'j4', 'j5'):
+            self.assertNotIn(f'recovery_attempts_total{{job_id="{job}"}}', output)
+        self.assertIn('generation="1",job_id="j3"} 120.0', output)
+        self.now += 61
+        self.assertNotIn('recovery_attempts_total{job_id=', generate_latest(registry).decode())
 
 
 class HeartbeatRunRecoveryTests(unittest.TestCase):

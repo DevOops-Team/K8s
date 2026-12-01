@@ -6,7 +6,6 @@ from decimal import Decimal
 from recovery.evidence import whole
 
 
-
 class HeartbeatMetrics:
     interval_seconds = 30
 
@@ -36,6 +35,9 @@ class HeartbeatMetrics:
                                 or not isinstance(generation, (int, Decimal))
                                 or generation < 1 or int(generation) != generation):
                             raise ValueError('invalid generation')
+                        count = item.get('recovery_attempts_total', item.get('retry_count'))
+                        if whole(count) and count >= 0:
+                            attempts[job] = int(count)
                         value = item['heartbeat_at']
                         if not isinstance(value, str):
                             raise ValueError('invalid timestamp')
@@ -59,7 +61,7 @@ class HeartbeatMetrics:
 
     def failed(self):
         with self.lock:
-            self.rows, self.success = {}, 0
+            self.rows, self.attempts, self.success = {}, {}, 0
             self.errors += 1
 
     def collect(self):
