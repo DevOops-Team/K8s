@@ -196,6 +196,8 @@ class Workflow:
         if not self.execute:
             init = init_decision(e)
             details = dict(stage='CKPT_INIT', exit_code=e['exit_code'], failure_class=init['failure_class']) if init else {}
+            if decision.get('reason'):
+                details['reason'] = decision['reason']
             return self.store.save(rid, state='OBSERVED', action=action, **details)
         from recovery.reclassification import reconcile
         revised = reconcile(self.store, record, action)
@@ -338,4 +340,5 @@ class Workflow:
                                evidence_progress_id=placement['progress']['event_id'],
                                evidence_placement_id=placement['placement_evidence']['event_id'],
                                evidence_completed_step=placement['progress']['completed_step'])
+
 
