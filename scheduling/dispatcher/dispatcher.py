@@ -43,7 +43,7 @@ import kube
 import leader
 import recovery_render as R
 import quota_hold
-from placement import Cluster, choose, reserve, eligible
+from placement import Cluster, choose, reserve
 
 INTERVAL = int(os.getenv("INTERVAL_SECONDS", "5"))
 RENOMINATE_SECONDS = int(os.getenv("RENOMINATE_SECONDS", "60"))
@@ -526,12 +526,11 @@ def dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations=Non
             touch_nomination(mgr, wl, tried)
             return
         # 들어갈 워커 없음 -> 워커 하나를 찜해서 뒤 순서 학습 잡이 그 빈 칸을 메우지 못하게
+        # 복구 잡도 평소 찜 규칙을 쓴다 (GPU-330). 원래 클러스터를 바로 찜하면 고장 노드가 여럿이라
+        # 다시는 못 들어가는 곳이나 펜싱된 곳에서 끝없이 기다리고, 다른 곳은 작은 학습 잡이 메운다.
+        # 원래 클러스터 우선은 위 pick_from이 매 루프 먼저 보므로 그대로다.
         pinned = meta_ann.get(K.ANN_RESERVED)
-        if preferred:
-            source = by_name.get(preferred)
-            hold = preferred if source and eligible(source, exclude=exclude) else None
-        else:
-            hold = reserve(gpus, clusters, exclude=exclude, pinned=pinned, **opts)
+        hold = reserve(gpus, clusters, exclude=exclude, pinned=pinned, **opts)
         if hold:
             reserved[hold] = (rec, owner)
         if hold != pinned:

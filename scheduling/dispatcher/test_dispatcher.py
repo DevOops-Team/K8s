@@ -170,10 +170,32 @@ class RecoveryFallback(unittest.TestCase):
                       holds={'eks-a': 'rec'})
         self.assertEqual(self.nominated, {'rec': 'eks-b', 'small': 'eks-a'})
 
-    def test_no_cluster_fits_waits_at_source_without_partial_nomination(self):
-        self.run_loop([cl('eks-a', 3), cl('eks-b', 3)], [self.recovery()], self.annotations)
+    def test_no_cluster_fits_reserves_by_normal_rule_without_partial_nomination(self):
+        # GPU-330: 어디에도 자리가 없으면 원래 클러스터가 아니라 평소 찜 규칙(빈 GPU 가장 많은 곳)으로 찜
+        self.run_loop([cl('eks-a', 2), cl('eks-b', 3)], [self.recovery()], self.annotations)
         self.assertEqual(self.nominated, {})
-        self.assertEqual(self.reserved, {'rec': 'eks-a'})
+        self.assertEqual(self.reserved, {'rec': 'eks-b'})
+
+    def test_source_that_can_never_fit_is_not_reserved(self):
+        # GPU-330: eks-a에서 GPU 2장이 cordon돼 일반 2 + 예비 1 = 3장뿐 -> 4장 복구 잡은 영영 못 들어감
+        source = Cluster(name='eks-a', quota_free=3, recovery_free=1, node_free=2, spare_free=1,
+                         quota_total=4, node_total=2)
+        self.run_loop([source, cl('eks-b', 1)], [self.recovery(), wl('small', 1, 'T2')], self.annotations)
+        self.assertEqual(self.reserved, {'rec': 'eks-b'})
+        self.assertEqual(self.nominated, {'small': 'eks-a'})   # 찜하지 않은 원래 클러스터는 학습 잡이 쓴다
+
+    def test_fenced_source_reserves_another_cluster(self):
+        # GPU-330: 원래 클러스터가 펜싱이면 찜 없이 기다리지 않고 다른 클러스터를 찜
+        self.run_loop([cl('eks-a', 4, fenced=True), cl('eks-b', 2), cl('eks-c', 3)],
+                      [self.recovery()], self.annotations)
+        self.assertEqual(self.nominated, {})
+        self.assertEqual(self.reserved, {'rec': 'eks-c'})
+
+    def test_source_still_wins_after_reserving_elsewhere(self):
+        # GPU-330: 다른 클러스터를 찜해 둔 뒤 원래 클러스터에 자리가 나면 원래 클러스터로 지명
+        rec = wl('rec', 4, 'T1', priority=K.RECOVERY_PRIORITY_VALUE, reserved='eks-b')
+        self.run_loop([cl('eks-a', 4), cl('eks-b', 4)], [rec], self.annotations)
+        self.assertEqual(self.nominated, {'rec': 'eks-a'})
 
     def test_unreserved_destination_precedes_training_reservation(self):
         self.run_loop([cl('eks-a', 3), cl('eks-b', 4), cl('eks-c', 4)],
