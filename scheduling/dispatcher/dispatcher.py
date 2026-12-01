@@ -24,6 +24,8 @@
     라벨 붙인 시각보다 뒤면, 라벨을 모르던 루프는 다 끝났다는 뜻 (EKS OFF 절차, GPU-125).
   - EKS OFF 펜싱 자동 해제: eks_gate fence가 붙인 펜싱(devoops/fenced-by=eks-off)만, 워커가 다시 만들어지고
     (ClusterQueue UID가 바뀜) 예비가 있으면 푼다. relocator 펜싱은 풀지 않는다 (GPU-277, auto_unfence).
+  - 추적: 잡 JobSet에 devoops/traceparent(relocator가 재제출본에 남김)가 있으면 지명·찜을 그 trace의 span으로 보낸다.
+    dispatcher.nominate = 관리 쿼터를 받은 시각(다시 지명이면 앞 지명 시각)부터 지명까지. 없으면 추적만 생략 (GPU-324).
 """
 import json
 import os
@@ -41,6 +43,7 @@ from kubernetes import client
 import keys as K
 import kube
 import leader
+import otlp
 import recovery_render as R
 import quota_hold
 from placement import Cluster, choose, reserve
@@ -261,6 +264,39 @@ def waiting(wl) -> bool:
     return (kube.is_true(wl, "QuotaReserved") and not st.get("clusterName")
             and not wl["metadata"].get("deletionTimestamp")   # 지워지는 중 (재배치 실행기가 옛 잡을 내리는 중일 수 있음)
             and not kube.is_true(wl, "Finished") and wl["spec"].get("active", True))
+
+
+_tracer = None   # main에서 만든다. None이면 추적 안 함 (GPU-324)
+
+
+def trace(name, wl, ann, begin_ns, **values):
+    """잡 JobSet 주석의 traceparent를 부모로 span 하나. 문맥이 없거나 추적이 꺼져 있으면 아무것도 안 함.
+    속성은 허용 목록만: event_id(recovery-id)·job(JobSet 이름)·cluster 등 호출한 쪽이 넘긴 짧은 값"""
+    if _tracer is None:
+        return
+    try:
+        parent = _tracer.parent(ann.get(K.ANN_TRACEPARENT))
+        if not parent:
+            return
+        end = time.time_ns()
+        attrs = {"event_id": ann.get(K.ANN_RECOVERY_ID), "job": kube.workload_owner(wl)[1],
+                 "gpus": sum(kube.workload_pods(wl)), **values}
+        _tracer.emit(name, parent, begin_ns or end, end, attrs)
+    except Exception:  # noqa: BLE001  추적이 지명을 막지 않게
+        pass
+
+
+def nominated_ns(meta_ann):
+    """앞 지명 시각 (나노초). 모르면 None"""
+    try:
+        return int(meta_ann.get(K.ANN_NOMINATED_AT) or 0) * 10**9 or None
+    except (TypeError, ValueError):
+        return None
+
+
+def quota_ns(wl):
+    """관리 클러스터 쿼터를 받은 시각 (나노초). 모르면 None"""
+    return otlp.rfc3339_ns((kube.cond(wl, "QuotaReserved") or {}).get("lastTransitionTime"))
 
 
 def is_recovery(wl) -> bool:
@@ -535,6 +571,7 @@ def dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations=Non
             reserved[hold] = (rec, owner)
         if hold != pinned:
             set_reserved(mgr, wl, hold)
+            trace("dispatcher.reserve", wl, ann, quota_ns(wl), **{"cluster": hold, "dispatcher.previous": pinned})
             if hold:
                 c = by_name[hold]
                 log.info("%s (GPU %d%s): 들어갈 워커 없음 -> %s 찜 (지금 빈 GPU %d, 쿼터 뒤 %ds)%s", name, gpus,
@@ -549,6 +586,10 @@ def dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations=Non
         return
     patch_nomination(mgr, wl, pick, tried)
     _unplaced.pop(name, None)
+    renominate = bool(current)
+    since = nominated_ns(meta_ann) if renominate else quota_ns(wl)
+    trace("dispatcher.nominate", wl, ann, since, **{"cluster": pick, "dispatcher.renominate": str(renominate).lower(),
+                                                     "dispatcher.preferred": preferred})
     for cluster, (_, holder) in list(reserved.items()):
         if holder == owner:
             del reserved[cluster]
@@ -698,7 +739,13 @@ def main():
     mgr = kube.manager_client()
     elector = leader.Elector(kube.manager_client(), "dispatcher")
     workers = kube.Workers(mgr)
-    log.info("시작: interval=%ss renominate=%ss", INTERVAL, RENOMINATE_SECONDS)
+    global _tracer
+    try:
+        _tracer = otlp.Exporter("dispatcher", log=log)
+    except ValueError as e:   # 추적 설정이 틀려도 지명은 돌린다
+        log.warning("추적 끔: %s", e)
+    log.info("시작: interval=%ss renominate=%ss tracing=%s", INTERVAL, RENOMINATE_SECONDS,
+             "on" if _tracer and _tracer.config["enabled"] else "off")
     log.info("EKS OFF 펜싱 자동 해제: enabled=%s queues=%s", AUTO_UNFENCE, ",".join(UNFENCE_QUEUES))
     log.info("쿼터 예약: enabled=%s bypass_light=%d bypass_recovery=%d", quota_hold.ENABLED,
              quota_hold.LIGHT_N, quota_hold.RECOVERY_N)

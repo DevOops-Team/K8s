@@ -150,5 +150,71 @@ class Reconcile(unittest.TestCase):
         step.assert_called_once()
 
 
+
+class ResubmitContext(unittest.TestCase):
+    """GPU-324: 재제출 span ID를 미리 만들어 새 JobSet에 넘기고, admit span은 재제출 시각부터"""
+
+    def test_resubmit_span_is_parent_of_jobset_context(self):
+        t, q = tracer()
+        r = rr(acceptedAt="t", isolatedAt="t", stoppedAt="t")
+        st = dict(r["status"])
+        ctx = mock.Mock(traceparent=None)
+        with t.span(r, st, ctx):
+            st["resubmittedAt"] = "t2"
+        (span,) = spans(q)
+        self.assertEqual(span["name"], "relocator.resubmit")
+        self.assertEqual(ctx.traceparent, f"00-{TRACE}-{span['spanId']}-01")
+
+    def test_other_stages_leave_context_unset(self):
+        t, _ = tracer()
+        ctx = mock.Mock(traceparent=None)
+        st = {}
+        with t.span(rr(), st, ctx):
+            st["acceptedAt"] = "t"
+        self.assertIsNone(ctx.traceparent)
+
+    def test_no_context_without_parent_or_when_disabled(self):
+        for parent, enabled in ((None, True), (GOOD[:-2] + "00", True), (GOOD, False)):
+            t, _ = tracer(enabled)
+            r = rr(parent, acceptedAt="t", isolatedAt="t", stoppedAt="t")
+            ctx = mock.Mock(traceparent=None)
+            with t.span(r, dict(r["status"]), ctx):
+                pass
+            self.assertIsNone(ctx.traceparent, parent)
+
+    def test_admit_span_starts_at_resubmit(self):
+        t, q = tracer()
+        r = rr(acceptedAt="t", isolatedAt="t", stoppedAt="t", resubmittedAt="2026-12-01T06:59:59Z")
+        st = dict(r["status"])
+        with t.span(r, st):
+            st.update(phase="Done", admittedAt="t3")
+        (span,) = spans(q)
+        self.assertEqual(span["name"], "relocator.admit")
+        self.assertEqual(span["startTimeUnixNano"], str(1796108399 * 10**9))
+        self.assertGreater(int(span["endTimeUnixNano"]), int(span["startTimeUnixNano"]))
+
+    def test_admit_span_with_bad_resubmit_time_starts_now(self):
+        t, q = tracer()
+        r = rr(acceptedAt="t", isolatedAt="t", stoppedAt="t", resubmittedAt="t")
+        st = dict(r["status"])
+        with t.span(r, st):
+            st["phase"] = "Done"
+        (span,) = spans(q)
+        self.assertGreater(int(span["startTimeUnixNano"]), 1796108399 * 10**9)
+
+    def test_build_new_puts_context_on_jobset(self):
+        x = mock.Mock(traceparent="00-%s-%s-01" % (TRACE, "1" * 16))
+        x.spec = {"action": "moveToSpare", "requestId": "fault-1", "sourceCluster": "eks-a"}
+        x.st = {}
+        x.ns = "training"
+        x.job_id.return_value = "abc"
+        x.to_gen.return_value = 3
+        x.original.return_value = {"metadata": {"name": "job-abc-g0002", "namespace": "training"},
+                                   "spec": {"replicatedJobs": []}}
+        with mock.patch.object(relocator, "pin_spec", return_value=(None, None)):
+            new = relocator.build_new(x)
+        self.assertEqual(new["metadata"]["annotations"][T.ANNOTATION], x.traceparent)
+
+
 if __name__ == "__main__":
     unittest.main()
