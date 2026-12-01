@@ -1,5 +1,4 @@
 {
-  "straggler_auto_migration_enabled": false,
   "dispatcher_capacity_url": "http://dispatcher-capacity.platform.svc:8081/v1/recovery-capacity",
   "schema_version": 1,
   "mode": "observe",

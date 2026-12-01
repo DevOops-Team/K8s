@@ -178,8 +178,11 @@ Like the HOLD counter, it resets on Pod restart and can first be scraped at 1.
 
 ### ADR-37 스트래글러 자동 이전
 
-기본값은 `straggler_auto_migration_enabled: false`다. 활성화하려면 관리 클러스터의
-`dispatcher-capacity` Service와 `dispatcher_capacity_url`을 연결한다. dispatcher의
+실행 모드에서는 스트래글러 자동 이전을 항상 활성화한다. 관찰 모드는 실행하지 않는다.
+기존 `straggler_auto_migration_enabled` boolean 설정은 호환을 위해 읽지만 false도 비활성화하지 않는다.
+관리 클러스터의 `dispatcher-capacity` Service에 연결하며 `dispatcher_capacity_url` 기본값은
+`http://dispatcher-capacity.platform.svc:8081/v1/recovery-capacity`다. 조회 실패·용량 부족은 HOLD다.
+기존에 disabled 사유로 HOLD된 사건은 설정 변경만으로 재실행하지 않는다. dispatcher의
 `RECOVERY_JOB_NAMESPACE`와 복구 컨트롤러의 `job_namespace` 기본값은 `training`이다.
 
 Kafka 이벤트에는 `category: straggler`, `suggested_action: evacuate_preemptive`,
