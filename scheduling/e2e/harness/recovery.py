@@ -479,7 +479,7 @@ def check_resubmission(check, kube, job_id, new, rr_name, recovery_id, *, target
     check.true("옛 실행 종료 확인 뒤에 재제출 (I6)", gap is not None and gap >= 0, f"stopped->resubmitted {gap}")
 
 
-# ---------------------------------------------------------------- 학습 12장이 찬 상태에서 4장 잡 복구 (R10, 케이스 11·compare)
+# ---------------------------------------------------------------- 학습 12장이 찬 상태에서 4장 잡 복구 (R10, 케이스 11)
 def recovery_quota(kube):
     return int(C.cq_gpu(kube, "cq-recovery")["nominalQuota"])
 

@@ -1,0 +1,2 @@
+# 제출 시각(초), GPU 수, step 수, 방식, 실행 시간(초) — Confluence 「EKS 계획」 v6 R7: 지명받은 워커가 잡을 받지 못할 때 (W1 학습 CQ Hold)
+0, 4, 100, fsdp, 600       # J
