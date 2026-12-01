@@ -76,9 +76,18 @@ def plan(event):
         action, reason = 'HOLD', 'straggler_policy_required'
     if event.get('collector_healthy') is False and event.get('category') != 'site':
         action, reason = 'HOLD', 'collector_unhealthy'
+    # A Spot notice identifies a node, not necessarily a training execution.
+    # Never infer the job/generation from other registrations on that node.
+    if (not init and (event.get('source') == 'spot' or event.get('fault_type') == 'spot_interruption')
+            and action in ('RETRY_GROUP', 'QUARANTINE_AND_RETRY', 'HOLD')):
+        if not event.get('job_id') or event.get('generation') is None:
+            action, reason = 'HOLD', 'job_identity_unresolved'
+        elif not isinstance(event.get('node'), str) or not event['node'].strip():
+            action, reason = 'HOLD', 'node_identity_unresolved'
     result = {'event_id': event['event_id'], 'job_id': event.get('job_id'),
               'cluster': event['cluster'], 'suggested_action': action,
               'mode': 'observe', 'executed': False}
     if reason:
         result['reason'] = reason
     return result
+

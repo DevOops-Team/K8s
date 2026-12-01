@@ -216,3 +216,11 @@ site 대피·OOM 거절·HOLD·straggler 조건은 유지한다. [상세 정책�
 기본 목적지는 `http://172.30.0.35:4318/v1/traces`이고 `tracing.enabled=false`로 끌 수 있다.
 설정·보안 경계·단계 span 의미·읽기 전용 HOLD 진단 명령·Evicted 정책은
 [tracing-and-hold-diagnostics.md](docs/tracing-and-hold-diagnostics.md)를 따른다.
+
+
+## 스팟 예고의 작업 식별 (GPU-219)
+
+스팟 예고에 job_id 또는 generation이 없으면 `HOLD / job_identity_unresolved`로 보존하며,
+노드 이름으로 작업을 추측하거나 세대·노드·JobSet을 변경하지 않는다. 학습 없음이 확인된
+노드의 사건 억제는 분류기 책임이다. 상세 경계와 회귀 기준은
+[spot-identity.md](docs/spot-identity.md)를 따른다.

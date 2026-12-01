@@ -9,6 +9,7 @@ _CODES = {
     'verified current init JobSet identity required': 'init_jobset_unverified',
     'failed checkpoint does not match verified restore baseline': 'restore_baseline_mismatch',
     'job identity unresolved': 'job_identity_unresolved',
+    'job_identity_unresolved': 'job_identity_unresolved',
     'recovery authority changed': 'authority_changed',
     'unexpected fencing phase': 'unexpected_fencing_phase',
     'new owner violates relocation action': 'invalid_relocation_owner',
@@ -49,3 +50,4 @@ def hold_reason_code(reason):
         return reason
     return _CODES.get(reason) or next((value for prefix, value in _PREFIXES.items()
                                        if reason.startswith(prefix)), 'other')
+
