@@ -13,12 +13,8 @@ from recovery.policy import plan
 def validate_config(config):
     if not isinstance(config, dict) or config.get('schema_version') != 1:
         raise ValueError('schema_version must be 1')
-    enabled = config.get('straggler_auto_migration_enabled', False)
-    if type(enabled) is not bool:
-        raise ValueError('straggler_auto_migration_enabled must be boolean')
-    if enabled:
-        from integrations.relocation import DispatcherCapacity
-        DispatcherCapacity(config.get('dispatcher_capacity_url'))
+    from integrations.relocation import straggler_capacity
+    straggler_capacity(config, config.get('mode') == 'execute')
     source=config.get('event_source')
     if type(config.get('execution_enabled')) is not bool:
         raise ValueError('execution_enabled must be boolean')

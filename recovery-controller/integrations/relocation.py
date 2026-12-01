@@ -170,6 +170,17 @@ class RelocationClient:
         return self._annotate(path, existing, CANCEL_ANNOTATION, str(reason)[:256] or 'cancelled')
 
 
+DEFAULT_CAPACITY_URL = 'http://dispatcher-capacity.platform.svc:8081/v1/recovery-capacity'
+
+
+def straggler_capacity(config, execute):
+    """Execute always checks capacity; legacy enable flags no longer disable migration."""
+    legacy = config.get('straggler_auto_migration_enabled', True)
+    if type(legacy) is not bool:
+        raise ValueError('straggler_auto_migration_enabled must be boolean')
+    return DispatcherCapacity(config.get('dispatcher_capacity_url', DEFAULT_CAPACITY_URL)) if execute else None
+
+
 class DispatcherCapacity:
     def __init__(self, url):
         if not isinstance(url, str) or not url.startswith(('http://', 'https://')):
