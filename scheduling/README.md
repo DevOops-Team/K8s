@@ -33,16 +33,9 @@ ADR-38: `moveToSpare` 재제출본은 `devoops/recovery-source-cluster`로 원�
 - 재배치 실행기는 S3·DynamoDB에 가지 않는다(ADR-50). 입력은 RR spec(`toGeneration`·`stopDeadline`·`jobSet` 원본 등), 결과는 RR `status.recoveryProgress`(옛 실행 종료 증거, 관리 클러스터 새 JobSet 이름·UID)뿐이다. 원본 JobSet에서 JobSet 템플릿 6절 값만 바꿔 `job-{id}-g{4자리}`로 제출한다. 펜싱 표 기록(`OLD_RUN_STOPPED`·`NEW_RUN_SUBMITTED`·`new_jobset_name/uid`)은 복구 컨트롤러가 status를 보고 한다. 컨트롤러 신호는 RR 주석 두 개: `devoops/recovery-stop-recorded=true`(OLD_RUN_STOPPED 기록됨 → 재제출), `devoops/recovery-cancel`(만든 JobSet 철회 → `Cancelled`). kind에서는 e2e 하네스가 복구 컨트롤러를 흉내 내며 `scheduling-local-store`의 `recovery-code-<id>`·`recovery-fencing-<id>`를 쓴다.
 - 워커 접속: 재배치 실행기는 노드 cordon·taint에만 워커에 접속한다. 옛 실행 종료 확인은 복구 컨트롤러가 워커 API로 하고 RR 주석으로 넘긴다(GPU-318·303). 접속 정보는 `kueue-system/<워커>-relocator-kubeconfig`(EKS별 relocator SA, nodes get/list/patch)를 먼저 쓰고, 없으면(kind) MultiKueue Secret. AWS 권한은 없다.
 - 둘 다 "N초마다 전체를 다시 보고 하나를 바꾼다"(폴링 루프). 상태는 쿠버네티스 객체에만 있어서 재시작해도 이어서 동작.
-- HA: 컨트롤러마다 레플리카 3개를 `platform-worker=true` 노드(worker1~3)에 하나씩 둠. `leader.py`가 Lease `platform/scheduling-<이름>`으로 리더 하나만 일하게 함(`python -m unittest -v test_leader.py`). 리더 노드가 죽으면 15s(`LEASE_SECONDS`) 안에 넘어가고, 정상 종료면 Lease를 내려놓아 바로 넘어감. `run-local.sh`도 같은 Lease를 다투므로 클러스터 안 Deployment와 동시에 돌려도 하나만 일함.
+- HA: 컨트롤러마다 레플리카 3개를 `platform-worker=true` 노드(worker1~3)에 하나씩 둠. `leader.py`가 Lease `platform/scheduling-<이름>`으로 리더 하나만 일하게 함(`python -m unittest -v test_leader.py`). 리더 노드가 죽으면 15s(`LEASE_SECONDS`) 안에 넘어가고, 정상 종료면 Lease를 내려놓아 바로 넘어감.
 
 ## 실행
-
-노트북에서 바로 (코드 고치고 바로 재실행):
-
-```bash
-./run-local.sh            # 둘 다, Ctrl-C로 종료
-./run-local.sh dispatcher # 하나만
-```
 
 클러스터 안 (우리 망과 같은 방식, 워커 kubeconfig는 MultiKueue Secret을 읽음):
 
@@ -80,7 +73,6 @@ CI는 저장소 루트 `.github/workflows/ci.yml` 하나다 (GPU-127, 담당 노
 - main push: 자기 폴더나 `scheduling/common/`이 바뀐 이미지만 `main`, `sha-<7자리>`로 push
   → K8s Variable `DEPLOY_IMAGES`에 든 이미지만 봇이 Gitops `onprem/controllers/<이름>/overlays/onprem` digest 갱신
 - 운영 매니페스트(CRD · RBAC · Deployment)는 Gitops에서 관리한다. Deployment는 Dockerfile 기본 CMD를 쓴다.
-  CRD는 `run-local.sh` 실행 전에 설치돼 있어야 한다.
 
 ## 뺀 것 (11/09)
 

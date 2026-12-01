@@ -6,7 +6,7 @@
 | --- | --- |
 | `recovery-controller/` | 복구 컨트롤러 코드·이미지·테스트 |
 | `scheduling/dispatcher/`, `scheduling/relocator/`, `scheduling/common/` | 디스패처·재배치 실행기 코드·이미지·테스트 |
-| `scheduling/cluster/`, `scheduling/e2e/`, `scheduling/examples/` | kind·KWOK 기반 실습 및 통합 테스트 |
+| `scheduling/e2e/` | kind·KWOK 기반 통합 테스트 |
 | `scheduling/kueue/`, `scheduling/jobset/`, `scheduling/queues/` | 실습 클러스터에서 사용하는 설치·큐 구성 |
 
 운영 배포 매니페스트는 [Gitops](https://github.com/DevOops-Team/Gitops)에 있습니다. Argo CD는 Gitops의 환경별 Application을 읽습니다. 클러스터 설치·부트스트랩·Secret 등록은 [IaC](https://github.com/DevOops-Team/IaC)에서 관리합니다.

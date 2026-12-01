@@ -3,7 +3,6 @@
 옛 시나리오 11은 "복구 잡이 wait-c보다 먼저 쿼터를 받으면 OK"로 판정했는데, 정본 R10에서는 그게 기대가 아니다.
 옛 잡을 내리는 순간 풀린 Heavy 몫 4는 wait-c가 먼저 받는다 (복구 잡은 그 뒤 OLD_RUN_STOPPED를 거쳐 만들어짐).
 R10이 지키는 것은 "복구 잡이 학습 몫을 빌리지 않고 자기 몫 4로 쿼터를 받는다"와 "worker1 자리는 복구 잡 몫"이다.
-복구 몫 3과 비교는 compare/test_recovery_quota.py.
 """
 import pytest
 
