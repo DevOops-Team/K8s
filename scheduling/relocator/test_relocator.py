@@ -292,5 +292,36 @@ class PlacementHints(unittest.TestCase):
         self.assertEqual(self.hints("restartInPlace", "", None, None), (None, []))
 
 
+
+class RenderTraceparent(unittest.TestCase):
+    """GPU-324: 재제출 JobSet과 Pod template 주석에만 문맥을 넣는다 (컨테이너 env는 건드리지 않음)"""
+    TP = "00-0af7651916cd43dd8448eb211c80319c-1111111111111111-01"
+
+    def test_annotations_on_jobset_and_pod_template(self):
+        new = R.render(copy.deepcopy(ORIG), "3f9a1c2e", 2, "r", None, [], traceparent=self.TP)
+        self.assertEqual(new["metadata"]["annotations"]["devoops/traceparent"], self.TP)
+        tmpl = new["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+        self.assertEqual(tmpl["metadata"]["annotations"]["devoops/traceparent"], self.TP)
+        spec = tmpl["spec"]
+        for ct in spec["initContainers"] + spec["containers"]:
+            self.assertNotIn("TRACEPARENT", [e["name"] for e in ct.get("env") or []])
+
+    def test_without_context_removes_old_values(self):
+        orig = copy.deepcopy(ORIG)
+        orig["metadata"]["annotations"]["devoops/traceparent"] = self.TP
+        tmpl = orig["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+        tmpl["metadata"]["annotations"] = {"devoops/traceparent": self.TP, "keep": "1"}
+        new = R.render(orig, "3f9a1c2e", 2, "r", None, [])
+        self.assertNotIn("devoops/traceparent", new["metadata"]["annotations"])
+        ntmpl = new["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+        self.assertEqual(ntmpl["metadata"]["annotations"], {"keep": "1"})
+        self.assertIn("devoops/traceparent", orig["metadata"]["annotations"])   # 원본은 그대로
+
+    def test_without_context_adds_no_empty_annotations(self):
+        new = R.render(copy.deepcopy(ORIG), "3f9a1c2e", 2, "r", None, [])
+        tmpl = new["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+        self.assertNotIn("annotations", tmpl["metadata"])
+
+
 if __name__ == "__main__":
     unittest.main()

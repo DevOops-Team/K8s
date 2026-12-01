@@ -37,6 +37,7 @@ ANN_QUOTA_BYPASSES = "devoops/quota-bypasses"  # 대기 시작 시각·새치기
 LABEL_JOB_ID = "devoops/job-id"
 LABEL_GENERATION = "devoops/generation"
 ANN_RECOVERY_ID = "devoops/recovery-id"      # 재제출본에만. = 재배치 요청 spec.requestId = 펜싱 기록 recovery_id
+ANN_TRACEPARENT = "devoops/traceparent"     # W3C 추적 문맥. RR(복구 컨트롤러가 씀)·재제출 JobSet·Pod template(relocator가 씀, GPU-324)
 
 # --- 재배치 요청에 붙이는 어노테이션: 요청을 만든 쪽(복구 컨트롤러·사람)이 씀
 ANN_STOP_CONFIRMED = "devoops/old-execution-stopped"   # "true" = 옛 실행이 멈춘 걸 다른 방법으로 확인함
