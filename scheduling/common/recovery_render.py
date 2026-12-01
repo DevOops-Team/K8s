@@ -152,8 +152,10 @@ def prefer_nodes(nodes):
 
 
 def render(orig: dict, job_id: str, gen: int, recovery_id: str, target, exclude, *, preferred=None,
-           pin_nodes=None) -> dict:
-    """원본 jobset.json -> gen 세대 재제출본. orig는 바꾸지 않는다"""
+           pin_nodes=None, traceparent=None) -> dict:
+    """원본 jobset.json -> gen 세대 재제출본. orig는 바꾸지 않는다.
+    traceparent: relocator 재제출 span을 부모로 하는 W3C 문맥. JobSet과 Pod template 주석 devoops/traceparent에 넣는다
+    (디스패처·모니터링이 같은 trace에 이어 붙임, GPU-324). 없으면 원본에 있던 값도 지운다 (다른 trace에 잘못 붙지 않게)"""
     new = copy.deepcopy(orig)
     new.pop("status", None)
     meta = new.setdefault("metadata", {})
@@ -169,6 +171,9 @@ def render(orig: dict, job_id: str, gen: int, recovery_id: str, target, exclude,
 
     ann = meta.setdefault("annotations", {})
     ann[K.ANN_RECOVERY_ID] = recovery_id
+    ann.pop(K.ANN_TRACEPARENT, None)
+    if traceparent:
+        ann[K.ANN_TRACEPARENT] = traceparent
     ann.pop(K.ANN_TARGET, None)
     ann.pop(K.ANN_PREFERRED, None)
     ann.pop(K.ANN_EXCLUDE, None)
@@ -188,6 +193,14 @@ def render(orig: dict, job_id: str, gen: int, recovery_id: str, target, exclude,
     for tmpl in _pod_specs(new):
         tmeta = tmpl.setdefault("metadata", {})
         tmeta.setdefault("labels", {})[K.LABEL_GENERATION] = str(gen)
+        tann = tmeta.get("annotations") or {}
+        tann.pop(K.ANN_TRACEPARENT, None)
+        if traceparent:
+            tann[K.ANN_TRACEPARENT] = traceparent
+        if tann:
+            tmeta["annotations"] = tann
+        else:
+            tmeta.pop("annotations", None)
         spec = tmpl.setdefault("spec", {})
         tols = spec.setdefault("tolerations", [])
         if not any(t.get("key") == K.TAINT_SPARE for t in tols):

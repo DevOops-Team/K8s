@@ -91,6 +91,7 @@ class Ctx:
         self.name = rr["metadata"]["name"]
         self.spec = rr["spec"]
         self.st = dict(rr.get("status") or {})
+        self.traceparent = None   # resubmit 단계 span을 부모로 하는 문맥 (추적이 켜져 있고 RR에 문맥이 있을 때만, GPU-324)
 
     def save(self, **kw):
         self.st.update(kw)
@@ -622,7 +623,7 @@ def build_new(x: Ctx):
         log.info("%s: restartInPlace %s/%s 우선", x.name, cluster, ",".join(pin))
     x.st["pinnedNodes"] = pin or []   # 재제출 기록(save)과 함께 status에 남는다
     new = R.render(orig, x.job_id(), x.to_gen(), x.spec["requestId"], target, exclude, preferred=preferred,
-                   pin_nodes=pin)
+                   pin_nodes=pin, traceparent=x.traceparent)
     new["metadata"]["namespace"] = x.ns
     return new
 
@@ -807,8 +808,9 @@ def reconcile(mgr, workers, tracer=None):
             continue
         x = Ctx(mgr, workers, rr)
         try:
-            # 복구 컨트롤러가 남긴 devoops/traceparent가 있으면 그 자식 span (GPU-325). 없거나 틀리면 추적만 생략
-            with (tracer.span(rr, x.st) if tracer else contextlib.nullcontext()):
+            # 복구 컨트롤러가 남긴 devoops/traceparent가 있으면 그 자식 span (GPU-325). 없거나 틀리면 추적만 생략.
+            # 재제출 단계는 그 span을 부모로 하는 문맥을 새 JobSet 주석에 남긴다 (GPU-324)
+            with (tracer.span(rr, x.st, x) if tracer else contextlib.nullcontext()):
                 step(x, rrs)
         except PermissionError as e:   # 규칙 위반 요청은 재시도하지 않고 끝냄
             log.warning("%s: 거부 - %s", x.name, e)

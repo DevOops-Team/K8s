@@ -772,5 +772,76 @@ class UnplacedWarning(unittest.TestCase):
         self.assertEqual(D.unplaced_reason(cs, 4, False, set(), "w9"), "target w9 없음")
 
 
+
+class Tracing(unittest.TestCase):
+    """GPU-324: 재제출 JobSet 주석 devoops/traceparent를 부모로 지명·찜 span"""
+    run_loop = Reconcile.run_loop
+    TRACE = "0af7651916cd43dd8448eb211c80319c"
+    PARENT = "1111111111111111"
+
+    def setUp(self):
+        self.tracer = D.otlp.Exporter("dispatcher", {"enabled": False, "endpoint": D.otlp.DEFAULT_ENDPOINT,
+                                                     "timeout": 2, "queue_size": 8}, send=lambda _p: None)
+        self.tracer.config["enabled"] = True   # 스레드 없이 큐만 본다
+        patcher = mock.patch.object(D, "_tracer", self.tracer)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def annotations(self, parent):
+        def owner(_api, workload):
+            if workload["metadata"]["name"].startswith("rec"):
+                ann = {K.ANN_RECOVERY_ID: "fault-1"}
+                if parent:
+                    ann[K.ANN_TRACEPARENT] = parent
+                return ann
+            return {}
+        return owner
+
+    def spans(self):
+        out = []
+        while not self.tracer.queue.empty():
+            out.append(self.tracer.queue.get_nowait()["resourceSpans"][0]["scopeSpans"][0]["spans"][0])
+        return out
+
+    def recovery(self, **kw):
+        return wl("rec", 2, "T1", priority=K.RECOVERY_PRIORITY_VALUE, **kw)
+
+    def good(self):
+        return f"00-{self.TRACE}-{self.PARENT}-01"
+
+    def test_nominate_span_from_quota_time(self):
+        self.run_loop([cl("eks-a", 4)], [self.recovery(), wl("train", 1, "T2")], self.annotations(self.good()))
+        self.assertEqual(self.nominated, {"rec": "eks-a", "train": "eks-a"})
+        (span,) = self.spans()   # 문맥 없는 학습 잡은 span 없음
+        self.assertEqual((span["name"], span["traceId"], span["parentSpanId"]),
+                         ("dispatcher.nominate", self.TRACE, self.PARENT))
+        self.assertEqual(span["startTimeUnixNano"], str(1794268800 * 10**9))   # 2026-11-10T00:00:00Z
+        attrs = {a["key"]: list(a["value"].values())[0] for a in span["attributes"]}
+        self.assertEqual(attrs, {"event_id": "fault-1", "job": "rec", "gpus": "2", "cluster": "eks-a",
+                                 "dispatcher.renominate": "false"})
+
+    def test_reserve_span(self):
+        self.run_loop([cl("eks-a", 1), cl("eks-b", 0)], [self.recovery()], self.annotations(self.good()))
+        self.assertEqual(self.reserved, {"rec": "eks-a"})
+        (span,) = self.spans()
+        self.assertEqual(span["name"], "dispatcher.reserve")
+
+    def test_no_span_without_valid_sampled_context(self):
+        for parent in (None, "garbage", f"00-{self.TRACE}-{self.PARENT}-00"):
+            self.run_loop([cl("eks-a", 4)], [self.recovery()], self.annotations(parent))
+            self.assertEqual(self.nominated, {"rec": "eks-a"})
+            self.assertEqual(self.spans(), [], parent)
+
+    def test_tracing_failure_does_not_block_nomination(self):
+        with mock.patch.object(self.tracer, "emit", side_effect=RuntimeError("boom")):
+            self.run_loop([cl("eks-a", 4)], [self.recovery()], self.annotations(self.good()))
+        self.assertEqual(self.nominated, {"rec": "eks-a"})
+
+    def test_without_tracer(self):
+        with mock.patch.object(D, "_tracer", None):
+            self.run_loop([cl("eks-a", 4)], [self.recovery()], self.annotations(self.good()))
+        self.assertEqual((self.nominated, self.spans()), ({"rec": "eks-a"}, []))
+
+
 if __name__ == "__main__":
     unittest.main()
