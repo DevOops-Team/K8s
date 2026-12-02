@@ -244,10 +244,31 @@ class NodeReturn(unittest.TestCase):
             N.reconcile(mock.Mock(get=mock.Mock(return_value={"eks-a": object(), "eks-b": object()})))
         up.patch_node.assert_called_once()
 
-    def test_off_by_default(self):
-        self.assertFalse(N.ENABLED)
-        self.assertFalse(N.REPLACE_ENABLED)
-        self.assertIsNone(N.ec2_from_env())   # 꺼져 있으면 AWS 클라이언트를 만들지 않는다
+    def test_on_by_default_and_off_means_no_aws(self):
+        self.assertTrue(N.ENABLED)
+        self.assertTrue(N.REPLACE_ENABLED)
+        with mock.patch.object(N, "REPLACE_ENABLED", False), mock.patch.dict("sys.modules", {"boto3": None}):
+            self.assertIsNone(N.ec2_from_env())   # 꺼져 있으면 boto3를 불러오지도 않는다
+
+    def test_broken_aws_setup_only_disables_replacement(self):
+        with mock.patch.dict("sys.modules", {"boto3": None}):   # import 실패
+            self.assertIsNone(N.ec2_from_env())
+        boto3 = mock.Mock()
+        with mock.patch.dict("sys.modules", {"boto3": boto3}):
+            self.assertIs(N.ec2_from_env(), boto3.client.return_value)
+            boto3.client.assert_called_once_with("ec2", region_name="us-east-2")
+
+    def test_missing_permission_is_logged_briefly_and_retried(self):
+        n = node()
+        core, batch = mock.Mock(), mock.Mock()
+        core.list_node.return_value.items = [n]
+        batch.read_namespaced_job.side_effect = client.ApiException(status=403, reason="Forbidden")
+        with mock.patch.object(N.client, "CoreV1Api", return_value=core), mock.patch.object(
+                N.client, "BatchV1Api", return_value=batch), self.assertLogs("relocator", "WARNING") as logs:
+            N.reconcile(mock.Mock(get=mock.Mock(return_value={"eks-a": object()})))
+        self.assertIn("403 Forbidden", logs.output[0])
+        self.assertNotIn("Traceback", logs.output[0])
+        core.patch_node.assert_not_called()
 
     # ---- 교체 (인스턴스 종료)
 

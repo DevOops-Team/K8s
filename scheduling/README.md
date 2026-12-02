@@ -191,8 +191,8 @@ Gitops 담당자 인계: 디스패처 환경변수 3개와 관리 Workload `patc
 | `STOP_HOLD_SECONDS` | 900 | RR `spec.stopDeadline` 우선. 없으면 RR 생성부터 이 시간을 넘기면 `Held`. 복구 컨트롤러와 재개 절차가 필요하며 사람 확인 주석만으로 양쪽 HOLD가 풀리지는 않음 |
 | `SELF_FENCE_EVIDENCE` | on | `on`이면 워커 EKS API에 닿지 않을 때 복구 컨트롤러가 RR에 붙인 `devoops/self-fence-verified`(펜싱 표 `self_fence_*` 확인 결과)를 그 워커의 옛 실행 종료로 인정 (ADR-49). 요청·옛 세대·워커가 맞고, 복구 원본 Pod 수 N과 `worldSize`가 같고, 번호 0~N-1 전부와 번호마다 Pod UID 하나가 있어야 함. 복구 원본이 Pod를 다시 만들지 않는 모양(`maxRestarts` 0, replicas 1, Indexed, `backoffLimit` 0, `podReplacementPolicy: Failed`, `restartPolicy: Never`)일 때만. 증거 kind `self_fence`. 주석은 복구 컨트롤러 `self_fence_input`이 켜졌을 때만 붙으므로, relocator 쪽은 기본으로 받아들일 준비만 해 둠 (GPU-279) |
 | `TRACING_ENABLED` / `TRACING_ENDPOINT` | on / `http://172.30.0.35:4318/v1/traces` | relocator·디스패처 공통. 추적 문맥 `devoops/traceparent`가 있는 RR·재제출 JobSet만 span을 보냄. 디스패처는 `dispatcher.nominate`(관리 쿼터를 받은 시각, 다시 지명이면 앞 지명 시각부터 지명까지)·`dispatcher.reserve`를 보냄. 값이 틀리면 추적만 끄고 시작 (GPU-324) |
-| `NODE_RETURN_ENABLED` | off | `on`이면 격리한 노드의 검사 Job 생성·격리 해제·교체 대상 표시를 한다 (GPU-341). 끄면 격리만 하고 지금과 같이 동작 |
-| `NODE_REPLACE_ENABLED` | off | `on`이면 교체 대상 노드의 EC2 인스턴스를 종료한다 (`NODE_RETURN_ENABLED=on`일 때만). IAM `ec2:TerminateInstances`와 `AWS_REGION`·자격 증명(aws-auth 사이드카)이 있어야 한다. 끄면 AWS에 가지 않는다 |
+| `NODE_RETURN_ENABLED` | on | `on`이면 격리한 노드의 검사 Job 생성·격리 해제·교체 대상 표시를 한다 (GPU-341). 끄면 격리만 한다. 워커 권한이나 검사 Job 틀이 없으면 그 단계만 실패하고 격리는 그대로 남으며, 들어오면 그때부터 동작한다 |
+| `NODE_REPLACE_ENABLED` | on | `on`이면 교체 대상 노드의 EC2 인스턴스를 종료한다 (`NODE_RETURN_ENABLED=on`일 때만). IAM `ec2:TerminateInstances`와 `AWS_REGION`·자격 증명(aws-auth 사이드카)이 있어야 하고, 없으면 종료가 실패해 표시 없이 격리만 남는다. 끄면 AWS에 가지 않는다. 장애 주입 시험 중 실제 종료를 피하려면 `off` |
 | `NODE_RETURN_INTERVAL_SECONDS` | 30 | 격리한 노드를 다시 보는 주기 |
 | `NODE_CHECK_NAMESPACE` · `NODE_CHECK_TEMPLATE` · `NODE_CHECK_TEMPLATE_KEY` | monitoring · gpu-check-job-template · job.yaml | 워커의 검사 Job 네임스페이스, 틀 ConfigMap 이름과 키. 틀이 없으면 검사를 건너뛰고 격리는 그대로 둔다 |
 | `ADMIT_TIMEOUT_SECONDS` | 900 | 재제출 잡이 이 시간 안에 입장 못 하면 `AdmitDelayed`. JobSet은 그대로 두고 계속 기다림 (실패 판단은 복구 컨트롤러) |

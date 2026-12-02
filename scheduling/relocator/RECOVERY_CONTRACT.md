@@ -307,7 +307,7 @@ relocator가 `moveToSpare`로 격리한 노드를 원인에 따라 검사하고,
 
 | 대상 | 변경 | 담당 |
 | --- | --- | --- |
-| relocator Deployment | env `NODE_RETURN_ENABLED`(기본 off)·`NODE_REPLACE_ENABLED`(기본 off) 추가. 필요하면 `NODE_RETURN_INTERVAL_SECONDS`·`NODE_CHECK_NAMESPACE`·`NODE_CHECK_TEMPLATE`·`NODE_CHECK_TEMPLATE_KEY` | Gitops |
+| relocator Deployment | 변경 없이도 동작한다(`NODE_RETURN_ENABLED`·`NODE_REPLACE_ENABLED` 둘 다 기본 on). 끄려면 env를 `off`로 넣는다. 필요하면 `NODE_RETURN_INTERVAL_SECONDS`·`NODE_CHECK_NAMESPACE`·`NODE_CHECK_TEMPLATE`·`NODE_CHECK_TEMPLATE_KEY` | Gitops |
 | relocator Deployment (AWS) | 교체를 켜려면 `aws-auth` 사이드카·`aws-cert` 볼륨·Secret `relocator-aws`·9911 대기·env `AWS_REGION`·`AWS_EC2_METADATA_SERVICE_ENDPOINT`를 유지한다(GPU-303 정리 대상에서 제외). `EC2_EVIDENCE`는 쓰지 않으므로 지워도 된다 | Gitops |
 | IAM | relocator 역할·Roles Anywhere profile·인증서를 다시 만든다. 권한은 `ec2:TerminateInstances` 하나, 조건 `aws:ResourceTag/eks:nodegroup-name`이 학습·예비 노드그룹일 때만. `ec2:DescribeInstances`·`eks:DescribeCluster`는 필요 없다 | 인프라 |
 | 워커 RBAC | relocator SA에 `monitoring` 네임스페이스 `batch/jobs` create·get, `pods` list, `configmaps` get(`gpu-check-job-template`) 추가. `relocator-nodes`(nodes get/list/patch)는 그대로 | 인프라 |

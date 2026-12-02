@@ -26,11 +26,12 @@
 교체 = 교체 대상 표시(devoops/faulty-replace) + 그 노드의 EC2 인스턴스 종료. 고정 노드그룹이라 종료하면 새 인스턴스가 뜬다.
   인스턴스 ID는 노드 spec.providerID에서 읽는다. EC2를 조회하지 않고 TerminateInstances만 부른다.
   다른 인스턴스를 내리지 못하게 막는 것은 IAM 조건(학습·예비 노드그룹 태그)이다.
-  종료는 되돌릴 수 없어서 NODE_REPLACE_ENABLED=on일 때만 한다 (기본 off). 꺼져 있으면 표시까지만 한다.
+  NODE_REPLACE_ENABLED=on일 때만 한다 (기본 on). 종료는 되돌릴 수 없다. 꺼져 있으면 표시까지만 한다.
   장애 주입 시험(가짜 Xid 등)으로 hardware 격리가 생겨도 켜져 있으면 실제로 종료한다.
   인스턴스를 종료한 것을 옛 실행 종료 증거로 쓰지 않는다. 증거는 복구 컨트롤러가 준다.
 
-NODE_RETURN_ENABLED=on일 때만 돈다 (기본 off).
+NODE_RETURN_ENABLED=on일 때만 돈다 (기본 on). 워커 권한·검사 Job 틀·AWS 권한이 아직 없으면 그 단계만 실패하고
+격리는 그대로 남는다. 권한이 들어오면 다시 배포하지 않아도 그때부터 동작한다.
 """
 import hashlib
 import os
@@ -45,8 +46,8 @@ from kubernetes import client
 import keys as K
 import kube
 
-ENABLED = os.getenv("NODE_RETURN_ENABLED", "off").strip().lower() == "on"
-REPLACE_ENABLED = os.getenv("NODE_REPLACE_ENABLED", "off").strip().lower() == "on"
+ENABLED = os.getenv("NODE_RETURN_ENABLED", "on").strip().lower() == "on"
+REPLACE_ENABLED = os.getenv("NODE_REPLACE_ENABLED", "on").strip().lower() == "on"
 INTERVAL = int(os.getenv("NODE_RETURN_INTERVAL_SECONDS", "30"))
 CHECK_NS = os.getenv("NODE_CHECK_NAMESPACE", "monitoring")
 TEMPLATE = os.getenv("NODE_CHECK_TEMPLATE", "gpu-check-job-template")   # ConfigMap 이름
@@ -148,8 +149,12 @@ def ec2_from_env():
     """NODE_REPLACE_ENABLED=on일 때만 EC2 클라이언트. 꺼져 있으면 None (AWS에 가지 않는다)"""
     if not REPLACE_ENABLED:
         return None
-    import boto3   # 꺼져 있을 때와 단위 테스트에서는 필요 없게 여기서 import
-    return boto3.client("ec2", region_name=os.getenv("AWS_REGION", "us-east-2"))
+    try:
+        import boto3   # 꺼져 있을 때와 단위 테스트에서는 필요 없게 여기서 import
+        return boto3.client("ec2", region_name=os.getenv("AWS_REGION", "us-east-2"))
+    except Exception as e:  # noqa: BLE001  AWS 준비가 안 됐어도 복구와 검사·복귀는 돌린다
+        log.warning("EC2 클라이언트를 못 만듦 (%s: %s) -> 교체는 표시까지만", type(e).__name__, e)
+        return None
 
 
 def condemn(cluster, core, ec2, node, why, **extra):
@@ -228,8 +233,10 @@ def reconcile_cluster(cluster, api, ec2=None):
                     check(cluster, core, batch, ec2, node, inc)
                 elif ann.get(K.ANN_FAULTY_CHECK) == SLOW:   # 교체를 나중에 켠 경우에도 느림으로 남은 노드를 교체한다
                     condemn(cluster, core, ec2, node, SLOW)
-        except Exception:  # noqa: BLE001  노드 하나가 막혀도 나머지는 본다
-            log.exception("%s: %s 검사·복귀 실패, 다음 루프에서 다시", cluster, node.metadata.name)
+        except Exception as e:  # noqa: BLE001  노드 하나가 막혀도 나머지는 본다
+            # 권한이 아직 없을 때(403, AWS 자격 증명 없음) 30초마다 나므로 한 줄로만 남긴다
+            why = f"{e.status} {e.reason}" if isinstance(e, client.ApiException) else f"{type(e).__name__}: {e}"
+            log.warning("%s: %s 검사·복귀 실패 (%s), 다음 루프에서 다시", cluster, node.metadata.name, why)
 
 
 def reconcile(workers, ec2=None):

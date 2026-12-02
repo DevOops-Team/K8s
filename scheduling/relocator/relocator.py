@@ -847,7 +847,7 @@ def main():
     log.info("시작: interval=%ss (복구 입력은 RR, 외부 저장소·EC2 직접 조회 없음) tracing=%s node_return=%s",
              INTERVAL, "on" if tracer and tracer.config["enabled"] else "off",
              ("on, 교체 on" if node_return.REPLACE_ENABLED else "on, 교체 off") if node_return.ENABLED else "off")
-    ec2 = node_return.ec2_from_env() if node_return.ENABLED else None   # 교체가 꺼져 있으면 None, AWS에 가지 않는다
+    ec2 = node_return.ec2_from_env() if node_return.ENABLED else None   # 교체가 꺼져 있으면 None, AWS에 가지 않는다 (기본 on)
     returned_at = 0
     while True:
         if not elector.is_leader():
