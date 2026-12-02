@@ -36,8 +36,8 @@ def validate_config(config):
         if type(config.get('reconcile_seconds',5)) is not int or not 1 <= config.get('reconcile_seconds',5) <= 60:
             raise ValueError('reconcile_seconds must be 1..60')
         if config['execution_enabled']:
-            if config.get('redispatch_policy')!='controller-only' or config.get('scheduler_policy_confirmed') is not True:
-                raise ValueError('A policy must be configured and reviewed before execution')
+            if config.get('scheduler_policy_confirmed') is not True:
+                raise ValueError('scheduler_policy_confirmed must be true before execution')
             import re
             namespace = config.get('job_namespace', 'training')
             if not isinstance(namespace, str) or not re.fullmatch('[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?', namespace):

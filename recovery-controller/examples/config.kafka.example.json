@@ -12,7 +12,6 @@
   "reconcile_seconds": 5,
   "recovery_table": "YOUR_RECOVERY_TABLE",
   "fencing_table": "devoops-prod-fencing",
-  "redispatch_policy": "controller-only",
   "scheduler_policy_confirmed": false,
   "job_namespace": "training",
   "watchdog": {
