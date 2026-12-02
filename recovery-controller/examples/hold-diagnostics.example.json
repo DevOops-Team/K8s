@@ -1,0 +1,86 @@
+[
+  {
+    "pk": "event#example-stop",
+    "kind": "event",
+    "event": {
+      "event_id": "example-stop",
+      "job_id": "example-job",
+      "generation": 1,
+      "cluster": "eks-a",
+      "category": "hw"
+    },
+    "stopped_stage": "REQUESTED",
+    "state": "HOLD",
+    "action": "HOLD",
+    "reason": "stage deadline exceeded: REQUESTED",
+    "hold_reason_code": "stage_timeout",
+    "generation": 2,
+    "relocation_request": "rr-example-stop",
+    "hold_diagnostic": {
+      "schema_version": 1,
+      "recorded_at": 1796197080,
+      "stage": "REQUESTED",
+      "reason_code": "stage_timeout",
+      "blocking_evidence": "old_execution_stop",
+      "last_check": "stage_timeout",
+      "source_generation": 1,
+      "target_generation": 2,
+      "relocation_request": "rr-example-stop"
+    }
+  },
+  {
+    "pk": "event#example-resume",
+    "kind": "event",
+    "event": {
+      "event_id": "example-resume",
+      "job_id": "example-job",
+      "generation": 1,
+      "cluster": "eks-a",
+      "category": "site"
+    },
+    "stopped_stage": "RESUME",
+    "state": "HOLD",
+    "action": "HOLD",
+    "reason": "stage deadline exceeded: RESUME",
+    "hold_reason_code": "stage_timeout",
+    "generation": 2,
+    "relocation_request": "rr-example-resume",
+    "resume_wait_reason": "training progress evidence required",
+    "hold_diagnostic": {
+      "schema_version": 1,
+      "recorded_at": 1796197080,
+      "stage": "RESUME",
+      "reason_code": "stage_timeout",
+      "blocking_evidence": "training_progress",
+      "last_check": "training progress evidence required",
+      "source_generation": 1,
+      "target_generation": 2,
+      "relocation_request": "rr-example-resume"
+    }
+  },
+  {
+    "pk": "event#example-classifier",
+    "kind": "event",
+    "event": {
+      "event_id": "example-classifier",
+      "job_id": "example-job",
+      "generation": 1,
+      "cluster": "eks-a",
+      "lifecycle_type": "job.failed"
+    },
+    "stopped_stage": "WAITING_FOR_FAULT",
+    "state": "HOLD",
+    "action": "HOLD",
+    "reason": "unclassified_job_failure",
+    "hold_reason_code": "unclassified_job_failure",
+    "hold_diagnostic": {
+      "schema_version": 1,
+      "recorded_at": 1796197080,
+      "stage": "WAITING_FOR_FAULT",
+      "reason_code": "unclassified_job_failure",
+      "blocking_evidence": "fault_classification",
+      "last_check": "unclassified_job_failure",
+      "source_generation": 1
+    }
+  }
+]

@@ -21,6 +21,11 @@ def summarize(record):
                   generation=record.get('generation', event.get('generation')),
                   reason_code=hold_reason_code(record.get('reason')),
                   trace_id=parent.split('-')[1] if parent else None)
+    diagnostic = record.get('hold_diagnostic')
+    if isinstance(diagnostic, dict):
+        keys = ('schema_version', 'recorded_at', 'stage', 'reason_code', 'blocking_evidence',
+                'last_check', 'source_generation', 'target_generation', 'relocation_request')
+        result['hold_diagnostic'] = {key: diagnostic[key] for key in keys if key in diagnostic}
     return result
 
 

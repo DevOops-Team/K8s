@@ -32,20 +32,36 @@ class HoldReasonTests(unittest.TestCase):
     def test_durable_hold_reason_and_counter_count_transitions_not_retry_number(self):
         item = dict(state='RECEIVED', event={'event_id':'e1', 'job_id':'j1'}, retry_count=1)
         class Table:
+            def get_item(self, **kw):
+                return {'Item': copy.deepcopy(item)}
+
             def update_item(self, **kw):
                 old = copy.deepcopy(item)
                 for name, key in kw['ExpressionAttributeNames'].items():
-                    item[key] = kw['ExpressionAttributeValues'][':'+name[1:]]
+                    if name != '#prior_state':
+                        item[key] = kw['ExpressionAttributeValues'][':'+name[1:]]
                 return {'Attributes': old if kw['ReturnValues']=='ALL_OLD' else copy.deepcopy(item)}
         metrics = SimpleNamespace(record_hold=Mock(), record_rejected=Mock())
         with patch.dict('sys.modules', {'runtime.metrics': metrics}), patch('builtins.print'):
             store = Store(Table(), Mock())
             reason = 'ckpt-init requires pod_uid and jobset_uid from the producer'
             first = store.save('e1', state='HOLD', reason=reason)
-            store.save('e1', state='HOLD', reason=reason)
+            second = store.save('e1', state='HOLD', reason='operation error: secret')
         self.assertEqual(first['hold_reason_code'], 'init_identity_missing')
         self.assertEqual(first['retry_count'], 1)
+        self.assertEqual(first['hold_diagnostic'], second['hold_diagnostic'])
+        self.assertEqual(first['hold_diagnostic']['reason_code'], 'init_identity_missing')
         metrics.record_hold.assert_called_once_with('j1', reason)
+
+    def test_resume_timeout_snapshot_keeps_specific_wait_reason(self):
+        from recovery.hold_diagnostic import snapshot
+        diagnostic = snapshot(
+            {'state': 'RESUMING', 'generation': 2, 'event': {'generation': 1}},
+            {'stopped_stage': 'RESUME', 'hold_reason_code': 'stage_timeout',
+             'resume_wait_reason': 'training progress evidence required'}, 100)
+        self.assertEqual(diagnostic['blocking_evidence'], 'training_progress')
+        self.assertEqual(diagnostic['last_check'], 'training progress evidence required')
+        self.assertEqual(diagnostic['target_generation'], 2)
 
     def test_hold_outbox_carries_reason_code_without_restarting_recovery(self):
         store = Mock()
