@@ -26,12 +26,12 @@ ADR-38: `moveToSpare` 재제출본은 `devoops/recovery-source-cluster`로 원�
 | 파일 | 일감 | 보는 것 | 바꾸는 것 |
 |---|---|---|---|
 | `dispatcher.py` | GPU-67 | 쿼터는 잡았고 워커는 미정인 Workload, 진행 중인 `RelocationRequest`(읽기만) | `status.nominatedClusterNames`, 찜 어노테이션 `devoops/reserved-cluster` |
-| `relocator.py` | GPU-68 | 복구 컨트롤러의 `RelocationRequest` 입력·제어 신호 | 노드 cordon·taint, MultiKueueCluster 펜싱 라벨, 잡 삭제·재제출, 요청 status 반환. EC2·S3·DynamoDB 직접 조회 없음 |
+| `relocator.py` | GPU-68 | 복구 컨트롤러의 `RelocationRequest` 입력·제어 신호 | 노드 cordon·taint, MultiKueueCluster 펜싱 라벨, 잡 삭제·재제출, 요청 status 반환. 격리한 노드의 검사 Job 생성·격리 해제·교체(`node_return.py`, GPU-341). EC2·S3·DynamoDB 조회 없음, AWS 호출은 교체할 노드의 인스턴스 종료뿐 |
 
 - `keys.py`: 다른 파트와 맞물리는 이름(라벨·어노테이션·CRD). 이름 바꿀 땐 여기만.
 - `placement.py`·`recovery_render.py`: 디스패처(빈 패킹)·재배치 실행기 판단만 떼어 낸 순수 함수. `python -m unittest test_*.py`
 - 재배치 실행기는 S3·DynamoDB에 가지 않는다(ADR-50). 입력은 RR spec(`toGeneration`·`stopDeadline`·`jobSet` 원본 등), 결과는 RR `status.recoveryProgress`(옛 실행 종료 증거, 관리 클러스터 새 JobSet 이름·UID)뿐이다. 원본 JobSet에서 JobSet 템플릿 6절 값만 바꿔 `job-{id}-g{4자리}`로 제출한다. 펜싱 표 기록(`OLD_RUN_STOPPED`·`NEW_RUN_SUBMITTED`·`new_jobset_name/uid`)은 복구 컨트롤러가 status를 보고 한다. 컨트롤러 신호는 RR 주석 두 개: `devoops/recovery-stop-recorded=true`(OLD_RUN_STOPPED 기록됨 → 재제출), `devoops/recovery-cancel`(만든 JobSet 철회 → `Cancelled`). kind에서는 e2e 하네스가 복구 컨트롤러를 흉내 내며 `scheduling-local-store`의 `recovery-code-<id>`·`recovery-fencing-<id>`를 쓴다.
-- 워커 접속: 재배치 실행기는 노드 cordon·taint에만 워커에 접속한다. 옛 실행 종료 확인은 복구 컨트롤러가 워커 API로 하고 RR 주석으로 넘긴다(GPU-318·303). 접속 정보는 `kueue-system/<워커>-relocator-kubeconfig`(EKS별 relocator SA, nodes get/list/patch)를 먼저 쓰고, 없으면(kind) MultiKueue Secret. AWS 권한은 없다.
+- 워커 접속: 재배치 실행기는 노드 cordon·taint와, `NODE_RETURN_ENABLED=on`일 때 격리한 노드의 검사 Job 생성·결과 확인(`monitoring`의 batch/jobs create·get, pods list, 틀 ConfigMap get)에만 워커에 접속한다. 옛 실행 종료 확인은 복구 컨트롤러가 워커 API로 하고 RR 주석으로 넘긴다(GPU-318·303). 접속 정보는 `kueue-system/<워커>-relocator-kubeconfig`(EKS별 relocator SA, nodes get/list/patch)를 먼저 쓰고, 없으면(kind) MultiKueue Secret. AWS는 `NODE_REPLACE_ENABLED=on`일 때 교체할 노드의 인스턴스 종료(`ec2:TerminateInstances`)에만 쓴다. 조회는 하지 않는다.
 - 둘 다 "N초마다 전체를 다시 보고 하나를 바꾼다"(폴링 루프). 상태는 쿠버네티스 객체에만 있어서 재시작해도 이어서 동작.
 - HA: 컨트롤러마다 레플리카 3개를 `platform-worker=true` 노드(worker1~3)에 하나씩 둠. `leader.py`가 Lease `platform/scheduling-<이름>`으로 리더 하나만 일하게 함(`python -m unittest -v test_leader.py`). 리더 노드가 죽으면 15s(`LEASE_SECONDS`) 안에 넘어가고, 정상 종료면 Lease를 내려놓아 바로 넘어감.
 
@@ -112,6 +112,23 @@ CI는 저장소 루트 `.github/workflows/ci.yml` 하나다 (GPU-127, 담당 노
     바로 쿼터를 받는다 (11/10, 정본 R10. 3일 땐 Heavy 대기 잡이 옛 잡 몫을 먼저 가져갔음 = 시나리오 11).
 - **격리 대상 (재배치 실행기)**: cordon 클러스터는 RR `spec.sourceCluster`, 펜싱 클러스터는 `spec.excludeClusters`다.
   Workload·워커 Pod를 보고 정하지 않는다(GPU-295). 없으면 `Failed`.
+- **격리 기록 (재배치 실행기)**: 노드를 격리할 때 cordon·`devoops/faulty=true` taint와 함께 주석 세 개를 남긴다(GPU-341).
+  `devoops/faulty-reason`(RR `spec.reason` 그대로, 없으면 `unknown`), `devoops/faulty-at`(격리 시각),
+  `devoops/faulty-by`(격리한 요청 `<네임스페이스>/<이름>`). 이미 기록이 있는 노드는 덮어쓰지 않는다. taint 값은 바꾸지 않는다.
+- **격리 노드 검사·복귀 (재배치 실행기, `NODE_RETURN_ENABLED=on`)**: 위 기록이 있는 GPU 노드를 `NODE_RETURN_INTERVAL_SECONDS`마다 보고
+  원인별로 정해진 일만 한다. 재배치 요청과 따로 돌고, 상태는 노드 주석에만 둔다. 자세한 계약은 [연계 계약 8절](relocator/RECOVERY_CONTRACT.md#8-격리-노드-검사복귀-gpu-341).
+  - `straggler`: 각 EKS의 ConfigMap `monitoring/gpu-check-job-template`(키 `job.yaml`, 모니터링 담당)에서 `NODE_NAME`만 바꿔 검사 Job을 만든다.
+    통과면 `devoops/faulty` taint·cordon·주석을 지우고 `devoops/faulty-returned-at`(복귀 시각)을 남긴다. 느림이면 교체한다.
+    오류·시간 초과면 새 Job으로 다시 검사하고(`devoops/faulty-check-attempts`에 횟수), `NODE_CHECK_MAX_ATTEMPTS`번 모두 오류면 교체한다.
+  - 재발: `devoops/faulty-returned-at`이 있는 노드(검사를 통과해 복귀한 적 있음)가 또 `straggler`로 격리되면 검사 없이 교체한다.
+    검사는 GPU 계산 속도만 재므로 CPU·디스크 문제나 부하 때만 느린 노드는 통과할 수 있어서다(모니터링 담당 제안). 이력은 인스턴스가 바뀌면 같이 사라진다.
+  - `hardware`: 검사 없이 교체한다(격리한 뒤 첫 루프). 그 밖(`spot` 등)은 건드리지 않는다.
+  - 결과는 검사 Job 상태와 그 Job Pod의 컨테이너 종료 코드(10 = 느림)로만 읽는다(속도 수치·임계값은 relocator에 없다). 노드 UID·격리한 요청·격리 시각이 검사 Job에 적힌 것과 같을 때만 적용한다.
+  - 교체: 노드에 `devoops/faulty-replace=<hardware|slow|error|recurrence>`를 남기고, `NODE_REPLACE_ENABLED=on`이면 그 노드의 EC2 인스턴스를 종료한 뒤
+    `devoops/faulty-replaced-at`을 적는다. 고정 노드그룹이 새 인스턴스를 채운다. 인스턴스 ID는 노드 `spec.providerID`에서 읽고 EC2는 조회하지 않는다.
+    꺼져 있으면 표시까지만 한다. 종료는 되돌릴 수 없고, 장애 주입 시험으로 생긴 `hardware` 격리에도 그대로 적용된다.
+  - 결과가 정해진 격리 건은 다시 검사하지 않는다. 검사 Job 틀·이미지·풀 시크릿이 깨져 있으면 `straggler` 격리 노드가 그대로 교체된다.
+    인스턴스 종료를 옛 실행 종료 증거로 쓰지 않는다.
 - **종료 확인 범위 (재배치 실행기)**: 옛 실행이 멈췄는지는 원래 워커(`spec.sourceCluster`)뿐 아니라 디스패처가 지명·입장시켰던
   워커(`status.seenClusters`, 관리 클러스터 Workload에서 모음)에서도 확인한다. 지명만 된 상태에서도 워커에 복사본·Pod가 있을 수 있다.
 - **디스패처가 읽는 어노테이션**(`devoops/target-cluster`·`exclude-clusters`·`manual-dispatch`)은 재배치 실행기와
@@ -178,6 +195,11 @@ Gitops 담당자 인계: 디스패처 환경변수 3개와 관리 Workload `patc
 | `STOP_HOLD_SECONDS` | 900 | RR `spec.stopDeadline` 우선. 없으면 RR 생성부터 이 시간을 넘기면 `Held`. 복구 컨트롤러와 재개 절차가 필요하며 사람 확인 주석만으로 양쪽 HOLD가 풀리지는 않음 |
 | `SELF_FENCE_EVIDENCE` | on | `on`이면 워커 EKS API에 닿지 않을 때 복구 컨트롤러가 RR에 붙인 `devoops/self-fence-verified`(펜싱 표 `self_fence_*` 확인 결과)를 그 워커의 옛 실행 종료로 인정 (ADR-49). 요청·옛 세대·워커가 맞고, 복구 원본 Pod 수 N과 `worldSize`가 같고, 번호 0~N-1 전부와 번호마다 Pod UID 하나가 있어야 함. 복구 원본이 Pod를 다시 만들지 않는 모양(`maxRestarts` 0, replicas 1, Indexed, `backoffLimit` 0, `podReplacementPolicy: Failed`, `restartPolicy: Never`)일 때만. 증거 kind `self_fence`. 주석은 복구 컨트롤러 `self_fence_input`이 켜졌을 때만 붙으므로, relocator 쪽은 기본으로 받아들일 준비만 해 둠 (GPU-279) |
 | `TRACING_ENABLED` / `TRACING_ENDPOINT` | on / `http://172.30.0.35:4318/v1/traces` | relocator·디스패처 공통. 추적 문맥 `devoops/traceparent`가 있는 RR·재제출 JobSet만 span을 보냄. 디스패처는 `dispatcher.nominate`(관리 쿼터를 받은 시각, 다시 지명이면 앞 지명 시각부터 지명까지)·`dispatcher.reserve`를 보냄. 값이 틀리면 추적만 끄고 시작 (GPU-324) |
+| `NODE_RETURN_ENABLED` | on | `on`이면 격리한 노드의 검사 Job 생성·격리 해제·교체 대상 표시를 한다 (GPU-341). 끄면 격리만 한다. 워커 권한이나 검사 Job 틀이 없으면 그 단계만 실패하고 격리는 그대로 남으며, 들어오면 그때부터 동작한다 |
+| `NODE_REPLACE_ENABLED` | on | `on`이면 교체 대상 노드의 EC2 인스턴스를 종료한다 (`NODE_RETURN_ENABLED=on`일 때만). IAM `ec2:TerminateInstances`와 `AWS_REGION`·자격 증명(aws-auth 사이드카)이 있어야 하고, 없으면 종료가 실패해 표시 없이 격리만 남는다. 끄면 AWS에 가지 않는다. 장애 주입 시험 중 실제 종료를 피하려면 `off` |
+| `NODE_RETURN_INTERVAL_SECONDS` | 30 | 격리한 노드를 다시 보는 주기 |
+| `NODE_CHECK_MAX_ATTEMPTS` | 3 | `straggler` 검사가 오류·시간 초과로 끝날 때 몇 번까지 검사할지. 모두 오류면 교체한다 |
+| `NODE_CHECK_NAMESPACE` · `NODE_CHECK_TEMPLATE` · `NODE_CHECK_TEMPLATE_KEY` | monitoring · gpu-check-job-template · job.yaml | 워커의 검사 Job 네임스페이스, 틀 ConfigMap 이름과 키. 틀이 없으면 검사를 건너뛰고 격리는 그대로 둔다 |
 | `ADMIT_TIMEOUT_SECONDS` | 900 | 재제출 잡이 이 시간 안에 입장 못 하면 `AdmitDelayed`. JobSet은 그대로 두고 계속 기다림 (실패 판단은 복구 컨트롤러) |
 
 ## 아직 없는 것

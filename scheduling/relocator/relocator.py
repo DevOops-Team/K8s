@@ -3,6 +3,8 @@
 보는 것:  RelocationRequest (복구 컨트롤러가 만든다) — spec과 컨트롤러 제어 주석 두 개만
 판단:     action에 따라 정해진 순서대로
 바꾸는 것: 워커 노드 cordon·taint / MultiKueueCluster 펜싱 라벨 / 잡 내리기·재제출 / 요청 status
+          격리한 노드의 검사 Job 생성·격리 해제·교체는 node_return.py (GPU-341, NODE_RETURN_ENABLED=on일 때만)
+          교체의 EC2 인스턴스 종료는 NODE_REPLACE_ENABLED=on일 때만 한다. 그 밖에는 AWS에 가지 않는다
 
 action:
   restartInPlace   노드 격리 없이 재제출. spec.nodes가 있으면 그 노드·spec.sourceCluster를 먼저 씀 (제자리 재시작,
@@ -60,6 +62,7 @@ from kubernetes import client
 import keys as K
 import kube
 import leader
+import node_return
 import recovery_render as R
 import relocator_tracing as T
 
@@ -213,8 +216,17 @@ def cordon_nodes(x: Ctx, src, nodes):
             raise PermissionError(f"{node}는 {src}의 GPU 노드({K.GPU_NODE_SELECTOR})가 아님")
         taints = [t for t in (n.spec.taints or []) if t.key != K.TAINT_FAULTY]
         taints.append(client.V1Taint(key=K.TAINT_FAULTY, value="true", effect="NoSchedule"))
+        meta = {"resourceVersion": n.metadata.resource_version}
+        if not (n.metadata.annotations or {}).get(K.ANN_FAULTY_BY):
+            # 왜·언제·어느 요청이 격리했는지 남긴다 (GPU-341). 원인은 컨트롤러가 준 spec.reason 그대로, relocator가 정하지 않는다.
+            # 먼저 격리한 요청의 기록이 있으면 그대로 둔다 (재시도·겹친 요청이 첫 원인을 덮지 않게)
+            reason = x.spec.get("reason")
+            meta["annotations"] = {
+                K.ANN_FAULTY_REASON: reason if isinstance(reason, str) and reason else "unknown",
+                K.ANN_FAULTY_AT: kube.now_rfc3339(),
+                K.ANN_FAULTY_BY: f"{x.ns}/{x.name}"}
         try:
-            core.patch_node(node, {"metadata": {"resourceVersion": n.metadata.resource_version},
+            core.patch_node(node, {"metadata": meta,
                                    "spec": {"unschedulable": True, "taints": [t.to_dict() for t in taints]}},
                             _request_timeout=kube.TIMEOUT)
         except client.ApiException as e:
@@ -832,8 +844,11 @@ def main():
     except ValueError as e:   # 추적 설정이 틀려도 복구는 돌린다
         log.warning("추적 끔: %s", e)
         tracer = None
-    log.info("시작: interval=%ss (복구 입력은 RR, 외부 저장소·EC2 직접 조회 없음) tracing=%s",
-             INTERVAL, "on" if tracer and tracer.config["enabled"] else "off")
+    log.info("시작: interval=%ss (복구 입력은 RR, 외부 저장소·EC2 직접 조회 없음) tracing=%s node_return=%s",
+             INTERVAL, "on" if tracer and tracer.config["enabled"] else "off",
+             ("on, 교체 on" if node_return.REPLACE_ENABLED else "on, 교체 off") if node_return.ENABLED else "off")
+    ec2 = node_return.ec2_from_env() if node_return.ENABLED else None   # 교체가 꺼져 있으면 None, AWS에 가지 않는다 (기본 on)
+    returned_at = 0
     while True:
         if not elector.is_leader():
             time.sleep(1)
@@ -842,6 +857,13 @@ def main():
             reconcile(mgr, workers, tracer)
         except Exception:  # noqa: BLE001
             log.exception("루프 실패")
+        # 격리한 노드의 검사·복귀 (GPU-341). 재배치 요청과 따로 돌고, 실패해도 복구 루프를 막지 않는다
+        if node_return.ENABLED and time.time() - returned_at >= node_return.INTERVAL:
+            returned_at = time.time()
+            try:
+                node_return.reconcile(workers, ec2)
+            except Exception:  # noqa: BLE001
+                log.exception("격리 노드 검사·복귀 실패")
         time.sleep(INTERVAL)
 
 
