@@ -45,6 +45,12 @@ class FakeCO:
     def patch_cluster_custom_object(self, *a):
         self.cluster_patches.append(a)
 
+    def get_cluster_custom_object(self, g, v, plural, name):
+        meta = copy.deepcopy((getattr(self, "mkc", None) or {}).get(name))
+        if meta is None:
+            raise client.ApiException(status=404)
+        return {"metadata": meta}
+
 
 def original():
     return {"apiVersion": "jobset.x-k8s.io/v1alpha2", "kind": "JobSet",
@@ -352,14 +358,60 @@ class Isolate(unittest.TestCase):
             relocator.isolate(x)
         return x
 
-    def test_evacuate_fences_spec_exclude_clusters(self):
+    def fence(self, existing, **spec):
         co = FakeCO()
-        self.isolate(co, "evacuateCluster", excludeClusters=["worker2"])
-        self.assertEqual([p[2:] for p in co.cluster_patches],
-                         [("multikueueclusters", "worker2", {"metadata": {"labels": {"devoops/fenced": "true"},
-                                                                           "annotations": {"devoops/fenced-by": "relocator"}}})])
+        co.mkc = {"worker2": existing}
+        with mock.patch.object(relocator.kube, "now_rfc3339", return_value="T1"):
+            self.isolate(co, "evacuateCluster", excludeClusters=["worker2"], **spec)
+        self.assertEqual([p[2:4] for p in co.cluster_patches], [("multikueueclusters", "worker2")])
+        return co, co.cluster_patches[0][4]["metadata"]
+
+    def test_evacuate_fences_spec_exclude_clusters(self):
+        # 새 회차: 붙인 쪽·시작 시각·요청 목록(이 요청)을 함께 남긴다 (GPU-341). 라벨 없이 남은 옛 표시는 버린다
+        co, body = self.fence({"name": "worker2", "resourceVersion": "5",
+                               "annotations": {K.ANN_FENCED_REQUESTS: "training/old:u0", K.ANN_FENCED_BY: "eks-off"}})
+        self.assertEqual(body, {"labels": {"devoops/fenced": "true"}, "resourceVersion": "5", "annotations": {
+            "devoops/fenced-by": "relocator", K.ANN_FENCED_WORKER: None, K.ANN_FENCED_AT: "T1",
+            K.ANN_FENCED_REQUESTS: "training/rr1:u1"}})
         self.assertEqual(co.status["phase"], "Executing")
         self.assertIn("isolatedAt", co.status)
+
+    def test_evacuate_joins_existing_fence_without_overwriting_owner(self):
+        # EKS OFF 펜싱 위: 붙인 쪽에 relocator를 더하고 요청을 목록 뒤에 붙인다. 시작 시각은 그대로
+        _, body = self.fence({"name": "worker2", "resourceVersion": "5", "labels": {K.LABEL_FENCED: "true"},
+                              "annotations": {K.ANN_FENCED_BY: "eks-off", K.ANN_FENCED_AT: "T0",
+                                              K.ANN_FENCED_REQUESTS: "training/rr0:u0"}})
+        self.assertEqual(body["annotations"], {K.ANN_FENCED_BY: "eks-off,relocator",
+                                               K.ANN_FENCED_REQUESTS: "training/rr0:u0,training/rr1:u1"})
+        # 다시 해도(단계 재시도) 목록에 두 번 들어가지 않는다
+        _, body = self.fence({"name": "worker2", "labels": {K.LABEL_FENCED: "true"},
+                              "annotations": {K.ANN_FENCED_BY: "relocator", K.ANN_FENCED_AT: "T0",
+                                              K.ANN_FENCED_REQUESTS: "training/rr1:u1"}})
+        self.assertEqual(body["annotations"], {})
+
+    def test_evacuate_keeps_unmarked_or_malformed_fence(self):
+        # 표시 없는 라벨(사람)은 붙인 쪽을 그대로 둬서 자동 해제되지 않게, 형식 틀린 목록은 고치지 않는다
+        _, body = self.fence({"name": "worker2", "labels": {K.LABEL_FENCED: "true"},
+                              "annotations": {K.ANN_FENCED_REQUESTS: "garbage"}})
+        self.assertEqual(body["annotations"], {K.ANN_FENCED_AT: "T1"})
+
+    def test_evacuate_rereads_on_conflict(self):
+        co = FakeCO()
+        co.mkc = {"worker2": {"name": "worker2", "resourceVersion": "5"}}
+        calls = []
+
+        def patch(*a):
+            calls.append(a)
+            if len(calls) == 1:   # 읽은 뒤 다른 요청이 먼저 펜싱함
+                co.mkc["worker2"] = {"name": "worker2", "resourceVersion": "6", "labels": {K.LABEL_FENCED: "true"},
+                                     "annotations": {K.ANN_FENCED_BY: "relocator", K.ANN_FENCED_AT: "T0",
+                                                     K.ANN_FENCED_REQUESTS: "training/rr0:u0"}}
+                raise client.ApiException(status=409)
+        co.patch_cluster_custom_object = patch
+        self.isolate(co, "evacuateCluster", excludeClusters=["worker2"])
+        self.assertEqual(calls[1][4]["metadata"], {
+            "labels": {K.LABEL_FENCED: "true"}, "resourceVersion": "6",
+            "annotations": {K.ANN_FENCED_REQUESTS: "training/rr0:u0,training/rr1:u1"}})
 
     def test_evacuate_without_exclude_clusters_fails(self):
         co = FakeCO()
@@ -369,8 +421,7 @@ class Isolate(unittest.TestCase):
         self.assertEqual(co.cluster_patches, [])
 
     def test_evacuate_unknown_cluster_fails(self):
-        co = FakeCO()
-        co.patch_cluster_custom_object = mock.Mock(side_effect=client.ApiException(status=404))
+        co = FakeCO()   # MultiKueueCluster 없음 (get 404)
         with self.assertRaises(PermissionError):
             self.isolate(co, "evacuateCluster", excludeClusters=["nope"])
 

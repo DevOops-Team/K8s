@@ -21,8 +21,9 @@ python scheduling/ops/eks_gate.py off-check eks-a --manager-context <관리-cont
 OFF를 취소할 때는 `kubectl --context <관리-context> label multikueuecluster eks-a devoops/fenced-`로 지운다.
 남은 펜싱 표시는 디스패처가 지운다.
 
-`fence`는 라벨과 함께 `devoops/fenced-by=eks-off` 표시를 붙인다. 이미 relocator가 펜싱했거나 표시 없는 라벨이 있으면
-표시를 붙이지 않고 그대로 둔다. 이런 펜싱은 ON 때 자동으로 풀리지 않는다.
+`fence`는 라벨과 함께 `devoops/fenced-by`에 `eks-off`를 붙인다. 이미 relocator가 펜싱했으면 표시를 지우지 않고
+`eks-off,relocator`로 더한다 (둘 다 조건이 맞아야 자동 해제). 표시 없는 라벨이 있으면 표시를 붙이지 않고 그대로 둔다.
+이런 펜싱은 ON 때 자동으로 풀리지 않는다.
 ACK를 받으면 디스패처가 지금 워커의 식별값(`devoops/fenced-worker-id`)을 남겼는지 출력한다.
 
 ## ON
@@ -42,17 +43,23 @@ Git에서 예비 Pod replicas를 1로 복원하고 Argo sync한 뒤 실행한다
 | 워커가 꺼짐 (Active 아님·접속 실패·ClusterQueue 없음) | 기다림 |
 | 다시 만든 워커 (UID가 바뀜), 예비 GPU 있음 | 라벨과 표시를 지움. 다음 루프부터 새 잡 지명·복구 용량 조회에 포함 |
 | 다시 만든 워커인데 예비 GPU 없음 | 기다리면서 경고 로그 (5분마다) |
-| `devoops/fenced-by=relocator` 또는 표시 없는 라벨 | 건드리지 않음 (장애복구 담당이 판단) |
+| `devoops/fenced-by`에 `relocator`도 있음 | relocator 쪽 조건(아래)까지 맞아야 지움 |
+| 표시 없는 라벨, 모르는 값 | 건드리지 않음 (사람이 판단) |
 
-EKS OFF 중에 relocator가 같은 클러스터를 펜싱하면 표시가 `relocator`로 바뀌어 자동 해제되지 않는다.
+EKS OFF 중에 relocator가 같은 클러스터를 펜싱하면 표시가 `eks-off,relocator`가 되어 두 조건이 다 맞아야 풀린다.
 patch에는 읽을 때의 `resourceVersion`을 붙이므로, 디스패처가 읽은 뒤 relocator가 펜싱하면 해제가 실패하고 다음 루프에서 다시 본다.
+
+relocator 펜싱(장애복구 `evacuateCluster`)의 조건은 `scheduling/README.md` "펜싱 자동 해제"에 있다.
+요약: 이번 회차에 펜싱한 요청 전부 옛 실행 종료가 기록되고 이 클러스터를 덮는 종료 증거가 있음, 워커에 옛 JobSet Pod 없음,
+연결·ClusterQueue·학습/예비 GPU 정상이 300초 연속. 기본은 `AUTO_UNFENCE_RELOCATOR=dry-run`(판정·로그만)이다.
 
 디스패처가 보는 준비 항목은 MultiKueueCluster Active, 워커 접속, ClusterQueue 두 개, 예비 GPU다.
 Deployment·LocalQueue·클러스터 이름 ConfigMap·relocator ServiceAccount는 디스패처 워커 권한 밖이라 보지 않는다.
 이 항목까지 확인하려면 아래 `on-check`를 실행한다. `--unfence` 수동 경로는 그대로 쓸 수 있다.
 
-디스패처 환경변수: `AUTO_UNFENCE_ENABLED`(기본 `true`, 끄면 표시만 남고 사람이 지운다),
-`AUTO_UNFENCE_QUEUES`(기본 `train-cq,recovery-cq`).
+디스패처 환경변수: `AUTO_UNFENCE_ENABLED`(기본 `true`, EKS OFF 표시. 끄면 표시만 남고 사람이 지운다),
+`AUTO_UNFENCE_RELOCATOR`(기본 `dry-run`, relocator 표시. `on`·`dry-run`·`off`),
+`AUTO_UNFENCE_STABLE_SECONDS`(기본 `300`, relocator 조건 연속 시간), `AUTO_UNFENCE_QUEUES`(기본 `train-cq,recovery-cq`).
 
 ```sh
 python scheduling/ops/eks_spare.py eks-a on --worker-context <워커-context>
@@ -123,8 +130,9 @@ MultiKueue가 JobSet을 복사할 수 있는 워커 접속 권한과 학습/복�
 ServiceAccount 존재 확인만으로 RBAC 전체와 토큰 유효성을 검증하지는 않는다. 권한과 접속 Secret은 배포 담당자가 검증한다.
 
 관리 디스패처는 MultiKueueCluster get/list/patch 권한이 필요하다 (자동 해제도 같은 권한, 추가 없음).
-relocator는 펜싱할 때 같은 patch에 `devoops/fenced-by=relocator` 어노테이션을 함께 쓴다.
-MultiKueueCluster patch를 라벨로만 제한하는 입장 정책이 있다면 이 어노테이션을 허용해야 한다.
+relocator는 펜싱할 때 같은 patch에 `devoops/fenced-by`·`devoops/fenced-at`·`devoops/fenced-requests` 어노테이션을
+함께 쓰고(get으로 읽은 뒤 resourceVersion을 붙여 patch), 디스패처는 풀 때 `devoops/last-auto-unfence`를 쓴다.
+MultiKueueCluster patch를 라벨로만 제한하는 입장 정책이 있다면 이 어노테이션들을 허용해야 한다.
 `devoops/fenced=true`를 본 루프가 끝나면 `devoops/fenced-ack`에 그 루프 시작 UTC 시각을 쓴다.
 `fence`는 `ack > T`일 때만 통과시키고, ACK 이후 남은 Workload·RR을 다시 검사한다.
 기존 ACK 구현을 사용하며, 루프 실패·patch 실패·펜싱된 클러스터 선택은 단위 테스트로 검증한다.

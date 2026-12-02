@@ -29,6 +29,10 @@ class Cluster:
     meta: dict = field(default_factory=dict, repr=False)
     queues: dict = field(default_factory=dict, repr=False)
     spare_total: int = 0
+    # relocator 펜싱 자동 해제용 (GPU-341): 워커 ClusterQueue 이름 -> Active, 워커 Pod가 있는 (namespace, JobSet 이름).
+    # pod_jobsets None = 이번 루프에 워커 Pod 목록을 못 읽음
+    queues_active: dict = field(default_factory=dict, repr=False)
+    pod_jobsets: set | None = field(default=None, repr=False)
 
     def nodes_for(self, recovery: bool) -> int:
         return self.node_free + (self.spare_free if recovery else 0)

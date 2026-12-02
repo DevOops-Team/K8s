@@ -30,7 +30,7 @@ relocator는 4번의 확인 주석이 붙기 전에는 새 세대를 내지 않�
 | `jobRef` | string | `training/job-{id}-g{옛 세대 4자리}` (기존) |
 | `action` | enum | `restartInPlace` · `moveToSpare` · `evacuateCluster` (기존) |
 | `excludeNodes` | array string | moveToSpare: `sourceCluster`에서 cordon·taint할 노드 (기존). 격리할 때 노드 주석 `devoops/faulty-reason`(= `reason`)·`devoops/faulty-at`·`devoops/faulty-by`(= 이 요청)를 같이 남긴다. 먼저 격리한 요청의 기록은 덮어쓰지 않는다(GPU-341) |
-| `excludeClusters` | array string | evacuateCluster: 펜싱할 클러스터, 재제출본도 피한다. evacuateCluster인데 비었으면 접수 단계 `Failed`. 없는 MultiKueueCluster면 격리 단계 `Failed` |
+| `excludeClusters` | array string | evacuateCluster: 펜싱할 클러스터, 재제출본도 피한다. evacuateCluster인데 비었으면 접수 단계 `Failed`. 없는 MultiKueueCluster면 격리 단계 `Failed`. 펜싱할 때 MultiKueueCluster에 이번 회차 기록(`devoops/fenced-at`, 이 요청을 더한 `devoops/fenced-requests`)을 남기고, 붙인 쪽 표시에 `relocator`를 더한다(GPU-341). 디스패처는 이 회차 요청 전부에 `devoops/recovery-stop-recorded`와 이 클러스터를 덮는 종료 증거가 있고 워커가 정상이면 펜싱을 푼다(`scheduling/README.md` 펜싱 자동 해제) |
 | `reason` | string | 기존 그대로 |
 | **`toGeneration`** | integer | 새 세대. 반드시 `jobRef` 옛 세대 + 1. 아니면 relocator가 `Failed` |
 | **`stopDeadline`** | RFC3339(시간대 필수) 또는 epoch 초 | 옛 실행 종료 마감 = 펜싱 표 `stop_wait_deadline`. 지나면 `Held`. 없으면 RR 생성 + 15분 |

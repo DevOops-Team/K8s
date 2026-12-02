@@ -62,12 +62,19 @@ LABEL_FENCED = "devoops/fenced"              # MultiKueueCluster에 "true" -> �
 # 디스패처가 fenced를 보고 루프를 끝까지 돈 뒤 남기는 그 루프의 시작 시각 (RFC3339 UTC, 초 단위 버림).
 # 라벨 붙인 시각 T보다 크면(>) 옛 정보로 돌던 루프는 끝났다는 뜻 (EKS OFF 절차, GPU-125)
 ANN_FENCED_ACK = "devoops/fenced-ack"
-# 펜싱을 붙인 쪽 (GPU-277). "eks-off" = eks_gate fence, "relocator" = 장애복구 격리. 없으면 relocator와 같게 본다.
-# 디스패처는 "eks-off"만 자동으로 푼다. 겹치면 relocator가 "relocator"로 덮어써서 자동 해제를 막는다
+# 펜싱을 붙인 쪽 (GPU-277). "eks-off" = eks_gate fence, "relocator" = 장애복구 격리. 쉼표로 나열한 집합 (common/fence.py).
+# 겹치면 덮어쓰지 않고 더한다 (GPU-341). 디스패처는 적힌 쪽 모두의 조건이 맞아야 푼다. 없으면 사람이 푼다
 ANN_FENCED_BY = "devoops/fenced-by"
 FENCED_BY_EKS_OFF, FENCED_BY_RELOCATOR = "eks-off", "relocator"
 # EKS OFF 펜싱을 처음 본 루프의 워커 식별값 (워커 ClusterQueue UID). EKS를 다시 만들면 값이 바뀐다 -> 자동 해제 조건
 ANN_FENCED_WORKER = "devoops/fenced-worker-id"
+# relocator 펜싱 회차 (GPU-341). relocator가 라벨을 붙일 때 남기고, 라벨을 지울 때 같이 지운다
+ANN_FENCED_AT = "devoops/fenced-at"              # 이번 회차 펜싱을 처음 붙인 시각 (RFC3339 UTC)
+ANN_FENCED_REQUESTS = "devoops/fenced-requests"  # 이번 회차에 이 클러스터를 펜싱한 재배치 요청 "<ns>/<이름>:<UID>" 쉼표 구분
+# 디스패처가 펜싱을 자동으로 푼 마지막 기록 (JSON: 시각·붙인 쪽·요청·조건 충족 시작 시각). 지우지 않는다
+ANN_AUTO_UNFENCED = "devoops/last-auto-unfence"
+# 라벨과 함께 지우는 펜싱 표시
+FENCE_MARKS = (ANN_FENCED_BY, ANN_FENCED_WORKER, ANN_FENCED_AT, ANN_FENCED_REQUESTS)
 TAINT_FAULTY = "devoops/faulty"              # 고장 노드 taint (NoSchedule)
 # relocator가 노드를 격리(cordon + TAINT_FAULTY)할 때 같이 남기는 기록 (GPU-341). 스케줄러가 읽는 값이 아니라 주석으로 둔다.
 # 이미 기록이 있는 노드(먼저 격리한 요청이 있음)는 덮어쓰지 않는다. 격리를 풀 때 셋 다 같이 지운다

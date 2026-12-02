@@ -49,7 +49,7 @@ def reset(kube, timeout=180):
     for w in WORKERS:
         _ignore_404(co.patch_cluster_custom_object, K.KUEUE_GROUP, K.KUEUE_VERSION, "multikueueclusters", w,
                     {"metadata": {"labels": {K.LABEL_FENCED: None}, "annotations": {
-                        K.ANN_FENCED_BY: None, K.ANN_FENCED_WORKER: None}}}, _request_timeout=T)
+                        **{k: None for k in K.FENCE_MARKS}, K.ANN_AUTO_UNFENCED: None}}}, _request_timeout=T)
         wcore = kube.wcore(w)
         for n in wcore.list_node(label_selector=GPU_SELECTOR, _request_timeout=T).items:
             taints = [t for t in (n.spec.taints or []) if t.key != K.TAINT_FAULTY]

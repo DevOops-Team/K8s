@@ -1,4 +1,5 @@
 """python -m unittest -v test_dispatcher.py  (쿠버네티스 없이 돈다: 조회·patch를 가짜로 바꿈)"""
+import json
 import unittest
 from unittest import mock
 
@@ -309,9 +310,13 @@ class AutoUnfence(unittest.TestCase):
             self.assertEqual(self.run_once(c), [])
 
     def test_recreated_worker_unfences(self):
-        self.assertEqual(self.run_once(fenced_cluster(seen=OLD_ID)), [{
+        patches = self.run_once(fenced_cluster(seen=OLD_ID))
+        self.assertEqual(len(patches), 1)
+        record = json.loads(patches[0]["annotations"].pop(K.ANN_AUTO_UNFENCED))
+        self.assertEqual(patches, [{
             "labels": {K.LABEL_FENCED: None},
-            "annotations": {K.ANN_FENCED_BY: None, K.ANN_FENCED_WORKER: None}, "resourceVersion": "7"}])
+            "annotations": {k: None for k in K.FENCE_MARKS}, "resourceVersion": "7"}])
+        self.assertEqual((record["by"], record["owners"]), ("dispatcher", [K.FENCED_BY_EKS_OFF]))
 
     def test_recreated_without_spare_waits_and_warns_once(self):
         with self.assertLogs("dispatcher", "WARNING") as logs:
@@ -320,10 +325,16 @@ class AutoUnfence(unittest.TestCase):
             D.log.warning("끝")
         self.assertEqual(sum("자동 해제 대기" in line for line in logs.output), 1)
 
-    def test_relocator_and_unmarked_fences_are_never_touched(self):
-        # 겹친 경우: OFF 표시 뒤 relocator가 "relocator"로 덮어씀 -> 워커가 다시 만들어져도 남는다
-        for by in (K.FENCED_BY_RELOCATOR, None):
-            self.assertEqual(self.run_once(fenced_cluster(by=by, seen=OLD_ID)), [])
+    def test_unmarked_unknown_and_unrecorded_relocator_fences_are_left(self):
+        # 표시 없음·모르는 쪽은 사람이 푼다. relocator 표시뿐이고 회차 요청 목록이 없으면(옛 relocator) 풀지 않는다
+        with mock.patch.object(D, "RELOCATOR_UNFENCE", "on"):
+            for by in (None, "someone", "eks-off,someone", K.FENCED_BY_RELOCATOR):
+                self.assertEqual(self.run_once(fenced_cluster(by=by, seen=OLD_ID)), [])
+
+    def test_eks_off_waits_for_relocator_when_both_fenced(self):
+        # EKS를 다시 만들었어도 같이 펜싱한 relocator 쪽 조건(요청 목록 없음)이 안 맞으면 남는다
+        with mock.patch.object(D, "RELOCATOR_UNFENCE", "on"):
+            self.assertEqual(self.run_once(fenced_cluster(by="eks-off,relocator", seen=OLD_ID)), [])
 
     def test_stale_marks_cleared_after_manual_unfence(self):
         self.assertEqual(self.run_once(fenced_cluster(fenced=False, seen=OLD_ID)), [{
@@ -342,7 +353,8 @@ class AutoUnfence(unittest.TestCase):
         run.assert_called_once()
 
     def test_disabled(self):
-        with mock.patch.object(D, "AUTO_UNFENCE", False), mock.patch.object(D, "cluster_state", return_value=[]), \
+        with mock.patch.object(D, "AUTO_UNFENCE", False), mock.patch.object(D, "RELOCATOR_UNFENCE", "off"), \
+                mock.patch.object(D, "cluster_state", return_value=[]), \
                 mock.patch.object(D.kube, "list_workloads", return_value=[]), \
                 mock.patch.object(D, "relocation_holds", return_value={}), \
                 mock.patch.object(D, "auto_unfence") as run:
@@ -360,17 +372,188 @@ class AutoUnfence(unittest.TestCase):
             return n
         api = mock.Mock()
         api.list_cluster_custom_object.return_value = {"items": [
-            {"metadata": {"name": "train-cq", "uid": "u1"}, "spec": {}},
+            {"metadata": {"name": "train-cq", "uid": "u1"}, "spec": {},
+             "status": {"conditions": [{"type": "Active", "status": "True"}]}},
             {"metadata": {"name": "recovery-cq", "uid": "u2"}, "spec": {}}]}
         core = mock.Mock()
-        core.list_pod_for_all_namespaces.return_value.items = []
+        pod = mock.Mock()
+        pod.metadata.namespace, pod.metadata.labels = "training", {"jobset.sigs.k8s.io/jobset-name": "job-a-g0001"}
+        pod.metadata.deletion_timestamp = None
+        pod.status.phase, pod.spec.node_name, pod.spec.containers = "Pending", None, []
+        core.list_pod_for_all_namespaces.return_value.items = [pod]
         core.list_node.return_value.items = [node("n1", False), node("n2", True)]
         c = Cluster("eks-a")
+        self.assertIsNone(c.pod_jobsets)
         with mock.patch.object(D.kube, "kueue", return_value=api), \
                 mock.patch.object(D.client, "CoreV1Api", return_value=core):
             D.fill_capacity(c, None)
         self.assertEqual(D.worker_identity(c), "u1,u2")
         self.assertEqual(c.spare_total, 1)
+        self.assertEqual(c.queues_active, {"train-cq": True, "recovery-cq": False})
+        self.assertEqual(c.pod_jobsets, {("training", "job-a-g0001")})
+
+
+REQS = "training/rr1:u1"
+
+
+def fence_rr(name="rr1", uid="u1", stop=True, phase="Executing", clusters=("eks-a",), checks=("eks-a",),
+             action="evacuateCluster", exclude=("eks-a",), job="job-a-g0001"):
+    ann = {K.ANN_STOP_RECORDED: "true"} if stop else {}
+    ev = {"clusters": list(clusters), "checks": [{"cluster": x, "kind": "automatic", "detail": "gone"} for x in checks]}
+    return {"metadata": {"name": name, "namespace": "training", "uid": uid, "annotations": ann},
+            "spec": {"action": action, "excludeClusters": list(exclude), "jobRef": f"training/{job}"},
+            "status": {"phase": phase, "recoveryProgress": {"oldRunStopEvidence": ev}}}
+
+
+def reloc_cluster(by=K.FENCED_BY_RELOCATOR, reqs=REQS, seen=None, worker=NEW_ID, active=True, spare=1, train=4,
+                  queues_active=True, pods=()):
+    ann = {k: v for k, v in ((K.ANN_FENCED_BY, by), (K.ANN_FENCED_REQUESTS, reqs), (K.ANN_FENCED_WORKER, seen),
+                             (K.ANN_FENCED_AT, "2026-12-02T03:00:00Z")) if v}
+    queues = dict(zip(("train-cq", "recovery-cq"), worker.split(",")))
+    return Cluster(name="eks-a", fenced=True, active=active, node_total=train, spare_total=spare,
+                   meta={"name": "eks-a", "resourceVersion": "7", "annotations": ann}, queues=queues,
+                   queues_active={q: queues_active for q in queues}, pod_jobsets=None if pods is None else set(pods))
+
+
+class RelocatorAutoUnfence(unittest.TestCase):
+    """GPU-341: relocator 펜싱은 회차 요청 전부 종료 확인 + 워커 정상이 AUTO_UNFENCE_STABLE_SECONDS 연속일 때만 푼다"""
+
+    def setUp(self):
+        D._unfence_wait.clear()
+        D._unfence_stable.clear()
+        self.now = 1000.0
+        patches = [mock.patch.object(D, "RELOCATOR_UNFENCE", "on"), mock.patch.object(D, "UNFENCE_STABLE_SECONDS", 300),
+                   mock.patch.object(D, "UNFENCE_STABLE_GAP", 30),
+                   mock.patch.object(D.time, "time", side_effect=lambda: self.now)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_at(self, t, c, rrs=None, error=None):
+        self.now = t
+        co = mock.Mock()
+        if isinstance(rrs, Exception):
+            co.list_namespaced_custom_object.side_effect = rrs
+        else:
+            co.list_namespaced_custom_object.return_value = {"items": [fence_rr()] if rrs is None else rrs}
+        if error:
+            co.patch_cluster_custom_object.side_effect = error
+        with mock.patch.object(D.kube, "kueue", return_value=co):
+            D.auto_unfence(None, [c])
+        return [call.args[4]["metadata"] for call in co.patch_cluster_custom_object.call_args_list]
+
+    def steady(self, until, c_fn=reloc_cluster, step=10, rrs=None, start=1000):
+        out = []
+        for t in range(start, until + 1, step):
+            out = self.run_at(t, c_fn(), rrs)
+            if out:
+                return t, out
+        return None, out
+
+    def test_unfences_after_stable_seconds_with_record(self):
+        t, patches = self.steady(1400)
+        self.assertEqual(t, 1300)   # 1000에 확인 시작, 300초 연속
+        record = json.loads(patches[0]["annotations"].pop(K.ANN_AUTO_UNFENCED))
+        self.assertEqual(patches, [{"labels": {K.LABEL_FENCED: None},
+                                    "annotations": {k: None for k in K.FENCE_MARKS}, "resourceVersion": "7"}])
+        self.assertEqual((record["owners"], record["requests"], record["fencedAt"]),
+                         ([K.FENCED_BY_RELOCATOR], REQS, "2026-12-02T03:00:00Z"))
+        self.assertTrue(record["stableSince"].endswith("Z"))
+
+    def test_dry_run_only_logs(self):
+        with mock.patch.object(D, "RELOCATOR_UNFENCE", "dry-run"), self.assertLogs("dispatcher", "WARNING") as logs:
+            self.assertEqual(self.steady(1590), (None, []))
+        self.assertEqual(sum("dry-run" in line for line in logs.output), 1)
+
+    def test_off_ignores_relocator_fence(self):
+        with mock.patch.object(D, "RELOCATOR_UNFENCE", "off"):
+            self.assertEqual(self.steady(1600), (None, []))
+
+    def test_failure_in_between_restarts_count(self):
+        self.steady(1200)
+        self.run_at(1210, reloc_cluster(spare=0))   # 한 번 실패
+        t, _ = self.steady(1600, start=1220)
+        self.assertEqual(t, 1520)
+
+    def test_gap_restarts_count(self):
+        self.run_at(1000, reloc_cluster())
+        self.run_at(1200, reloc_cluster())   # 확인 사이 200초 (루프 멈춤·재시작) -> 여기서 다시 시작
+        self.assertEqual(self.run_at(1210, reloc_cluster()), [])
+        self.assertEqual(D._unfence_stable["eks-a"]["since"], 1200)
+
+    def test_new_request_restarts_count(self):
+        self.steady(1250)
+        reqs = REQS + ",training/rr2:u2"
+        rrs = [fence_rr(), fence_rr("rr2", "u2")]
+        t, _ = self.steady(1700, c_fn=lambda: reloc_cluster(reqs=reqs), rrs=rrs, start=1260)
+        self.assertEqual(t, 1560)
+
+    def test_conflict_on_unfence_restarts_count(self):
+        self.steady(1290)
+        self.run_at(1300, reloc_cluster(), error=client.ApiException(status=409))
+        self.assertNotIn("eks-a", D._unfence_stable)
+
+    def assert_blocked(self, c=None, rrs=None, reason=""):
+        with self.assertLogs("dispatcher", "WARNING") as logs:
+            self.assertEqual(self.run_at(1000, c or reloc_cluster(), rrs), [])
+            self.assertEqual(self.run_at(2000, c or reloc_cluster(), rrs), [])
+        self.assertNotIn("eks-a", D._unfence_stable)
+        self.assertTrue(any(reason in line for line in logs.output), logs.output)
+
+    def test_blocked_by_request_state(self):
+        cases = [
+            ([fence_rr(stop=False, phase="Held")], "옛 실행 종료 기록 없음 (Held)"),
+            ([fence_rr(phase="WaitingForStop")], "rr1 WaitingForStop"),
+            ([fence_rr(stop=False, phase="Cancelled")], "옛 실행 종료 기록 없음 (Cancelled)"),
+            ([fence_rr(clusters=("eks-b",), checks=("eks-b",))], "clusters에 eks-a 없음"),
+            ([fence_rr(checks=())], "checks에 eks-a 없음"),
+            ([], "rr1 요청 없음"),
+            ([fence_rr(uid="u9")], "UID 다름"),
+            ([fence_rr(), fence_rr("rr2", "u2", stop=False, phase="Accepted")], "rr2 이 클러스터를 비우는 중"),
+            (RuntimeError("down"), "재배치 요청 조회 실패"),
+        ]
+        for rrs, reason in cases:
+            with self.subTest(reason=reason):
+                D._unfence_wait.clear()
+                self.assert_blocked(rrs=rrs, reason=reason)
+
+    def test_blocked_by_fence_record_or_worker(self):
+        cases = [
+            (reloc_cluster(reqs=None), "요청 목록 없음"),
+            (reloc_cluster(reqs="rr1"), "요청 목록 형식 오류"),
+            (reloc_cluster(active=False), "워커 연결 안 됨"),
+            (reloc_cluster(queues_active=False), "ClusterQueue 준비 안 됨"),
+            (reloc_cluster(train=0), "학습 GPU 없음"),
+            (reloc_cluster(spare=0), "예비 GPU 없음"),
+            (reloc_cluster(pods=None), "워커 Pod 조회 안 됨"),
+            (reloc_cluster(pods=[("training", "job-a-g0001")]), "옛 JobSet Pod 남음 job-a-g0001"),
+        ]
+        for c, reason in cases:
+            with self.subTest(reason=reason):
+                D._unfence_wait.clear()
+                self.assert_blocked(c=c, reason=reason)
+
+    def test_other_jobs_pods_and_finished_unlisted_requests_do_not_block(self):
+        rrs = [fence_rr(), fence_rr("old", "u0", stop=False, phase="Done"), fence_rr("x", "u3", exclude=("eks-b",),
+                                                                                       stop=False)]
+        t, _ = self.steady(1400, c_fn=lambda: reloc_cluster(pods=[("training", "job-b-g0001")]), rrs=rrs)
+        self.assertEqual(t, 1300)
+
+    def test_both_owners_need_both_conditions(self):
+        both = "eks-off,relocator"
+        # EKS가 그대로(식별값 같음)면 relocator 조건이 맞아도 남는다
+        self.assertEqual(self.steady(1600, c_fn=lambda: reloc_cluster(by=both, seen=NEW_ID)), (None, []))
+        # 다시 만들어졌으면 relocator 조건이 300초 연속 맞을 때 푼다
+        t, patches = self.steady(2000, c_fn=lambda: reloc_cluster(by=both, seen=OLD_ID), start=1610)
+        self.assertEqual(t, 1910)
+        self.assertEqual(json.loads(patches[0]["annotations"][K.ANN_AUTO_UNFENCED])["owners"],
+                         [K.FENCED_BY_EKS_OFF, K.FENCED_BY_RELOCATOR])
+
+    def test_stale_relocator_marks_cleared_when_label_gone(self):
+        c = reloc_cluster()
+        c.fenced = False
+        self.assertEqual(self.run_at(1000, c), [{"annotations": {
+            K.ANN_FENCED_BY: None, K.ANN_FENCED_AT: None, K.ANN_FENCED_REQUESTS: None}, "resourceVersion": "7"}])
 
 
 def rr(action="moveToSpare", phase="Executing", **st):
