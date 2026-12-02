@@ -10,6 +10,7 @@ from kubernetes import client, config
 from urllib3.exceptions import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
+import fence
 import keys as K
 
 # (네임스페이스, 이름 후보). 하나라도 있으면 된다: kind는 upstream manifest, EKS는 Helm 차트 이름을 쓴다 (GPU-236)
@@ -50,24 +51,34 @@ class Gate:
             K.KUEUE_GROUP, K.KUEUE_VERSION, MKC, cluster, {"metadata": metadata}, _request_timeout=REQUEST_TIMEOUT)
 
     def unfence(self, cluster):
-        """라벨과 붙인 쪽 표시를 함께 지운다 (수동 해제, 펜싱한 쪽과 관계없이)"""
+        """라벨과 펜싱 표시를 함께 지운다 (수동 해제, 펜싱한 쪽과 관계없이)"""
         self.patch_mkc(cluster, {"labels": {K.LABEL_FENCED: None},
-                                 "annotations": {K.ANN_FENCED_BY: None, K.ANN_FENCED_WORKER: None}})
+                                 "annotations": {k: None for k in K.FENCE_MARKS}})
 
     def mark_eks_off(self, cluster, attempts=3):
-        """라벨과 'EKS OFF 펜싱' 표시를 함께 붙인다 (GPU-277). 디스패처는 이 표시가 있는 펜싱만 자동으로 푼다.
-        이미 relocator(또는 표시 없는 옛 라벨)가 펜싱했으면 표시하지 않는다: 장애복구 펜싱은 자동으로 풀면 안 된다.
+        """라벨과 'EKS OFF 펜싱' 표시를 함께 붙인다 (GPU-277). 디스패처는 표시에 적힌 쪽 모두의 조건이 맞을 때만 푼다.
+        이미 relocator가 펜싱했으면 붙인 쪽에 eks-off를 더한다 (GPU-341): 장애복구 조건이 먼저 맞아도 EKS를
+        다시 만들기 전에는 풀리지 않는다. 표시 없는 옛 라벨이면 누가 붙였는지 몰라 표시하지 않는다(사람이 푼다).
         읽은 뒤 relocator가 펜싱하면 그 표시를 덮지 않도록 resourceVersion을 붙이고, 충돌(409)이면 다시 읽는다"""
         for attempt in range(attempts):
             meta = self.mkc(cluster).get("metadata", {})
             labels, ann = meta.get("labels") or {}, meta.get("annotations") or {}
-            if labels.get(K.LABEL_FENCED) == "true":
-                if ann.get(K.ANN_FENCED_BY) != K.FENCED_BY_EKS_OFF:
-                    print(f"이미 펜싱됨 ({ann.get(K.ANN_FENCED_BY) or '붙인 쪽 표시 없음'}): EKS OFF 표시를 붙이지 않는다. "
+            fenced = labels.get(K.LABEL_FENCED) == "true"
+            owners = fence.owners(ann.get(K.ANN_FENCED_BY)) if fenced else set()   # 라벨 없이 남은 표시는 버린다
+            if fenced:
+                if K.FENCED_BY_EKS_OFF in owners:
+                    return
+                if not owners:
+                    print("이미 펜싱됨 (붙인 쪽 표시 없음): EKS OFF 표시를 붙이지 않는다. "
                           "ON 때 자동 해제되지 않으므로 장애복구 담당 확인 뒤 on-check --unfence로 지운다")
-                return
+                    return
+                print(f"이미 펜싱됨 ({','.join(sorted(owners))}): EKS OFF 표시를 더한다. "
+                      "ON 때 장애복구 쪽 해제 조건까지 맞아야 자동 해제된다")
             body = {"labels": {K.LABEL_FENCED: "true"},
-                    "annotations": {K.ANN_FENCED_BY: K.FENCED_BY_EKS_OFF, K.ANN_FENCED_WORKER: None}}
+                    "annotations": {K.ANN_FENCED_BY: fence.owners_value(owners | {K.FENCED_BY_EKS_OFF}),
+                                    K.ANN_FENCED_WORKER: None}}
+            if not fenced:   # 새 펜싱: 라벨 없이 남은 relocator 회차 기록도 버린다
+                body["annotations"].update({K.ANN_FENCED_AT: None, K.ANN_FENCED_REQUESTS: None})
             if meta.get("resourceVersion"):
                 body["resourceVersion"] = meta["resourceVersion"]
             try:
@@ -80,7 +91,7 @@ class Gate:
     @staticmethod
     def report_auto_unfence(m):
         ann = (m.get("metadata") or {}).get("annotations") or {}
-        if ann.get(K.ANN_FENCED_BY) != K.FENCED_BY_EKS_OFF:
+        if K.FENCED_BY_EKS_OFF not in fence.owners(ann.get(K.ANN_FENCED_BY)):
             return
         if ann.get(K.ANN_FENCED_WORKER):
             print("자동 해제 기준 기록됨: EKS를 다시 만들면 디스패처가 준비 확인 뒤 라벨을 지운다")
