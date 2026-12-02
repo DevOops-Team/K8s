@@ -112,6 +112,9 @@ CI는 저장소 루트 `.github/workflows/ci.yml` 하나다 (GPU-127, 담당 노
     바로 쿼터를 받는다 (11/10, 정본 R10. 3일 땐 Heavy 대기 잡이 옛 잡 몫을 먼저 가져갔음 = 시나리오 11).
 - **격리 대상 (재배치 실행기)**: cordon 클러스터는 RR `spec.sourceCluster`, 펜싱 클러스터는 `spec.excludeClusters`다.
   Workload·워커 Pod를 보고 정하지 않는다(GPU-295). 없으면 `Failed`.
+- **격리 기록 (재배치 실행기)**: 노드를 격리할 때 cordon·`devoops/faulty=true` taint와 함께 주석 세 개를 남긴다(GPU-341).
+  `devoops/faulty-reason`(RR `spec.reason` 그대로, 없으면 `unknown`), `devoops/faulty-at`(격리 시각),
+  `devoops/faulty-by`(격리한 요청 `<네임스페이스>/<이름>`). 이미 기록이 있는 노드는 덮어쓰지 않는다. taint 값은 바꾸지 않는다.
 - **종료 확인 범위 (재배치 실행기)**: 옛 실행이 멈췄는지는 원래 워커(`spec.sourceCluster`)뿐 아니라 디스패처가 지명·입장시켰던
   워커(`status.seenClusters`, 관리 클러스터 Workload에서 모음)에서도 확인한다. 지명만 된 상태에서도 워커에 복사본·Pod가 있을 수 있다.
 - **디스패처가 읽는 어노테이션**(`devoops/target-cluster`·`exclude-clusters`·`manual-dispatch`)은 재배치 실행기와

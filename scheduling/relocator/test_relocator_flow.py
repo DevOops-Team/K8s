@@ -315,10 +315,11 @@ class Accept(unittest.TestCase):
         self.assertEqual(co.status["phase"], "Accepted")
 
 
-def _node(name):
+def _node(name, annotations=None):
     n = mock.Mock()
     n.metadata.name = name
     n.metadata.resource_version = "1"
+    n.metadata.annotations = annotations
     n.spec.taints = []
     return n
 
@@ -326,17 +327,19 @@ def _node(name):
 class FakeCore:
     """워커 CoreV1Api 중 cordon이 쓰는 것만"""
 
-    def __init__(self, gpu_nodes):
-        self.gpu_nodes, self.patched = gpu_nodes, []
+    def __init__(self, gpu_nodes, annotations=None):
+        self.gpu_nodes, self.patched, self.bodies = gpu_nodes, [], {}
+        self.annotations = annotations or {}   # 노드 이름 -> 이미 붙어 있는 주석
 
     def list_node(self, **kw):
         return mock.Mock(items=[_node(n) for n in self.gpu_nodes])
 
     def read_node(self, name, **kw):
-        return _node(name)
+        return _node(name, self.annotations.get(name))
 
     def patch_node(self, name, body, **kw):
         self.patched.append(name)
+        self.bodies[name] = body
 
 
 class Isolate(unittest.TestCase):
@@ -379,6 +382,41 @@ class Isolate(unittest.TestCase):
             self.isolate(FakeCO(), "moveToSpare", workers=workers, sourceCluster="worker1")
         made.assert_called_once_with(api)
         self.assertEqual(core.patched, ["gpu-node-1"])
+
+    def cordon(self, core, **spec):
+        workers = mock.Mock(get=mock.Mock(return_value={"worker1": object()}))
+        with mock.patch.object(relocator.client, "CoreV1Api", return_value=core),                 mock.patch.object(relocator.kube, "now_rfc3339", return_value="2026-12-02T00:00:00Z"):
+            x = self.isolate(FakeCO(), "moveToSpare", workers=workers, sourceCluster="worker1", **spec)
+        return x
+
+    def test_cordon_records_reason_time_and_request_on_node(self):
+        # 격리 원인은 spec.reason 그대로, 격리 시각과 요청 이름을 주석으로 남긴다 (GPU-341). taint 값은 그대로 true
+        core = FakeCore(["gpu-node-1"])
+        x = self.cordon(core, reason="straggler")
+        body = core.bodies["gpu-node-1"]
+        self.assertEqual(body["metadata"]["annotations"],
+                         {"devoops/faulty-reason": "straggler", "devoops/faulty-at": "2026-12-02T00:00:00Z",
+                          "devoops/faulty-by": f"{x.ns}/{x.name}"})
+        self.assertEqual(body["metadata"]["resourceVersion"], "1")
+        self.assertTrue(body["spec"]["unschedulable"])
+        self.assertEqual([(t["key"], t["value"]) for t in body["spec"]["taints"]], [("devoops/faulty", "true")])
+
+    def test_cordon_without_usable_reason_records_unknown(self):
+        for bad in (None, "", 7, ["straggler"]):
+            with self.subTest(bad=bad):
+                core = FakeCore(["gpu-node-1"])
+                self.cordon(core, reason=bad)
+                self.assertEqual(core.bodies["gpu-node-1"]["metadata"]["annotations"]["devoops/faulty-reason"], "unknown")
+
+    def test_cordon_keeps_record_of_earlier_isolation(self):
+        # 먼저 격리한 요청의 기록이 있으면 덮어쓰지 않는다. cordon·taint는 다시 맞춘다
+        earlier = {"devoops/faulty-reason": "straggler", "devoops/faulty-at": "2026-12-01T08:10:00Z",
+                   "devoops/faulty-by": "training/rr-old"}
+        core = FakeCore(["gpu-node-1"], annotations={"gpu-node-1": earlier})
+        self.cordon(core, reason="hardware")
+        body = core.bodies["gpu-node-1"]
+        self.assertNotIn("annotations", body["metadata"])
+        self.assertTrue(body["spec"]["unschedulable"])
 
     def test_move_to_spare_without_source_fails(self):
         with self.assertRaises(PermissionError):

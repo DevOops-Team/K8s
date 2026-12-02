@@ -29,7 +29,7 @@ relocator는 4번의 확인 주석이 붙기 전에는 새 세대를 내지 않�
 | `requestId` | string | 펜싱 표 `recovery_id` (기존) |
 | `jobRef` | string | `training/job-{id}-g{옛 세대 4자리}` (기존) |
 | `action` | enum | `restartInPlace` · `moveToSpare` · `evacuateCluster` (기존) |
-| `excludeNodes` | array string | moveToSpare: `sourceCluster`에서 cordon·taint할 노드 (기존) |
+| `excludeNodes` | array string | moveToSpare: `sourceCluster`에서 cordon·taint할 노드 (기존). 격리할 때 노드 주석 `devoops/faulty-reason`(= `reason`)·`devoops/faulty-at`·`devoops/faulty-by`(= 이 요청)를 같이 남긴다. 먼저 격리한 요청의 기록은 덮어쓰지 않는다(GPU-341) |
 | `excludeClusters` | array string | evacuateCluster: 펜싱할 클러스터, 재제출본도 피한다. evacuateCluster인데 비었으면 접수 단계 `Failed`. 없는 MultiKueueCluster면 격리 단계 `Failed` |
 | `reason` | string | 기존 그대로 |
 | **`toGeneration`** | integer | 새 세대. 반드시 `jobRef` 옛 세대 + 1. 아니면 relocator가 `Failed` |

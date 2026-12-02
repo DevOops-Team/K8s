@@ -69,6 +69,11 @@ FENCED_BY_EKS_OFF, FENCED_BY_RELOCATOR = "eks-off", "relocator"
 # EKS OFF 펜싱을 처음 본 루프의 워커 식별값 (워커 ClusterQueue UID). EKS를 다시 만들면 값이 바뀐다 -> 자동 해제 조건
 ANN_FENCED_WORKER = "devoops/fenced-worker-id"
 TAINT_FAULTY = "devoops/faulty"              # 고장 노드 taint (NoSchedule)
+# relocator가 노드를 격리(cordon + TAINT_FAULTY)할 때 같이 남기는 기록 (GPU-341). 스케줄러가 읽는 값이 아니라 주석으로 둔다.
+# 이미 기록이 있는 노드(먼저 격리한 요청이 있음)는 덮어쓰지 않는다. 격리를 풀 때 셋 다 같이 지운다
+ANN_FAULTY_REASON = "devoops/faulty-reason"  # 격리 원인 = RR spec.reason 그대로 (hardware·straggler 등). 없으면 "unknown"
+ANN_FAULTY_AT = "devoops/faulty-at"          # 격리한 시각 (RFC3339 UTC)
+ANN_FAULTY_BY = "devoops/faulty-by"          # 격리한 재배치 요청 "<네임스페이스>/<이름>"
 GPU_NODE_SELECTOR = os.getenv("GPU_NODE_SELECTOR", "devoops/gpu=true")   # GPU 노드 라벨 (11/05 아키텍처 v5, 11/10 정본 확정)
 TAINT_SPARE = "devoops/spare"   # 예비 GPU 노드 taint (값 true, NoSchedule). 같은 키의 라벨도 붙음. 복구 잡만 toleration을 가짐
 PLACEHOLDER_PRIORITY_CLASS = "spare-placeholder"   # 예비 노드 자리 표시 Pod

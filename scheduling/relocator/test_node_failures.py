@@ -12,7 +12,7 @@ from test_relocator_flow import FakeCO, ctx, elapsed, on_worker, rr
 
 
 def node(name, version="1", taints=()):
-    return SimpleNamespace(metadata=SimpleNamespace(name=name, resource_version=version),
+    return SimpleNamespace(metadata=SimpleNamespace(name=name, resource_version=version, annotations=None),
                            spec=SimpleNamespace(taints=list(taints)))
 
 

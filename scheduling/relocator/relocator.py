@@ -213,8 +213,17 @@ def cordon_nodes(x: Ctx, src, nodes):
             raise PermissionError(f"{node}는 {src}의 GPU 노드({K.GPU_NODE_SELECTOR})가 아님")
         taints = [t for t in (n.spec.taints or []) if t.key != K.TAINT_FAULTY]
         taints.append(client.V1Taint(key=K.TAINT_FAULTY, value="true", effect="NoSchedule"))
+        meta = {"resourceVersion": n.metadata.resource_version}
+        if not (n.metadata.annotations or {}).get(K.ANN_FAULTY_BY):
+            # 왜·언제·어느 요청이 격리했는지 남긴다 (GPU-341). 원인은 컨트롤러가 준 spec.reason 그대로, relocator가 정하지 않는다.
+            # 먼저 격리한 요청의 기록이 있으면 그대로 둔다 (재시도·겹친 요청이 첫 원인을 덮지 않게)
+            reason = x.spec.get("reason")
+            meta["annotations"] = {
+                K.ANN_FAULTY_REASON: reason if isinstance(reason, str) and reason else "unknown",
+                K.ANN_FAULTY_AT: kube.now_rfc3339(),
+                K.ANN_FAULTY_BY: f"{x.ns}/{x.name}"}
         try:
-            core.patch_node(node, {"metadata": {"resourceVersion": n.metadata.resource_version},
+            core.patch_node(node, {"metadata": meta,
                                    "spec": {"unschedulable": True, "taints": [t.to_dict() for t in taints]}},
                             _request_timeout=kube.TIMEOUT)
         except client.ApiException as e:
