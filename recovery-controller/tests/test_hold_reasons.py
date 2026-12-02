@@ -40,18 +40,35 @@ class HoldReasonTests(unittest.TestCase):
                 for name, key in kw['ExpressionAttributeNames'].items():
                     if name != '#prior_state':
                         item[key] = kw['ExpressionAttributeValues'][':'+name[1:]]
+                if ':history_entry' in kw['ExpressionAttributeValues']:
+                    self.assert_history_expression(kw)
                 return {'Attributes': old if kw['ReturnValues']=='ALL_OLD' else copy.deepcopy(item)}
+            def assert_history_expression(self, kw):
+                assert 'list_append(if_not_exists(hold_history, :history_seed), :history_entry)' in kw['UpdateExpression']
+                values = kw['ExpressionAttributeValues']
+                item['hold_history'] = item.get('hold_history', values[':history_seed']) + values[':history_entry']
+
         metrics = SimpleNamespace(record_hold=Mock(), record_rejected=Mock())
         with patch.dict('sys.modules', {'runtime.metrics': metrics}), patch('builtins.print'):
-            store = Store(Table(), Mock())
+            store = Store(Table(), Mock(), clock=lambda: 100)
             reason = 'ckpt-init requires pod_uid and jobset_uid from the producer'
             first = store.save('e1', state='HOLD', reason=reason)
             second = store.save('e1', state='HOLD', reason='operation error: secret')
+            # A deployed legacy record has a latest snapshot but no history list.
+            del item['hold_history']
+            store.save('e1', state='RESUMING')
+            store.clock = lambda: 200
+            third = store.save('e1', state='HOLD', reason='stage deadline exceeded: RESUME',
+                               stopped_stage='RESUME', resume_wait_reason='training progress evidence required')
+        self.assertEqual(second['hold_history'], [first['hold_diagnostic']])
+        self.assertEqual(third['hold_history'], [first['hold_diagnostic'], third['hold_diagnostic']])
+        self.assertEqual([entry['recorded_at'] for entry in third['hold_history']], [100, 200])
+        self.assertEqual(item['hold_history'], third['hold_history'])
         self.assertEqual(first['hold_reason_code'], 'init_identity_missing')
         self.assertEqual(first['retry_count'], 1)
         self.assertEqual(first['hold_diagnostic'], second['hold_diagnostic'])
         self.assertEqual(first['hold_diagnostic']['reason_code'], 'init_identity_missing')
-        metrics.record_hold.assert_called_once_with('j1', reason)
+        self.assertEqual(metrics.record_hold.call_count, 2)
 
     def test_resume_timeout_snapshot_keeps_specific_wait_reason(self):
         from recovery.hold_diagnostic import snapshot
