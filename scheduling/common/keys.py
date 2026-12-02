@@ -76,7 +76,9 @@ ANN_FAULTY_AT = "devoops/faulty-at"          # 격리한 시각 (RFC3339 UTC)
 ANN_FAULTY_BY = "devoops/faulty-by"          # 격리한 재배치 요청 "<네임스페이스>/<이름>"
 # 격리한 노드의 검사·복귀 (GPU-341, relocator/node_return.py). 격리를 풀 때 위 셋과 같이 지운다
 ANN_FAULTY_CHECK = "devoops/faulty-check"    # 이 격리 건의 검사 결과: "slow" 또는 "error". 통과면 격리를 풀므로 남지 않는다
-ANN_FAULTY_REPLACE = "devoops/faulty-replace"  # 교체 대상 표시. 값 = 이유 ("hardware" 또는 "slow"). 표시까지만, 교체는 하지 않는다
+ANN_FAULTY_REPLACE = "devoops/faulty-replace"  # 교체 대상 표시. 값 = 이유 ("hardware" 또는 "slow")
+# relocator가 그 노드의 인스턴스를 종료한 시각 (NODE_REPLACE_ENABLED=on일 때만). 노드그룹이 새 인스턴스를 채운다
+ANN_FAULTY_REPLACED_AT = "devoops/faulty-replaced-at"
 # 검사 Job에 남기는 격리 건 표시 (노드 이름·UID. 격리한 요청·시각은 ANN_FAULTY_BY·ANN_FAULTY_AT을 그대로 쓴다)
 ANN_CHECK_NODE = "devoops/check-node"
 ANN_CHECK_NODE_UID = "devoops/check-node-uid"

@@ -3,11 +3,11 @@
 보는 것:  워커 GPU 노드 가운데 relocator가 격리 기록(devoops/faulty-by)을 남긴 노드, 그 노드의 검사 Job 상태와
           실패한 검사 Job의 Pod 종료 코드
 판단:     원인(devoops/faulty-reason)과 검사 Job 결과를 아래 표대로 옮길 뿐이다. 느린지 아닌지는 검사 Job이 정한다
-바꾸는 것: 워커의 검사 Job 생성 / 노드 taint·cordon 해제 / 노드 주석
+바꾸는 것: 워커의 검사 Job 생성 / 노드 taint·cordon 해제 / 노드 주석 / 교체 대상 노드의 EC2 인스턴스 종료
 
   원인        하는 일
-  straggler   검사 Job 생성 -> 통과: 격리 해제 / 느림: 교체 대상 표시 / 오류·시간 초과: 격리 유지
-  hardware    검사 없이 교체 대상 표시
+  straggler   검사 Job 생성 -> 통과: 격리 해제 / 느림: 교체 / 오류·시간 초과: 격리 유지
+  hardware    검사 없이 교체 (격리한 뒤 첫 루프)
   그 밖       아무것도 하지 않는다 (spot은 AWS가 인스턴스를 회수한다)
 
 검사 Job 결과는 Job 상태와 컨테이너 종료 코드로만 읽는다 (로그·속도 수치는 보지 않는다):
@@ -22,7 +22,13 @@
 같은 노드를 다시 격리했거나 인스턴스가 바뀌었으면 예전 검사 결과를 쓰지 않는다. 노드 patch에는 읽을 때의 resourceVersion을 붙인다.
 
 상태는 노드 주석에만 둔다. 한 번 결과를 적은 격리 건은 다시 검사하지 않는다 (다시 돌릴지는 사람·알림이 정한다).
-교체 대상 표시는 주석까지다. relocator는 AWS 권한이 없어 인스턴스를 바꾸지 않는다.
+
+교체 = 교체 대상 표시(devoops/faulty-replace) + 그 노드의 EC2 인스턴스 종료. 고정 노드그룹이라 종료하면 새 인스턴스가 뜬다.
+  인스턴스 ID는 노드 spec.providerID에서 읽는다. EC2를 조회하지 않고 TerminateInstances만 부른다.
+  다른 인스턴스를 내리지 못하게 막는 것은 IAM 조건(학습·예비 노드그룹 태그)이다.
+  종료는 되돌릴 수 없어서 NODE_REPLACE_ENABLED=on일 때만 한다 (기본 off). 꺼져 있으면 표시까지만 한다.
+  장애 주입 시험(가짜 Xid 등)으로 hardware 격리가 생겨도 켜져 있으면 실제로 종료한다.
+  인스턴스를 종료한 것을 옛 실행 종료 증거로 쓰지 않는다. 증거는 복구 컨트롤러가 준다.
 
 NODE_RETURN_ENABLED=on일 때만 돈다 (기본 off).
 """
@@ -40,6 +46,7 @@ import keys as K
 import kube
 
 ENABLED = os.getenv("NODE_RETURN_ENABLED", "off").strip().lower() == "on"
+REPLACE_ENABLED = os.getenv("NODE_REPLACE_ENABLED", "off").strip().lower() == "on"
 INTERVAL = int(os.getenv("NODE_RETURN_INTERVAL_SECONDS", "30"))
 CHECK_NS = os.getenv("NODE_CHECK_NAMESPACE", "monitoring")
 TEMPLATE = os.getenv("NODE_CHECK_TEMPLATE", "gpu-check-job-template")   # ConfigMap 이름
@@ -120,7 +127,8 @@ def release(core, node):
     taints = [t.to_dict() for t in (node.spec.taints or []) if t.key != K.TAINT_FAULTY]
     return patch(core, node, {
         "metadata": {"annotations": dict.fromkeys(
-            (K.ANN_FAULTY_REASON, K.ANN_FAULTY_AT, K.ANN_FAULTY_BY, K.ANN_FAULTY_CHECK, K.ANN_FAULTY_REPLACE))},
+            (K.ANN_FAULTY_REASON, K.ANN_FAULTY_AT, K.ANN_FAULTY_BY, K.ANN_FAULTY_CHECK, K.ANN_FAULTY_REPLACE,
+             K.ANN_FAULTY_REPLACED_AT))},
         "spec": {"unschedulable": None, "taints": taints or None}})
 
 
@@ -128,7 +136,42 @@ def mark(core, node, **ann):
     return patch(core, node, {"metadata": {"annotations": ann}})
 
 
-def check(cluster, core, batch, node, inc):
+def instance_id(provider_id):
+    """노드 spec.providerID 'aws:///us-east-2a/i-0abc' -> 'i-0abc'. 형식이 다르면 None"""
+    if not provider_id or not provider_id.startswith("aws://"):
+        return None
+    last = provider_id.rstrip("/").rsplit("/", 1)[-1]
+    return last if last.startswith("i-") else None
+
+
+def ec2_from_env():
+    """NODE_REPLACE_ENABLED=on일 때만 EC2 클라이언트. 꺼져 있으면 None (AWS에 가지 않는다)"""
+    if not REPLACE_ENABLED:
+        return None
+    import boto3   # 꺼져 있을 때와 단위 테스트에서는 필요 없게 여기서 import
+    return boto3.client("ec2", region_name=os.getenv("AWS_REGION", "us-east-2"))
+
+
+def condemn(cluster, core, ec2, node, why, **extra):
+    """교체 대상으로 표시한다. 교체가 켜져 있으면 인스턴스를 먼저 종료하고 그 시각을 같이 적는다.
+    종료가 실패하면 표시도 하지 않고 다음 루프에서 다시 한다 (같은 인스턴스를 다시 종료해도 결과는 같다)"""
+    ann = node.metadata.annotations or {}
+    marks = {K.ANN_FAULTY_REPLACE: why, **extra}
+    if ec2 is not None and not ann.get(K.ANN_FAULTY_REPLACED_AT):
+        iid = instance_id(node.spec.provider_id)
+        if iid is None:
+            log.warning("%s: %s providerID %r에서 인스턴스 ID를 못 읽음 -> 표시만", cluster, node.metadata.name,
+                        node.spec.provider_id)
+        else:
+            ec2.terminate_instances(InstanceIds=[iid])
+            marks[K.ANN_FAULTY_REPLACED_AT] = kube.now_rfc3339()
+            log.warning("%s: %s 교체 (%s) -> 인스턴스 %s 종료", cluster, node.metadata.name, why, iid)
+    marks = {k: v for k, v in marks.items() if ann.get(k) != v}
+    if marks and mark(core, node, **marks):
+        log.info("%s: %s 교체 대상 표시 %s", cluster, node.metadata.name, marks)
+
+
+def check(cluster, core, batch, ec2, node, inc):
     """straggler 격리 건 하나: 검사 Job이 없으면 만들고, 끝났으면 결과대로 한다"""
     name = job_name(inc)
     try:
@@ -162,14 +205,14 @@ def check(cluster, core, batch, node, inc):
         if release(core, node):
             log.info("%s: %s 검사 통과 -> 격리 해제", cluster, node.metadata.name)
     elif res == SLOW:
-        if mark(core, node, **{K.ANN_FAULTY_CHECK: SLOW, K.ANN_FAULTY_REPLACE: SLOW}):
-            log.info("%s: %s 검사 느림 -> 교체 대상 표시", cluster, node.metadata.name)
+        log.info("%s: %s 검사 느림 -> 교체", cluster, node.metadata.name)
+        condemn(cluster, core, ec2, node, SLOW, **{K.ANN_FAULTY_CHECK: SLOW})
     elif res == ERROR:
         if mark(core, node, **{K.ANN_FAULTY_CHECK: ERROR}):
             log.info("%s: %s 검사 오류 -> 격리 유지", cluster, node.metadata.name)
 
 
-def reconcile_cluster(cluster, api):
+def reconcile_cluster(cluster, api, ec2=None):
     core, batch = client.CoreV1Api(api), client.BatchV1Api(api)
     for node in core.list_node(label_selector=K.GPU_NODE_SELECTOR, _request_timeout=kube.TIMEOUT).items:
         inc = incident(node)
@@ -179,17 +222,19 @@ def reconcile_cluster(cluster, api):
         reason = ann.get(K.ANN_FAULTY_REASON)
         try:
             if reason == REPLACED:
-                if not ann.get(K.ANN_FAULTY_REPLACE) and mark(core, node, **{K.ANN_FAULTY_REPLACE: REPLACED}):
-                    log.info("%s: %s 원인 %s -> 검사 없이 교체 대상 표시", cluster, node.metadata.name, reason)
-            elif reason == CHECKED and not ann.get(K.ANN_FAULTY_CHECK):
-                check(cluster, core, batch, node, inc)
+                condemn(cluster, core, ec2, node, REPLACED)
+            elif reason == CHECKED:
+                if not ann.get(K.ANN_FAULTY_CHECK):
+                    check(cluster, core, batch, ec2, node, inc)
+                elif ann.get(K.ANN_FAULTY_CHECK) == SLOW:   # 교체를 나중에 켠 경우에도 느림으로 남은 노드를 교체한다
+                    condemn(cluster, core, ec2, node, SLOW)
         except Exception:  # noqa: BLE001  노드 하나가 막혀도 나머지는 본다
             log.exception("%s: %s 검사·복귀 실패, 다음 루프에서 다시", cluster, node.metadata.name)
 
 
-def reconcile(workers):
+def reconcile(workers, ec2=None):
     for cluster, api in sorted(workers.get().items()):
         try:
-            reconcile_cluster(cluster, api)
+            reconcile_cluster(cluster, api, ec2)
         except Exception as e:  # noqa: BLE001  끊긴 워커가 다른 워커를 막지 않게
             log.warning("%s: 격리 노드 조회 실패: %s", cluster, e)

@@ -34,7 +34,8 @@ def node(name="n1", reason="straggler", uid="uid-1", by="training/rr-1", at="202
     return SimpleNamespace(
         metadata=SimpleNamespace(name=name, uid=uid, resource_version="7",
                                  annotations={k: v for k, v in ann.items() if v}),
-        spec=SimpleNamespace(taints=[taint(k) for k in taints], unschedulable=True))
+        spec=SimpleNamespace(taints=[taint(k) for k in taints], unschedulable=True,
+                             provider_id="aws:///us-east-2a/i-0abc"))
 
 
 def job_for(n, *conditions, **override):
@@ -54,7 +55,7 @@ def pod(*codes):
 
 
 class NodeReturn(unittest.TestCase):
-    def run_once(self, nodes, job=None, template=TEMPLATE, pods=()):
+    def run_once(self, nodes, job=None, template=TEMPLATE, pods=(), ec2=None):
         core, batch = mock.Mock(), mock.Mock()
         core.list_node.return_value.items = nodes
         core.list_namespaced_pod.return_value.items = list(pods)
@@ -68,7 +69,7 @@ class NodeReturn(unittest.TestCase):
             batch.read_namespaced_job.return_value = job
         with mock.patch.object(N.client, "CoreV1Api", return_value=core), \
                 mock.patch.object(N.client, "BatchV1Api", return_value=batch):
-            N.reconcile(mock.Mock(get=mock.Mock(return_value={"eks-a": object()})))
+            N.reconcile(mock.Mock(get=mock.Mock(return_value={"eks-a": object()})), ec2)
         return core, batch
 
     # ---- 검사 Job 생성
@@ -110,7 +111,7 @@ class NodeReturn(unittest.TestCase):
         batch.create_namespaced_job.side_effect = client.ApiException(status=409)
         core.read_namespaced_config_map.return_value = SimpleNamespace(data={"job.yaml": TEMPLATE})
         n = node()
-        N.check("eks-a", core, batch, n, N.incident(n))   # 예외 없이 지나간다
+        N.check("eks-a", core, batch, None, n, N.incident(n))   # 예외 없이 지나간다
         core.patch_node.assert_not_called()
 
     # ---- 결과 적용
@@ -122,7 +123,8 @@ class NodeReturn(unittest.TestCase):
         self.assertEqual(name, "n1")
         self.assertEqual(body["metadata"]["resourceVersion"], "7")
         self.assertEqual(body["metadata"]["annotations"], dict.fromkeys(
-            (K.ANN_FAULTY_REASON, K.ANN_FAULTY_AT, K.ANN_FAULTY_BY, K.ANN_FAULTY_CHECK, K.ANN_FAULTY_REPLACE)))
+            (K.ANN_FAULTY_REASON, K.ANN_FAULTY_AT, K.ANN_FAULTY_BY, K.ANN_FAULTY_CHECK, K.ANN_FAULTY_REPLACE,
+             K.ANN_FAULTY_REPLACED_AT)))
         self.assertIsNone(body["spec"]["unschedulable"])
         self.assertEqual([t["key"] for t in body["spec"]["taints"]], [K.TAINT_SPARE])   # 다른 taint는 남긴다
         batch.create_namespaced_job.assert_not_called()
@@ -175,8 +177,8 @@ class NodeReturn(unittest.TestCase):
         batch.create_namespaced_job.assert_not_called()
 
     def test_recorded_result_is_not_checked_again(self):
-        for res in ("slow", "error"):
-            core, batch = self.run_once([node(**{K.ANN_FAULTY_CHECK: res})])
+        for recorded in ({K.ANN_FAULTY_CHECK: "slow", K.ANN_FAULTY_REPLACE: "slow"}, {K.ANN_FAULTY_CHECK: "error"}):
+            core, batch = self.run_once([node(**recorded)])
             batch.read_namespaced_job.assert_not_called()
             batch.create_namespaced_job.assert_not_called()
             core.patch_node.assert_not_called()
@@ -196,7 +198,7 @@ class NodeReturn(unittest.TestCase):
         batch.read_namespaced_job.return_value = job_for(n, ("Complete", None))
         for status in (409, 404):
             core.patch_node.side_effect = client.ApiException(status=status)
-            N.check("eks-a", core, batch, n, N.incident(n))   # 예외 없이 지나간다
+            N.check("eks-a", core, batch, None, n, N.incident(n))   # 예외 없이 지나간다
 
     # ---- 원인별
 
@@ -244,6 +246,76 @@ class NodeReturn(unittest.TestCase):
 
     def test_off_by_default(self):
         self.assertFalse(N.ENABLED)
+        self.assertFalse(N.REPLACE_ENABLED)
+        self.assertIsNone(N.ec2_from_env())   # 꺼져 있으면 AWS 클라이언트를 만들지 않는다
+
+    # ---- 교체 (인스턴스 종료)
+
+    def test_hardware_terminates_instance_and_records_time(self):
+        ec2 = mock.Mock()
+        core, batch = self.run_once([node(reason="hardware")], ec2=ec2)
+        ec2.terminate_instances.assert_called_once_with(InstanceIds=["i-0abc"])
+        ann = core.patch_node.call_args.args[1]["metadata"]["annotations"]
+        self.assertEqual(ann[K.ANN_FAULTY_REPLACE], "hardware")
+        self.assertTrue(ann[K.ANN_FAULTY_REPLACED_AT])
+        batch.read_namespaced_job.assert_not_called()
+
+    def test_slow_terminates_instance_with_the_result(self):
+        n, ec2 = node(), mock.Mock()
+        core, _ = self.run_once([n], job_for(n, ("Failed", "BackoffLimitExceeded")), pods=[pod(10)], ec2=ec2)
+        ec2.terminate_instances.assert_called_once_with(InstanceIds=["i-0abc"])
+        ann = core.patch_node.call_args.args[1]["metadata"]["annotations"]
+        self.assertEqual((ann[K.ANN_FAULTY_CHECK], ann[K.ANN_FAULTY_REPLACE]), ("slow", "slow"))
+        self.assertTrue(ann[K.ANN_FAULTY_REPLACED_AT])
+
+    def test_pass_error_and_other_reasons_never_terminate(self):
+        ec2 = mock.Mock()
+        n = node()
+        self.run_once([n], job_for(n, ("Complete", None)), ec2=ec2)
+        self.run_once([n], job_for(n, ("Failed", "DeadlineExceeded")), ec2=ec2)
+        self.run_once([n], job_for(n), ec2=ec2)                                    # 검사 중
+        self.run_once([node(**{K.ANN_FAULTY_CHECK: "error"})], ec2=ec2)
+        self.run_once([node(reason=r) for r in ("spot", "software", "az", "unknown")], ec2=ec2)
+        self.run_once([node(reason="hardware", by=None), node(reason="hardware", taints=())], ec2=ec2)   # 우리 격리가 아님
+        ec2.terminate_instances.assert_not_called()
+
+    def test_already_replaced_node_is_not_terminated_again(self):
+        ec2 = mock.Mock()
+        done = {K.ANN_FAULTY_REPLACE: "hardware", K.ANN_FAULTY_REPLACED_AT: "2026-12-02T01:01:00Z"}
+        core, _ = self.run_once([node(reason="hardware", **done)], ec2=ec2)
+        ec2.terminate_instances.assert_not_called()
+        core.patch_node.assert_not_called()
+
+    def test_replace_turned_on_later_covers_nodes_already_marked(self):
+        ec2 = mock.Mock()
+        marked_hw = node(name="a", uid="ua", reason="hardware", **{K.ANN_FAULTY_REPLACE: "hardware"})
+        marked_slow = node(name="b", uid="ub", **{K.ANN_FAULTY_CHECK: "slow", K.ANN_FAULTY_REPLACE: "slow"})
+        core, batch = self.run_once([marked_hw, marked_slow], ec2=ec2)
+        self.assertEqual(ec2.terminate_instances.call_count, 2)
+        for call in core.patch_node.call_args_list:   # 이미 있는 표시는 다시 쓰지 않고 종료 시각만 더한다
+            self.assertEqual(list(call.args[1]["metadata"]["annotations"]), [K.ANN_FAULTY_REPLACED_AT])
+        batch.read_namespaced_job.assert_not_called()
+
+    def test_failed_terminate_leaves_no_mark_and_retries(self):
+        ec2 = mock.Mock()
+        ec2.terminate_instances.side_effect = RuntimeError("AccessDenied")
+        core, _ = self.run_once([node(reason="hardware")], ec2=ec2)
+        core.patch_node.assert_not_called()   # 종료하지 못했는데 교체했다고 적지 않는다
+
+    def test_node_without_aws_instance_id_is_only_marked(self):
+        ec2 = mock.Mock()
+        for pid in (None, "", "kind://docker/kind/worker", "aws:///us-east-2a/not-an-id"):
+            n = node(reason="hardware")
+            n.spec.provider_id = pid
+            core, _ = self.run_once([n], ec2=ec2)
+            self.assertEqual(core.patch_node.call_args.args[1]["metadata"]["annotations"],
+                             {K.ANN_FAULTY_REPLACE: "hardware"})
+        ec2.terminate_instances.assert_not_called()
+
+    def test_instance_id_from_provider_id(self):
+        self.assertEqual(N.instance_id("aws:///us-east-2a/i-0abc"), "i-0abc")
+        self.assertEqual(N.instance_id("aws:///us-east-2a/i-0abc/"), "i-0abc")
+        self.assertIsNone(N.instance_id("gce://p/z/i-0abc"))
 
 
 if __name__ == "__main__":

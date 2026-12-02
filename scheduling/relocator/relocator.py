@@ -3,7 +3,8 @@
 보는 것:  RelocationRequest (복구 컨트롤러가 만든다) — spec과 컨트롤러 제어 주석 두 개만
 판단:     action에 따라 정해진 순서대로
 바꾸는 것: 워커 노드 cordon·taint / MultiKueueCluster 펜싱 라벨 / 잡 내리기·재제출 / 요청 status
-          격리한 노드의 검사 Job 생성·격리 해제·교체 대상 표시는 node_return.py (GPU-341, NODE_RETURN_ENABLED=on일 때만)
+          격리한 노드의 검사 Job 생성·격리 해제·교체는 node_return.py (GPU-341, NODE_RETURN_ENABLED=on일 때만)
+          교체의 EC2 인스턴스 종료는 NODE_REPLACE_ENABLED=on일 때만 한다. 그 밖에는 AWS에 가지 않는다
 
 action:
   restartInPlace   노드 격리 없이 재제출. spec.nodes가 있으면 그 노드·spec.sourceCluster를 먼저 씀 (제자리 재시작,
@@ -844,7 +845,9 @@ def main():
         log.warning("추적 끔: %s", e)
         tracer = None
     log.info("시작: interval=%ss (복구 입력은 RR, 외부 저장소·EC2 직접 조회 없음) tracing=%s node_return=%s",
-             INTERVAL, "on" if tracer and tracer.config["enabled"] else "off", "on" if node_return.ENABLED else "off")
+             INTERVAL, "on" if tracer and tracer.config["enabled"] else "off",
+             ("on, 교체 on" if node_return.REPLACE_ENABLED else "on, 교체 off") if node_return.ENABLED else "off")
+    ec2 = node_return.ec2_from_env() if node_return.ENABLED else None   # 교체가 꺼져 있으면 None, AWS에 가지 않는다
     returned_at = 0
     while True:
         if not elector.is_leader():
@@ -858,7 +861,7 @@ def main():
         if node_return.ENABLED and time.time() - returned_at >= node_return.INTERVAL:
             returned_at = time.time()
             try:
-                node_return.reconcile(workers)
+                node_return.reconcile(workers, ec2)
             except Exception:  # noqa: BLE001
                 log.exception("격리 노드 검사·복귀 실패")
         time.sleep(INTERVAL)
