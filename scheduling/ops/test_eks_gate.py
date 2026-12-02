@@ -124,24 +124,31 @@ class GateTests(unittest.TestCase):
         calls = self.manager.patch_cluster_custom_object.call_args_list
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].args[4], {"metadata": {"labels": {G.K.LABEL_FENCED: "true"}, "annotations": {
-            G.K.ANN_FENCED_BY: G.K.FENCED_BY_EKS_OFF, G.K.ANN_FENCED_WORKER: None}}})
+            G.K.ANN_FENCED_BY: G.K.FENCED_BY_EKS_OFF, G.K.ANN_FENCED_WORKER: None,
+            G.K.ANN_FENCED_AT: None, G.K.ANN_FENCED_REQUESTS: None}}})
         self.assertIn("디스패처 로그 확인", self.output.getvalue())
 
     def test_fence_marks_eks_off_with_resource_version_and_retries_conflict(self):
-        # GPU-277: 읽은 뒤 relocator가 펜싱하면 409 -> 다시 읽고, relocator 펜싱이면 표시하지 않는다
+        # 읽은 뒤 relocator가 펜싱하면 409 -> 다시 읽고, relocator 표시는 지우지 않고 eks-off를 더한다 (GPU-341).
+        # relocator 회차 기록(시작 시각·요청 목록)은 그대로 둔다
         self.manager.get_cluster_custom_object.side_effect = [
             {"metadata": {"resourceVersion": "5"}},
             {"metadata": {"resourceVersion": "6", "labels": {G.K.LABEL_FENCED: "true"},
-                          "annotations": {G.K.ANN_FENCED_BY: G.K.FENCED_BY_RELOCATOR}}}]
-        self.manager.patch_cluster_custom_object.side_effect = client.ApiException(status=409)
+                          "annotations": {G.K.ANN_FENCED_BY: G.K.FENCED_BY_RELOCATOR,
+                                          G.K.ANN_FENCED_REQUESTS: "training/rr1:u1"}}}]
+        self.manager.patch_cluster_custom_object.side_effect = [client.ApiException(status=409), None]
         self.gate.mark_eks_off("worker3")
         calls = self.manager.patch_cluster_custom_object.call_args_list
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0].args[4]["metadata"]["resourceVersion"], "5")
-        self.assertIn("이미 펜싱됨 (relocator)", self.output.getvalue())
+        self.assertEqual(calls[1].args[4]["metadata"], {"labels": {G.K.LABEL_FENCED: "true"}, "resourceVersion": "6",
+                                                        "annotations": {G.K.ANN_FENCED_BY: "eks-off,relocator",
+                                                                        G.K.ANN_FENCED_WORKER: None}})
+        self.assertIn("이미 펜싱됨 (relocator): EKS OFF 표시를 더한다", self.output.getvalue())
 
     def test_fence_keeps_existing_marks(self):
-        for ann, text in (({G.K.ANN_FENCED_BY: G.K.FENCED_BY_EKS_OFF}, None), ({}, "붙인 쪽 표시 없음")):
+        for ann, text in (({G.K.ANN_FENCED_BY: G.K.FENCED_BY_EKS_OFF}, None),
+                          ({G.K.ANN_FENCED_BY: "eks-off,relocator"}, None), ({}, "붙인 쪽 표시 없음")):
             with self.subTest(ann=ann):
                 self.manager.get_cluster_custom_object.return_value = {
                     "metadata": {"labels": {G.K.LABEL_FENCED: "true"}, "annotations": ann}}
@@ -164,6 +171,7 @@ class GateTests(unittest.TestCase):
     def test_report_auto_unfence(self):
         for ann, text in (({G.K.ANN_FENCED_BY: G.K.FENCED_BY_EKS_OFF, G.K.ANN_FENCED_WORKER: "u"}, "자동 해제 기준 기록됨"),
                           ({G.K.ANN_FENCED_BY: G.K.FENCED_BY_EKS_OFF}, "on-check --unfence로 지운다"),
+                          ({G.K.ANN_FENCED_BY: "eks-off,relocator", G.K.ANN_FENCED_WORKER: "u"}, "자동 해제 기준 기록됨"),
                           ({G.K.ANN_FENCED_BY: G.K.FENCED_BY_RELOCATOR}, "")):
             with self.subTest(ann=ann):
                 self.output.seek(0)
@@ -189,7 +197,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.gate.on_check("worker3", unfence=True), 0)
         self.assertEqual(self.manager.patch_cluster_custom_object.call_args.args[4],
                          {"metadata": {"labels": {G.K.LABEL_FENCED: None},
-                                       "annotations": {G.K.ANN_FENCED_BY: None, G.K.ANN_FENCED_WORKER: None}}})
+                                       "annotations": {k: None for k in G.K.FENCE_MARKS}}})
 
     def test_on_success_without_unfence(self):
         self.assertEqual(self.gate.on_check("worker3"), 0)

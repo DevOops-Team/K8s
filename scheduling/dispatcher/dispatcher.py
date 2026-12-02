@@ -22,8 +22,11 @@
     지우지 않으므로 장애 직전 배치가 남고, Backend 복구 조회 API가 읽는다 (GPU-268, PLACEMENT.md).
   - fenced ACK: 루프를 끝까지 돌면 그 루프에서 fenced로 본 MultiKueueCluster에 devoops/fenced-ack=<루프 시작 시각>.
     라벨 붙인 시각보다 뒤면, 라벨을 모르던 루프는 다 끝났다는 뜻 (EKS OFF 절차, GPU-125).
-  - EKS OFF 펜싱 자동 해제: eks_gate fence가 붙인 펜싱(devoops/fenced-by=eks-off)만, 워커가 다시 만들어지고
-    (ClusterQueue UID가 바뀜) 예비가 있으면 푼다. relocator 펜싱은 풀지 않는다 (GPU-277, auto_unfence).
+  - 펜싱 자동 해제 (auto_unfence): 붙인 쪽 표시(devoops/fenced-by)에 적힌 쪽 모두의 조건이 맞을 때만 라벨을 지운다.
+    eks-off = 워커가 다시 만들어지고(ClusterQueue UID가 바뀜) 예비가 있음 (GPU-277).
+    relocator = 이번 회차에 펜싱한 요청 전부 옛 실행 종료 기록(devoops/recovery-stop-recorded)과 이 클러스터를 덮는
+    종료 증거가 있고, 워커에 옛 JobSet Pod가 없고, 연결·ClusterQueue·학습/예비 GPU가 AUTO_UNFENCE_STABLE_SECONDS
+    연속 정상 (GPU-341). 표시가 없거나 모르는 쪽이면 사람이 푼다. relocator 쪽은 AUTO_UNFENCE_RELOCATOR=dry-run이면 판정만 남긴다.
   - 추적: 잡 JobSet에 devoops/traceparent(relocator가 재제출본에 남김)가 있으면 지명·찜을 그 trace의 span으로 보낸다.
     dispatcher.nominate = 관리 쿼터를 받은 시각(다시 지명이면 앞 지명 시각)부터 지명까지. 없으면 추적만 생략 (GPU-324).
 """
@@ -40,6 +43,7 @@ import time
 
 from kubernetes import client
 
+import fence
 import keys as K
 import kube
 import leader
@@ -61,12 +65,22 @@ AUTO_UNFENCE = os.getenv("AUTO_UNFENCE_ENABLED", "true").strip().lower() not in 
 # 워커 식별값과 준비 확인에 쓰는 워커 ClusterQueue (eks_gate on-check와 같은 이름)
 UNFENCE_QUEUES = tuple(x.strip() for x in os.getenv("AUTO_UNFENCE_QUEUES", "train-cq,recovery-cq").split(",")
                        if x.strip())
+# relocator 펜싱 자동 해제 (GPU-341): on = 해제, dry-run = 판정·로그만 (기본, 시험 뒤 on), off = 보지 않음
+RELOCATOR_UNFENCE = os.getenv("AUTO_UNFENCE_RELOCATOR", "dry-run").strip().lower()
+if RELOCATOR_UNFENCE not in ("on", "dry-run", "off"):
+    raise SystemExit(f"AUTO_UNFENCE_RELOCATOR={RELOCATOR_UNFENCE!r}: on·dry-run·off 중 하나")
+# 조건이 이 시간 연속 맞아야 푼다. 디스패처가 다시 시작하거나 리더가 바뀌면 처음부터 다시 센다 (기록을 남기지 않음)
+UNFENCE_STABLE_SECONDS = int(os.getenv("AUTO_UNFENCE_STABLE_SECONDS", "300"))
+# 확인 사이가 이보다 벌어지면(루프 실패·멈춤) 연속으로 보지 않는다
+UNFENCE_STABLE_GAP = max(30, 6 * INTERVAL)
 RR_FINAL = {"Done", "Failed", "Duplicate"}
+RR_ENDED = RR_FINAL | {"Cancelled"}
 
 kube.setup_logging("dispatcher")
 log = kube.logging.getLogger("dispatcher")
 _unplaced = {}   # Workload 이름 -> (이유, 마지막으로 남긴 시각). 갈 곳 없는 잡 경고의 반복 방지
 _unfence_wait = {}   # 클러스터 이름 -> (못 푸는 이유, 마지막으로 남긴 시각). 자동 해제 대기 경고의 반복 방지
+_unfence_stable = {}   # 클러스터 이름 -> {since, last, key}. relocator 펜싱 해제 조건이 연속으로 맞은 구간 (메모리에만)
 
 
 def cluster_state(mgr, workers) -> list:
@@ -107,6 +121,7 @@ def fill_capacity(c: Cluster, api):
         meta = cq.get("metadata") or {}
         if meta.get("name"):
             c.queues[meta["name"]] = meta.get("uid")
+            c.queues_active[meta["name"]] = kube.is_true(cq, "Active")
         nominal, private = 0, False
         for rg in cq["spec"].get("resourceGroups", []):
             for fl in rg["flavors"]:
@@ -145,6 +160,10 @@ def fill_node_capacity(c, api, excluded_node=None, released_job=None, running=No
         running.clear()
         c.observed_at = int(time.time())
         collect_running(pods, running)
+        # 펜싱 자동 해제용: 끝나지 않은 Pod(지워지는 중 포함)가 남은 JobSet (GPU-341)
+        c.pod_jobsets = {(p.metadata.namespace, (p.metadata.labels or {}).get("jobset.sigs.k8s.io/jobset-name"))
+                         for p in pods if getattr(p, "metadata", None)
+                         and (p.metadata.labels or {}).get("jobset.sigs.k8s.io/jobset-name")}
     for p in pods:
         if released_job and getattr(p, 'metadata', None):
             namespace, jobset = released_job
@@ -395,47 +414,190 @@ def patch_fence(mgr, c, metadata):
         K.KUEUE_GROUP, K.KUEUE_VERSION, "multikueueclusters", c.name, {"metadata": body})
 
 
-def auto_unfence(mgr, clusters):
-    """EKS OFF 때 eks_gate fence가 붙인 펜싱만 EKS를 다시 만들면 푼다 (GPU-277).
+def _wait_log(c, reason):
+    """같은 이유의 대기 경고는 UNPLACED_LOG_SECONDS마다 한 번만"""
+    last = _unfence_wait.get(c.name)
+    if not last or last[0] != reason or time.time() - last[1] >= UNPLACED_LOG_SECONDS:
+        _unfence_wait[c.name] = (reason, time.time())
+        log.warning("%s: 자동 해제 대기 [%s]", c.name, reason)
 
-    - 펜싱 직후 워커가 아직 살아 있을 때 워커 식별값을 남긴다 (fence는 이 루프의 ACK를 기다린다).
-    - 같은 워커가 그대로면(OFF 전, 잠깐 끊김) 풀지 않는다. 식별값이 바뀌고 준비 확인을 통과하면 라벨과 표시를 지운다.
-    - relocator 펜싱(표시 relocator)과 표시 없는 옛 라벨은 건드리지 않는다. 겹치면 relocator가 표시를 덮어써서 남는다.
-    - 사람이 라벨만 지웠으면 남은 표시를 지운다 (나중에 다른 쪽이 붙인 라벨을 EKS OFF 펜싱으로 오해하지 않게)."""
+
+def eks_off_ready(mgr, c, ann):
+    """EKS OFF 표시의 해제 조건 (GPU-277). (충족, 대기 이유). 이유가 None이면 조용히 기다린다.
+    펜싱 직후 워커가 아직 살아 있을 때 워커 식별값을 남기고, 같은 워커가 그대로면(OFF 전, 잠깐 끊김) 풀지 않는다"""
+    now_id = worker_identity(c)
+    if now_id is None:   # 꺼져 있거나 아직 준비 중. 다시 만들어질 때까지 기다린다
+        return False, None
+    seen = ann.get(K.ANN_FENCED_WORKER)
+    if not seen:
+        patch_fence(mgr, c, {"annotations": {K.ANN_FENCED_WORKER: now_id}})
+        log.info("%s: EKS OFF 펜싱 확인 -> 지금 워커 식별값 기록 (다시 만들어지면 자동 해제)", c.name)
+        return False, None
+    if seen == now_id:
+        return False, None
+    blockers = unfence_blockers(c)
+    return (False, "EKS 다시 만들어짐, " + ", ".join(blockers)) if blockers else (True, None)
+
+
+def list_rrs(mgr):
+    """재배치 요청 목록. 못 읽으면 None (relocator 펜싱은 풀지 않는다)"""
+    try:
+        return kube.kueue(mgr).list_namespaced_custom_object(
+            K.RR_GROUP, K.RR_VERSION, K.NAMESPACE, K.RR_PLURAL, _request_timeout=kube.TIMEOUT)["items"]
+    except Exception as e:  # noqa: BLE001
+        log.warning("재배치 요청 조회 실패 -> relocator 펜싱 자동 해제 보류: %s", e)
+        return None
+
+
+def rr_stop_blockers(rr, cluster):
+    """회차에 묶인 요청 하나가 이 클러스터의 옛 실행 종료를 확인받았는지. 못 받았으면 이유 목록.
+    recovery-stop-recorded = 복구 컨트롤러가 그 요청의 옛 실행 종료를 검증해 펜싱 표에 OLD_RUN_STOPPED를 기록함.
+    클러스터 전체 종료나 복구 완료를 뜻하지 않으므로, 종료 증거가 이 클러스터를 덮는지도 본다"""
+    name = rr["metadata"]["name"]
+    st = rr.get("status") or {}
+    phase = st.get("phase") or "접수 전"
+    if (rr["metadata"].get("annotations") or {}).get(K.ANN_STOP_RECORDED) != "true":
+        return [f"{name} 옛 실행 종료 기록 없음 ({phase})"]
+    if phase in ("Held", "WaitingForStop"):
+        return [f"{name} {phase}"]
+    ev = (st.get("recoveryProgress") or {}).get("oldRunStopEvidence") or {}
+    clusters, checks = ev.get("clusters"), ev.get("checks")
+    if not isinstance(clusters, list) or cluster not in clusters:
+        return [f"{name} 종료 증거 clusters에 {cluster} 없음"]
+    if not isinstance(checks, list) or not any(isinstance(x, dict) and x.get("cluster") == cluster for x in checks):
+        return [f"{name} 종료 증거 checks에 {cluster} 없음"]
+    return []
+
+
+def relocator_blockers(c, ann, rrs):
+    """relocator 표시의 해제 조건 (GPU-341). 막는 이유 목록 (비면 충족).
+    - 이번 회차 요청 목록(relocator가 펜싱할 때 남김)의 요청이 전부 있고(같은 UID) 옛 실행 종료가 확인됨.
+      요청이 지워졌거나 목록·조회가 틀리면 남은 요청이 없다고 보지 않고 막는다.
+    - 목록에 없어도 이 클러스터를 비우는 끝나지 않은 요청이 있으면 막는다 (회차와 무관).
+    - 워커: 연결, ClusterQueue 준비, 학습 GPU 1장 이상, 예비 GPU 1장 이상, 옛 JobSet Pod 없음.
+      Pod 확인은 막는 데만 쓴다 (종료 증거로 쓰지 않음). Pod 목록을 못 읽었으면 막는다"""
+    reqs = fence.parse_requests(ann.get(K.ANN_FENCED_REQUESTS))
+    if not reqs:
+        return ["펜싱한 요청 목록 " + ("형식 오류" if reqs is None else "없음")]
+    if rrs is None:
+        return ["재배치 요청 조회 실패"]
+    out = []
+    by_ref = {(r["metadata"].get("namespace"), r["metadata"]["name"]): r for r in rrs}
+    listed, old_jobs = set(), set()
+    for ns, name, uid in reqs:
+        listed.add(uid)
+        rr = by_ref.get((ns, name))
+        if rr is None:
+            out.append(f"{name} 요청 없음")
+            continue
+        if rr["metadata"].get("uid") != uid:
+            out.append(f"{name} UID 다름 (다시 만든 요청)")
+            continue
+        job_ns, _, job = (rr.get("spec") or {}).get("jobRef", "").partition("/")
+        old_jobs.add((job_ns, job))
+        out += rr_stop_blockers(rr, c.name)
+    for rr in rrs:
+        meta, spec, st = rr["metadata"], rr.get("spec") or {}, rr.get("status") or {}
+        if (meta.get("uid") not in listed and spec.get("action") == "evacuateCluster"
+                and c.name in (spec.get("excludeClusters") or []) and st.get("phase") not in RR_ENDED
+                and (meta.get("annotations") or {}).get(K.ANN_STOP_RECORDED) != "true"):
+            out.append(f"{meta['name']} 이 클러스터를 비우는 중 ({st.get('phase') or '접수 전'})")
+    if not c.active:
+        return out + ["워커 연결 안 됨"]
+    not_ready = [q for q in UNFENCE_QUEUES if not c.queues.get(q) or not c.queues_active.get(q)]
+    if not_ready:
+        out.append(f"ClusterQueue 준비 안 됨 {','.join(not_ready)}")
+    if (c.node_total or 0) < 1:
+        out.append("학습 GPU 없음")
+    if c.spare_total < 1:
+        out.append("예비 GPU 없음")
+    if c.pod_jobsets is None:
+        out.append("워커 Pod 조회 안 됨")
+    else:
+        left = sorted(job for key in old_jobs if key in c.pod_jobsets for job in [key[1]])
+        if left:
+            out.append(f"옛 JobSet Pod 남음 {','.join(left)}")
+    return out
+
+
+def relocator_stable(c, ann, owners):
+    """조건이 UNFENCE_STABLE_SECONDS 연속 맞았는지. 처음 맞은 때부터 메모리에서만 센다.
+    요청 목록·워커·붙인 쪽이 바뀌거나 확인 사이가 벌어지면 처음부터 다시 센다"""
+    now = time.time()
+    key = (ann.get(K.ANN_FENCED_REQUESTS), worker_identity(c), fence.owners_value(owners))
+    st = _unfence_stable.get(c.name)
+    if not st or st["key"] != key or now - st["last"] > UNFENCE_STABLE_GAP:
+        _unfence_stable[c.name] = {"since": now, "last": now, "key": key}
+        log.info("%s: relocator 펜싱 해제 조건 충족 -> %ds 연속 확인 시작 (요청 %s)",
+                 c.name, UNFENCE_STABLE_SECONDS, ann.get(K.ANN_FENCED_REQUESTS))
+        return False
+    st["last"] = now
+    return now - st["since"] >= UNFENCE_STABLE_SECONDS
+
+
+def auto_unfence(mgr, clusters):
+    """펜싱 자동 해제. 붙인 쪽 표시에 적힌 쪽 모두의 조건이 맞을 때만 라벨과 표시를 지운다.
+
+    - eks-off (GPU-277): eks_off_ready. AUTO_UNFENCE_ENABLED가 꺼져 있으면 사람이 푼다.
+    - relocator (GPU-341): relocator_blockers가 비고 그 상태가 UNFENCE_STABLE_SECONDS 연속.
+      AUTO_UNFENCE_RELOCATOR=dry-run이면 조건이 다 맞아도 로그만 남긴다, off면 보지 않는다.
+    - 표시가 없거나 모르는 쪽이 있으면 건드리지 않는다.
+    - 푸는 patch는 이번 루프에 읽은 resourceVersion을 붙인다: 확인하는 사이 새 요청이 펜싱했으면 409로 다음 루프에 다시 본다.
+    - 푼 기록(devoops/last-auto-unfence)을 남기고 경고 로그를 낸다.
+    - 사람이 라벨만 지웠으면 남은 표시를 지운다 (나중에 다른 쪽이 붙인 라벨을 자동 해제 대상으로 오해하지 않게)."""
+    rrs, rrs_read = None, False
     for c in clusters:
         ann = c.meta.get("annotations") or {}
-        by, seen = ann.get(K.ANN_FENCED_BY), ann.get(K.ANN_FENCED_WORKER)
+        owners = fence.owners(ann.get(K.ANN_FENCED_BY))
         try:
             if not c.fenced:
                 _unfence_wait.pop(c.name, None)
-                if by or seen:
-                    patch_fence(mgr, c, {"annotations": {K.ANN_FENCED_BY: None, K.ANN_FENCED_WORKER: None}})
+                _unfence_stable.pop(c.name, None)
+                stale = {k: None for k in K.FENCE_MARKS if ann.get(k)}
+                if stale:
+                    patch_fence(mgr, c, {"annotations": stale})
                     log.info("%s: 펜싱 라벨 없음 -> 남은 펜싱 표시 지움", c.name)
                 continue
-            if by != K.FENCED_BY_EKS_OFF:
+            if not owners or owners - {K.FENCED_BY_EKS_OFF, K.FENCED_BY_RELOCATOR}:
+                _unfence_stable.pop(c.name, None)
                 continue
-            now_id = worker_identity(c)
-            if now_id is None:   # 꺼져 있거나 아직 준비 중. 다시 만들어질 때까지 기다린다
-                continue
-            if not seen:
-                patch_fence(mgr, c, {"annotations": {K.ANN_FENCED_WORKER: now_id}})
-                log.info("%s: EKS OFF 펜싱 확인 -> 지금 워커 식별값 기록 (다시 만들어지면 자동 해제)", c.name)
-                continue
-            if seen == now_id:
-                continue
-            blockers = unfence_blockers(c)
-            if blockers:
-                reason = ", ".join(blockers)
-                last = _unfence_wait.get(c.name)
-                if not last or last[0] != reason or time.time() - last[1] >= UNPLACED_LOG_SECONDS:
-                    _unfence_wait[c.name] = (reason, time.time())
-                    log.warning("%s: EKS 다시 만들어짐, 자동 해제 대기 [%s]", c.name, reason)
-                continue
+            if K.FENCED_BY_EKS_OFF in owners:
+                ready, why = eks_off_ready(mgr, c, ann) if AUTO_UNFENCE else (False, None)
+                if not ready:
+                    _unfence_stable.pop(c.name, None)
+                    if why:
+                        _wait_log(c, why)
+                    continue
+            if K.FENCED_BY_RELOCATOR in owners:
+                if RELOCATOR_UNFENCE == "off":
+                    continue
+                if not rrs_read:
+                    rrs, rrs_read = list_rrs(mgr), True
+                blockers = relocator_blockers(c, ann, rrs)
+                if blockers:
+                    _unfence_stable.pop(c.name, None)
+                    _wait_log(c, "relocator 펜싱: " + ", ".join(blockers))
+                    continue
+                if not relocator_stable(c, ann, owners):
+                    continue
+                if RELOCATOR_UNFENCE == "dry-run":
+                    _wait_log(c, f"dry-run: relocator 펜싱 해제 조건 {UNFENCE_STABLE_SECONDS}s 연속 충족, 풀지 않음 "
+                                 f"(AUTO_UNFENCE_RELOCATOR=on이면 해제)")
+                    continue
+            since = (_unfence_stable.get(c.name) or {}).get("since")
+            record = {"at": kube.now_rfc3339(), "by": "dispatcher", "owners": sorted(owners),
+                      "fencedAt": ann.get(K.ANN_FENCED_AT), "requests": ann.get(K.ANN_FENCED_REQUESTS),
+                      "stableSince": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since)) if since else None}
             patch_fence(mgr, c, {"labels": {K.LABEL_FENCED: None},
-                                 "annotations": {K.ANN_FENCED_BY: None, K.ANN_FENCED_WORKER: None}})
+                                 "annotations": {**{k: None for k in K.FENCE_MARKS},
+                                                 K.ANN_AUTO_UNFENCED: json.dumps(record, ensure_ascii=False)}})
             _unfence_wait.pop(c.name, None)
-            log.info("%s: EKS 다시 만들어짐 (워커 식별값 바뀜), 준비 확인 통과 -> EKS OFF 펜싱 해제", c.name)
+            _unfence_stable.pop(c.name, None)
+            log.warning("%s: 펜싱 자동 해제 (붙인 쪽 %s, 요청 %s, 펜싱 %s, 조건 충족 %s부터)", c.name,
+                        ",".join(sorted(owners)), record["requests"] or "-", record["fencedAt"] or "-",
+                        record["stableSince"] or "-")
         except client.ApiException as e:
+            _unfence_stable.pop(c.name, None)
             if e.status in (404, 409):
                 log.info("%s: 펜싱 자동 해제 중 바뀜 (%s), 다음 루프에서 다시 봄", c.name, e.status)
             else:
@@ -450,7 +612,7 @@ def reconcile(mgr, workers):
     except Exception:  # 추가 큐 권한·일시적인 조회 실패가 기존 워커 지명까지 막지 않게
         log.exception("쿼터 예약 실패, 다음 루프에서 재시도")
     clusters = cluster_state(mgr, workers)
-    if AUTO_UNFENCE:
+    if AUTO_UNFENCE or RELOCATOR_UNFENCE != "off":
         try:   # 이번 루프는 읽은 펜싱 그대로 지명한다. 푼 클러스터는 다음 루프부터 쓴다
             auto_unfence(mgr, clusters)
         except Exception:  # noqa: BLE001  자동 해제 문제로 지명을 멈추지 않는다
@@ -746,11 +908,13 @@ def main():
         log.warning("추적 끔: %s", e)
     log.info("시작: interval=%ss renominate=%ss tracing=%s", INTERVAL, RENOMINATE_SECONDS,
              "on" if _tracer and _tracer.config["enabled"] else "off")
-    log.info("EKS OFF 펜싱 자동 해제: enabled=%s queues=%s", AUTO_UNFENCE, ",".join(UNFENCE_QUEUES))
+    log.info("펜싱 자동 해제: eks-off=%s relocator=%s stable=%ss queues=%s", AUTO_UNFENCE, RELOCATOR_UNFENCE,
+             UNFENCE_STABLE_SECONDS, ",".join(UNFENCE_QUEUES))
     log.info("쿼터 예약: enabled=%s bypass_light=%d bypass_recovery=%d", quota_hold.ENABLED,
              quota_hold.LIGHT_N, quota_hold.RECOVERY_N)
     while True:
         if not elector.is_leader():
+            _unfence_stable.clear()   # 다시 리더가 되면 해제 조건 연속 확인을 처음부터 (확인 안 된 공백을 세지 않음)
             time.sleep(1)
             continue
         started = kube.now_rfc3339()   # 라벨을 읽기 전 시각 (초 단위 버림 -> ack > T 비교가 안전한 쪽)

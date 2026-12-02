@@ -59,6 +59,7 @@ from datetime import datetime
 
 from kubernetes import client
 
+import fence
 import keys as K
 import kube
 import leader
@@ -259,17 +260,55 @@ def isolate(x: Ctx):
         cordon_nodes(x, src, nodes)
     elif action == "evacuateCluster":
         for c in sorted(set(x.spec["excludeClusters"])):
-            try:
-                # 붙인 쪽을 relocator로 남긴다. EKS OFF 펜싱과 겹쳐도 디스패처가 자동으로 풀지 않는다 (GPU-277)
-                x.co.patch_cluster_custom_object(K.KUEUE_GROUP, K.KUEUE_VERSION, "multikueueclusters", c,
-                                                 {"metadata": {"labels": {K.LABEL_FENCED: "true"},
-                                                               "annotations": {K.ANN_FENCED_BY: K.FENCED_BY_RELOCATOR}}})
-            except client.ApiException as e:
-                if e.status == 404:
-                    raise PermissionError(f"spec.excludeClusters의 {c}가 MultiKueueCluster에 없음") from e
-                raise
-            log.info("%s: %s 펜싱 (새 잡 안 보냄)", x.name, c)
+            fence_cluster(x, c)
     x.save(phase="Executing", isolatedAt=kube.now_rfc3339())
+
+
+def fence_cluster(x: Ctx, c, attempts=3):
+    """클러스터 펜싱 + 이번 회차 기록 (GPU-341). 디스패처는 이 기록으로 회차에 묶인 요청만 보고 자동 해제를 판단한다.
+    - 라벨이 없으면 새 회차: 붙인 쪽 relocator, 시작 시각, 요청 목록 = 이 요청 하나.
+    - 이미 펜싱돼 있으면 붙인 쪽에 relocator를 더하고(EKS OFF 표시를 덮지 않음) 요청 목록에 이 요청을 더한다.
+      붙인 쪽 표시가 없는 라벨(사람)은 표시를 그대로 둬서 자동 해제되지 않게 한다.
+    읽은 resourceVersion을 붙여 쓴다: 그 사이 다른 요청·디스패처가 바꿨으면 다시 읽는다 (목록 유실·해제와 겹침 방지)"""
+    me = (x.ns, x.name, x.rr["metadata"].get("uid") or "")
+    if not me[2]:
+        raise PermissionError("요청 UID가 없어 펜싱 회차에 기록할 수 없음")
+    for attempt in range(attempts):
+        try:
+            meta = x.co.get_cluster_custom_object(K.KUEUE_GROUP, K.KUEUE_VERSION, "multikueueclusters", c)["metadata"]
+        except client.ApiException as e:
+            if e.status == 404:
+                raise PermissionError(f"spec.excludeClusters의 {c}가 MultiKueueCluster에 없음") from e
+            raise
+        ann = meta.get("annotations") or {}
+        fenced = (meta.get("labels") or {}).get(K.LABEL_FENCED) == "true"
+        if not fenced:   # 새 회차. 라벨 없이 남은 옛 표시는 버린다
+            body_ann = {K.ANN_FENCED_BY: K.FENCED_BY_RELOCATOR, K.ANN_FENCED_WORKER: None,
+                        K.ANN_FENCED_AT: kube.now_rfc3339(), K.ANN_FENCED_REQUESTS: fence.requests_value([me])}
+        else:
+            body_ann = {}
+            owners = fence.owners(ann.get(K.ANN_FENCED_BY))
+            if owners and K.FENCED_BY_RELOCATOR not in owners:
+                body_ann[K.ANN_FENCED_BY] = fence.owners_value(owners | {K.FENCED_BY_RELOCATOR})
+            if not ann.get(K.ANN_FENCED_AT):
+                body_ann[K.ANN_FENCED_AT] = kube.now_rfc3339()
+            reqs = fence.parse_requests(ann.get(K.ANN_FENCED_REQUESTS))
+            if reqs is None:   # 고치지 않는다: 디스패처는 형식이 틀린 목록이면 풀지 않는다
+                log.warning("%s: %s 펜싱 요청 목록 형식 오류 -> 그대로 둠 (자동 해제 안 됨)", x.name, c)
+            elif me not in reqs:
+                body_ann[K.ANN_FENCED_REQUESTS] = fence.requests_value([*reqs, me])
+        body = {"labels": {K.LABEL_FENCED: "true"}, "annotations": body_ann}
+        if meta.get("resourceVersion"):
+            body["resourceVersion"] = meta["resourceVersion"]
+        try:
+            x.co.patch_cluster_custom_object(K.KUEUE_GROUP, K.KUEUE_VERSION, "multikueueclusters", c,
+                                             {"metadata": body})
+        except client.ApiException as e:
+            if e.status == 409 and attempt < attempts - 1:
+                continue
+            raise
+        log.info("%s: %s 펜싱 (새 잡 안 보냄%s)", x.name, c, "" if fenced else ", 새 회차")
+        return
 
 
 def old_places(x: Ctx):

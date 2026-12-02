@@ -153,12 +153,33 @@ kubectl get multikueuecluster eks-a -o jsonpath='{.metadata.annotations.devoops/
 - 리더가 바뀌는 순간 옛 리더가 돌던 루프는 이 ack로 덮이지 않는다. 그래서 ack 뒤에도 OFF 전 확인을 한 번 더 돌린다.
 - 위처럼 손으로 붙인 라벨은 표시가 없어서 ON 때 자동으로 풀리지 않는다. 실제 OFF는 `ops/eks_gate.py fence`를 쓴다.
 
-## EKS OFF 펜싱 자동 해제 (GPU-277)
+## 펜싱 자동 해제 (GPU-277, GPU-341)
 
-`eks_gate fence`는 라벨과 함께 `devoops/fenced-by=eks-off`를 붙이고, relocator는 격리할 때 `devoops/fenced-by=relocator`를 쓴다.
-디스패처는 `eks-off` 펜싱만 푼다. 펜싱 직후 워커 ClusterQueue UID를 `devoops/fenced-worker-id`에 남기고,
-EKS를 다시 만들어 UID가 바뀌고 예비 GPU가 보이면 라벨과 표시를 지운다. 같은 워커가 잠깐 끊겼다 돌아온 경우는 풀지 않는다.
-relocator 펜싱, 표시 없는 라벨, 둘이 겹친 경우(relocator가 표시를 덮어씀)는 그대로 둔다. 자세한 표는 `ops/README.md`.
+붙인 쪽 표시 `devoops/fenced-by`는 쉼표로 나열한 집합이다. `eks_gate fence`는 `eks-off`, relocator는 `relocator`를 더한다.
+겹쳐 펜싱해도 서로의 표시를 지우지 않는다. 디스패처는 적힌 쪽 **모두**의 조건이 맞을 때만 라벨과 표시를 지운다.
+표시가 없거나 모르는 값이 있으면 사람이 푼다.
+
+- `eks-off`: 펜싱 직후 워커 ClusterQueue UID를 `devoops/fenced-worker-id`에 남기고, EKS를 다시 만들어 UID가 바뀌고
+  예비 GPU가 보이면 충족. 같은 워커가 잠깐 끊겼다 돌아온 경우는 충족이 아니다.
+- `relocator`: relocator는 펜싱할 때 이번 회차 기록을 남긴다. `devoops/fenced-at`(처음 붙인 시각),
+  `devoops/fenced-requests`(이 클러스터를 펜싱한 재배치 요청 `<ns>/<이름>:<UID>` 목록). 라벨을 지울 때 같이 지우므로
+  남은 목록은 지금 회차 요청뿐이다. 아래가 모두 맞는 상태가 `AUTO_UNFENCE_STABLE_SECONDS`(기본 300초) 연속이면 충족.
+  - 목록의 요청이 전부 있고(같은 UID) 각각 `devoops/recovery-stop-recorded=true`, `Held`·`WaitingForStop` 아님,
+    `status.recoveryProgress.oldRunStopEvidence`의 `clusters`와 `checks`에 이 클러스터가 있음.
+    요청이 지워졌거나 목록·조회가 틀리면 남은 요청이 없다고 보지 않고 막는다.
+  - 목록에 없어도 이 클러스터를 비우는(`evacuateCluster`) 끝나지 않은 요청이 종료 기록 없이 있으면 막는다.
+  - 워커 연결, `train-cq`·`recovery-cq` Active, 학습 GPU 1장 이상, 예비 GPU 1장 이상, 워커에 옛 JobSet Pod 없음.
+    Pod 확인은 막는 데만 쓰고 종료 증거로 쓰지 않는다. Pod 목록을 못 읽으면 막는다.
+  - 중간에 한 번이라도 어긋나거나 확인 사이가 벌어지거나 요청 목록이 바뀌면 처음부터 다시 센다.
+    디스패처가 다시 시작하거나 리더가 바뀌어도 처음부터 센다 (센 시간은 메모리에만 둔다).
+- 푸는 patch는 읽은 `resourceVersion`을 붙인다. 확인하는 사이 새 요청이 펜싱했으면 409로 다음 루프에 다시 본다.
+- 풀면 `devoops/last-auto-unfence`(시각·붙인 쪽·요청·펜싱 시각·조건 충족 시작 시각 JSON)를 남기고 경고 로그를 낸다.
+- `AUTO_UNFENCE_RELOCATOR`: `dry-run`(기본, 판정·로그만), `on`(해제), `off`(보지 않음). 판정 로그를 확인한 뒤 `on`으로 켠다.
+
+`recovery-stop-recorded`는 그 요청의 옛 실행 종료를 복구 컨트롤러가 검증해 펜싱 표에 기록했다는 뜻이다.
+클러스터 전체 작업 종료나 복구 완료를 뜻하지 않으므로 종료 증거가 이 클러스터를 덮는지도 본다.
+사람 확인 주석(`kind: manual`, `checks: []`)이나 워커에 보내지기 전이라 `clusters`가 빈 증거로 끝난 요청은 이 조건을
+채우지 못하므로 사람이 푼다. 다른 EKS에서 진행 중인 복구의 완료는 기다리지 않는다. 자세한 표는 `ops/README.md`.
 
 ## 쿼터 단계 예약 (GPU-251)
 
