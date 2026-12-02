@@ -478,3 +478,16 @@ RR 생성 후 추가 장애는 이 RR의 spec을 변경하지 않으며 별도 �
 입력이 없는 작업에는 기존 제한을 유지한다. 분류기의 step 지표나 이전 세대 승인은
 사용하지 않는다. 컨트롤러가 완료 작업을 주기적으로 점검하고 다음 복구 판단 전에도
 조건을 확인한다. `recovery_attempts_total{job_id}`에는 초기화와 독립적인 누적값을 노출한다.
+
+### HOLD 증거 진단 스냅샷
+
+기존 `recovery_table`의 `event#<event_id>` 항목에 `hold_diagnostic` 맵을
+HOLD 상태 전환과 같은 조건부 갱신으로 기록한다. 유지 중인 HOLD에 다시 저장해도
+스냅샷과 이력은 그대로이며, 진행 상태를 거쳐 새로 HOLD하면 최신 스냅샷을 교체하고 같은 조건부 갱신에서 `hold_history`에 한 건 추가한다. 기존 최신 스냅샷만 있는 레코드는 첫 재진입 시 그 스냅샷을 이력의 첫 항목으로 보존한다.
+여기에는 단계, 필요한 증거(확인할 수 없으면 null), 마지막 판정, 기록 시각(Unix 초),
+알려진 세대 및 RR 이름만 저장한다. 일반 조회 결과나 증거 원문은 복제하지 않는다.
+이 값은 진단용이며 재제출 또는 자동 재개 권한으로 사용하지 않는다.
+
+샘플: `examples/hold-diagnostics.example.json`.
+`python tools/inspect_holds.py --records-file examples/hold-diagnostics.example.json --job-id example-job`
+으로 AWS 접근 없이 조회할 수 있다.
