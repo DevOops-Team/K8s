@@ -26,7 +26,20 @@
       "source_generation": 1,
       "target_generation": 2,
       "relocation_request": "rr-example-stop"
-    }
+    },
+    "hold_history": [
+      {
+        "schema_version": 1,
+        "recorded_at": 1796197080,
+        "stage": "REQUESTED",
+        "reason_code": "stage_timeout",
+        "blocking_evidence": "old_execution_stop",
+        "last_check": "stage_timeout",
+        "source_generation": 1,
+        "target_generation": 2,
+        "relocation_request": "rr-example-stop"
+      }
+    ]
   },
   {
     "pk": "event#example-resume",
@@ -56,7 +69,20 @@
       "source_generation": 1,
       "target_generation": 2,
       "relocation_request": "rr-example-resume"
-    }
+    },
+    "hold_history": [
+      {
+        "schema_version": 1,
+        "recorded_at": 1796197080,
+        "stage": "RESUME",
+        "reason_code": "stage_timeout",
+        "blocking_evidence": "training_progress",
+        "last_check": "training progress evidence required",
+        "source_generation": 1,
+        "target_generation": 2,
+        "relocation_request": "rr-example-resume"
+      }
+    ]
   },
   {
     "pk": "event#example-classifier",
@@ -81,6 +107,17 @@
       "blocking_evidence": "fault_classification",
       "last_check": "unclassified_job_failure",
       "source_generation": 1
-    }
+    },
+    "hold_history": [
+      {
+        "schema_version": 1,
+        "recorded_at": 1796197080,
+        "stage": "WAITING_FOR_FAULT",
+        "reason_code": "unclassified_job_failure",
+        "blocking_evidence": "fault_classification",
+        "last_check": "unclassified_job_failure",
+        "source_generation": 1
+      }
+    ]
   }
 ]
