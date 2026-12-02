@@ -118,13 +118,17 @@ CI는 저장소 루트 `.github/workflows/ci.yml` 하나다 (GPU-127, 담당 노
 - **격리 노드 검사·복귀 (재배치 실행기, `NODE_RETURN_ENABLED=on`)**: 위 기록이 있는 GPU 노드를 `NODE_RETURN_INTERVAL_SECONDS`마다 보고
   원인별로 정해진 일만 한다. 재배치 요청과 따로 돌고, 상태는 노드 주석에만 둔다. 자세한 계약은 [연계 계약 8절](relocator/RECOVERY_CONTRACT.md#8-격리-노드-검사복귀-gpu-341).
   - `straggler`: 각 EKS의 ConfigMap `monitoring/gpu-check-job-template`(키 `job.yaml`, 모니터링 담당)에서 `NODE_NAME`만 바꿔 검사 Job을 만든다.
-    통과면 `devoops/faulty` taint·cordon·주석을 지우고, 느림이면 교체하고, 오류·시간 초과면 격리를 유지한다.
+    통과면 `devoops/faulty` taint·cordon·주석을 지우고 `devoops/faulty-returned-at`(복귀 시각)을 남긴다. 느림이면 교체한다.
+    오류·시간 초과면 새 Job으로 다시 검사하고(`devoops/faulty-check-attempts`에 횟수), `NODE_CHECK_MAX_ATTEMPTS`번 모두 오류면 교체한다.
+  - 재발: `devoops/faulty-returned-at`이 있는 노드(검사를 통과해 복귀한 적 있음)가 또 `straggler`로 격리되면 검사 없이 교체한다.
+    검사는 GPU 계산 속도만 재므로 CPU·디스크 문제나 부하 때만 느린 노드는 통과할 수 있어서다(모니터링 담당 제안). 이력은 인스턴스가 바뀌면 같이 사라진다.
   - `hardware`: 검사 없이 교체한다(격리한 뒤 첫 루프). 그 밖(`spot` 등)은 건드리지 않는다.
   - 결과는 검사 Job 상태와 그 Job Pod의 컨테이너 종료 코드(10 = 느림)로만 읽는다(속도 수치·임계값은 relocator에 없다). 노드 UID·격리한 요청·격리 시각이 검사 Job에 적힌 것과 같을 때만 적용한다.
-  - 교체: 노드에 `devoops/faulty-replace=<hardware|slow>`를 남기고, `NODE_REPLACE_ENABLED=on`이면 그 노드의 EC2 인스턴스를 종료한 뒤
+  - 교체: 노드에 `devoops/faulty-replace=<hardware|slow|error|recurrence>`를 남기고, `NODE_REPLACE_ENABLED=on`이면 그 노드의 EC2 인스턴스를 종료한 뒤
     `devoops/faulty-replaced-at`을 적는다. 고정 노드그룹이 새 인스턴스를 채운다. 인스턴스 ID는 노드 `spec.providerID`에서 읽고 EC2는 조회하지 않는다.
     꺼져 있으면 표시까지만 한다. 종료는 되돌릴 수 없고, 장애 주입 시험으로 생긴 `hardware` 격리에도 그대로 적용된다.
-  - 한 번 결과를 적은 격리 건은 다시 검사하지 않는다. 인스턴스 종료를 옛 실행 종료 증거로 쓰지 않는다.
+  - 결과가 정해진 격리 건은 다시 검사하지 않는다. 검사 Job 틀·이미지·풀 시크릿이 깨져 있으면 `straggler` 격리 노드가 그대로 교체된다.
+    인스턴스 종료를 옛 실행 종료 증거로 쓰지 않는다.
 - **종료 확인 범위 (재배치 실행기)**: 옛 실행이 멈췄는지는 원래 워커(`spec.sourceCluster`)뿐 아니라 디스패처가 지명·입장시켰던
   워커(`status.seenClusters`, 관리 클러스터 Workload에서 모음)에서도 확인한다. 지명만 된 상태에서도 워커에 복사본·Pod가 있을 수 있다.
 - **디스패처가 읽는 어노테이션**(`devoops/target-cluster`·`exclude-clusters`·`manual-dispatch`)은 재배치 실행기와
@@ -194,6 +198,7 @@ Gitops 담당자 인계: 디스패처 환경변수 3개와 관리 Workload `patc
 | `NODE_RETURN_ENABLED` | on | `on`이면 격리한 노드의 검사 Job 생성·격리 해제·교체 대상 표시를 한다 (GPU-341). 끄면 격리만 한다. 워커 권한이나 검사 Job 틀이 없으면 그 단계만 실패하고 격리는 그대로 남으며, 들어오면 그때부터 동작한다 |
 | `NODE_REPLACE_ENABLED` | on | `on`이면 교체 대상 노드의 EC2 인스턴스를 종료한다 (`NODE_RETURN_ENABLED=on`일 때만). IAM `ec2:TerminateInstances`와 `AWS_REGION`·자격 증명(aws-auth 사이드카)이 있어야 하고, 없으면 종료가 실패해 표시 없이 격리만 남는다. 끄면 AWS에 가지 않는다. 장애 주입 시험 중 실제 종료를 피하려면 `off` |
 | `NODE_RETURN_INTERVAL_SECONDS` | 30 | 격리한 노드를 다시 보는 주기 |
+| `NODE_CHECK_MAX_ATTEMPTS` | 3 | `straggler` 검사가 오류·시간 초과로 끝날 때 몇 번까지 검사할지. 모두 오류면 교체한다 |
 | `NODE_CHECK_NAMESPACE` · `NODE_CHECK_TEMPLATE` · `NODE_CHECK_TEMPLATE_KEY` | monitoring · gpu-check-job-template · job.yaml | 워커의 검사 Job 네임스페이스, 틀 ConfigMap 이름과 키. 틀이 없으면 검사를 건너뛰고 격리는 그대로 둔다 |
 | `ADMIT_TIMEOUT_SECONDS` | 900 | 재제출 잡이 이 시간 안에 입장 못 하면 `AdmitDelayed`. JobSet은 그대로 두고 계속 기다림 (실패 판단은 복구 컨트롤러) |
 

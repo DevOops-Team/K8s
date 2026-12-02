@@ -38,12 +38,12 @@ def node(name="n1", reason="straggler", uid="uid-1", by="training/rr-1", at="202
                              provider_id="aws:///us-east-2a/i-0abc"))
 
 
-def job_for(n, *conditions, **override):
+def job_for(n, *conditions, attempt=1, **override):
     inc = N.incident(n)
     ann = {K.ANN_CHECK_NODE: n.metadata.name, K.ANN_CHECK_NODE_UID: inc[0],
-           K.ANN_FAULTY_BY: inc[1], K.ANN_FAULTY_AT: inc[2], **override}
+           K.ANN_FAULTY_BY: inc[1], K.ANN_FAULTY_AT: inc[2], K.ANN_CHECK_ATTEMPT: str(attempt), **override}
     return SimpleNamespace(
-        metadata=SimpleNamespace(name=N.job_name(inc), annotations=ann),
+        metadata=SimpleNamespace(name=N.job_name(inc, attempt), annotations=ann),
         status=SimpleNamespace(conditions=[SimpleNamespace(type=t, status="True", reason=r) for t, r in conditions]))
 
 
@@ -79,20 +79,22 @@ class NodeReturn(unittest.TestCase):
         core, batch = self.run_once([n])
         ns, body = batch.create_namespaced_job.call_args.args
         self.assertEqual(ns, "monitoring")
-        self.assertEqual(body["metadata"]["name"], N.job_name(N.incident(n)))
+        self.assertEqual(body["metadata"]["name"], N.job_name(N.incident(n), 1))
         self.assertEqual(body["metadata"]["namespace"], "monitoring")
         self.assertEqual(body["spec"]["template"]["spec"]["nodeSelector"], {"kubernetes.io/hostname": "n1"})
         self.assertEqual(body["metadata"]["labels"], {"app.kubernetes.io/name": "gpu-check"})
         self.assertEqual(body["metadata"]["annotations"], {
             K.ANN_CHECK_NODE: "n1", K.ANN_CHECK_NODE_UID: "uid-1",
-            K.ANN_FAULTY_BY: "training/rr-1", K.ANN_FAULTY_AT: "2026-12-02T01:00:00Z"})
+            K.ANN_FAULTY_BY: "training/rr-1", K.ANN_FAULTY_AT: "2026-12-02T01:00:00Z", K.ANN_CHECK_ATTEMPT: "1"})
         core.patch_node.assert_not_called()
 
-    def test_job_name_differs_per_incident_and_fits(self):
+    def test_job_name_differs_per_incident_and_attempt_and_fits(self):
         long = node(name="ip-172-28-92-168.ap-northeast-2.compute.internal")
-        names = {N.job_name(N.incident(x)) for x in (
+        names = {N.job_name(N.incident(x), 1) for x in (
             node(), node(at="2026-12-02T02:00:00Z"), node(uid="uid-2"), node(by="training/rr-2"), long)}
         self.assertEqual(len(names), 4)   # 노드 이름은 격리 건에 들어가지 않는다 (UID가 구별)
+        names |= {N.job_name(N.incident(node()), a) for a in (2, 3)}
+        self.assertEqual(len(names), 6)
         self.assertTrue(all(len(x) <= 63 for x in names))
 
     def test_missing_template_skips_check_and_keeps_isolation(self):
@@ -122,9 +124,11 @@ class NodeReturn(unittest.TestCase):
         name, body = core.patch_node.call_args.args
         self.assertEqual(name, "n1")
         self.assertEqual(body["metadata"]["resourceVersion"], "7")
-        self.assertEqual(body["metadata"]["annotations"], dict.fromkeys(
-            (K.ANN_FAULTY_REASON, K.ANN_FAULTY_AT, K.ANN_FAULTY_BY, K.ANN_FAULTY_CHECK, K.ANN_FAULTY_REPLACE,
-             K.ANN_FAULTY_REPLACED_AT)))
+        ann = body["metadata"]["annotations"]
+        self.assertTrue(ann.pop(K.ANN_FAULTY_RETURNED_AT))   # 복귀 이력은 남긴다
+        self.assertEqual(ann, dict.fromkeys(
+            (K.ANN_FAULTY_REASON, K.ANN_FAULTY_AT, K.ANN_FAULTY_BY, K.ANN_FAULTY_CHECK, K.ANN_FAULTY_CHECK_ATTEMPTS,
+             K.ANN_FAULTY_REPLACE, K.ANN_FAULTY_REPLACED_AT)))
         self.assertIsNone(body["spec"]["unschedulable"])
         self.assertEqual([t["key"] for t in body["spec"]["taints"]], [K.TAINT_SPARE])   # 다른 taint는 남긴다
         batch.create_namespaced_job.assert_not_called()
@@ -146,7 +150,7 @@ class NodeReturn(unittest.TestCase):
         self.assertEqual(core.list_namespaced_pod.call_args.kwargs["label_selector"],
                          f"batch.kubernetes.io/job-name={job.metadata.name}")
 
-    def test_error_deadline_and_unreadable_exit_code_keep_isolation_without_replace(self):
+    def test_first_error_deadline_and_unreadable_exit_code_count_an_attempt(self):
         cases = [("BackoffLimitExceeded", [pod(1)]),      # GPU가 안 보임 등
                  ("BackoffLimitExceeded", [pod(137)]),
                  ("DeadlineExceeded", [pod(None)]),       # 시간 초과로 끝나지 못한 Pod
@@ -156,7 +160,7 @@ class NodeReturn(unittest.TestCase):
             n = node()
             core, _ = self.run_once([n], job_for(n, ("Failed", reason)), pods=pods)
             body = core.patch_node.call_args.args[1]
-            self.assertEqual(body["metadata"]["annotations"], {K.ANN_FAULTY_CHECK: "error"})
+            self.assertEqual(body["metadata"]["annotations"], {K.ANN_FAULTY_CHECK_ATTEMPTS: "1"})
             self.assertNotIn("spec", body)
 
     def test_failed_job_whose_pods_cannot_be_read_is_retried_next_loop(self):
@@ -177,7 +181,8 @@ class NodeReturn(unittest.TestCase):
         batch.create_namespaced_job.assert_not_called()
 
     def test_recorded_result_is_not_checked_again(self):
-        for recorded in ({K.ANN_FAULTY_CHECK: "slow", K.ANN_FAULTY_REPLACE: "slow"}, {K.ANN_FAULTY_CHECK: "error"}):
+        for recorded in ({K.ANN_FAULTY_CHECK: "slow", K.ANN_FAULTY_REPLACE: "slow"},
+                         {K.ANN_FAULTY_CHECK: "error", K.ANN_FAULTY_REPLACE: "error", K.ANN_FAULTY_CHECK_ATTEMPTS: "3"}):
             core, batch = self.run_once([node(**recorded)])
             batch.read_namespaced_job.assert_not_called()
             batch.create_namespaced_job.assert_not_called()
@@ -188,7 +193,7 @@ class NodeReturn(unittest.TestCase):
     def test_result_of_another_incident_is_not_applied(self):
         n = node()
         for override in ({K.ANN_CHECK_NODE_UID: "old-uid"}, {K.ANN_FAULTY_AT: "2026-12-01T00:00:00Z"},
-                         {K.ANN_FAULTY_BY: "training/rr-0"}, {K.ANN_CHECK_NODE: "n2"}):
+                         {K.ANN_FAULTY_BY: "training/rr-0"}, {K.ANN_CHECK_NODE: "n2"}, {K.ANN_CHECK_ATTEMPT: "2"}):
             core, _ = self.run_once([n], job_for(n, ("Complete", None), **override))
             core.patch_node.assert_not_called()
 
@@ -295,7 +300,7 @@ class NodeReturn(unittest.TestCase):
         self.run_once([n], job_for(n, ("Complete", None)), ec2=ec2)
         self.run_once([n], job_for(n, ("Failed", "DeadlineExceeded")), ec2=ec2)
         self.run_once([n], job_for(n), ec2=ec2)                                    # 검사 중
-        self.run_once([node(**{K.ANN_FAULTY_CHECK: "error"})], ec2=ec2)
+        self.run_once([node(**{K.ANN_FAULTY_CHECK_ATTEMPTS: "2"})], ec2=ec2)    # 3번째 검사를 만든다
         self.run_once([node(reason=r) for r in ("spot", "software", "az", "unknown")], ec2=ec2)
         self.run_once([node(reason="hardware", by=None), node(reason="hardware", taints=())], ec2=ec2)   # 우리 격리가 아님
         ec2.terminate_instances.assert_not_called()
@@ -332,6 +337,81 @@ class NodeReturn(unittest.TestCase):
             self.assertEqual(core.patch_node.call_args.args[1]["metadata"]["annotations"],
                              {K.ANN_FAULTY_REPLACE: "hardware"})
         ec2.terminate_instances.assert_not_called()
+
+    # ---- 오류 재시도
+
+    def test_error_retries_with_a_new_job(self):
+        n = node(**{K.ANN_FAULTY_CHECK_ATTEMPTS: "1"})
+        core, batch = self.run_once([n])
+        body = batch.create_namespaced_job.call_args.args[1]
+        self.assertEqual(body["metadata"]["name"], N.job_name(N.incident(n), 2))
+        self.assertEqual(body["metadata"]["annotations"][K.ANN_CHECK_ATTEMPT], "2")
+        core.patch_node.assert_not_called()
+
+    def test_second_error_counts_and_keeps_isolation(self):
+        n, ec2 = node(**{K.ANN_FAULTY_CHECK_ATTEMPTS: "1"}), mock.Mock()
+        core, _ = self.run_once([n], job_for(n, ("Failed", "DeadlineExceeded"), attempt=2), ec2=ec2)
+        self.assertEqual(core.patch_node.call_args.args[1]["metadata"]["annotations"],
+                         {K.ANN_FAULTY_CHECK_ATTEMPTS: "2"})
+        ec2.terminate_instances.assert_not_called()
+
+    def test_last_error_replaces(self):
+        n, ec2 = node(**{K.ANN_FAULTY_CHECK_ATTEMPTS: "2"}), mock.Mock()
+        core, _ = self.run_once([n], job_for(n, ("Failed", "BackoffLimitExceeded"), attempt=3), pods=[pod(1)], ec2=ec2)
+        ec2.terminate_instances.assert_called_once_with(InstanceIds=["i-0abc"])
+        ann = core.patch_node.call_args.args[1]["metadata"]["annotations"]
+        self.assertEqual((ann[K.ANN_FAULTY_CHECK], ann[K.ANN_FAULTY_REPLACE], ann[K.ANN_FAULTY_CHECK_ATTEMPTS]),
+                         ("error", "error", "3"))
+        self.assertTrue(ann[K.ANN_FAULTY_REPLACED_AT])
+
+    def test_slow_on_a_retry_replaces_as_slow(self):
+        n, ec2 = node(**{K.ANN_FAULTY_CHECK_ATTEMPTS: "1"}), mock.Mock()
+        core, _ = self.run_once([n], job_for(n, ("Failed", "BackoffLimitExceeded"), attempt=2), pods=[pod(10)], ec2=ec2)
+        ec2.terminate_instances.assert_called_once()
+        self.assertEqual(core.patch_node.call_args.args[1]["metadata"]["annotations"][K.ANN_FAULTY_REPLACE], "slow")
+
+    def test_pass_on_a_retry_releases_and_clears_attempts(self):
+        n = node(**{K.ANN_FAULTY_CHECK_ATTEMPTS: "2"})
+        core, _ = self.run_once([n], job_for(n, ("Complete", None), attempt=3))
+        ann = core.patch_node.call_args.args[1]["metadata"]["annotations"]
+        self.assertIsNone(ann[K.ANN_FAULTY_CHECK_ATTEMPTS])
+        self.assertTrue(ann[K.ANN_FAULTY_RETURNED_AT])
+
+    def test_broken_attempt_count_starts_over(self):
+        for bad in ("x", "-4"):
+            n = node(**{K.ANN_FAULTY_CHECK_ATTEMPTS: bad})
+            _, batch = self.run_once([n])
+            self.assertEqual(batch.create_namespaced_job.call_args.args[1]["metadata"]["annotations"][K.ANN_CHECK_ATTEMPT], "1")
+
+    def test_max_attempts_one_replaces_on_first_error(self):
+        n, ec2 = node(), mock.Mock()
+        with mock.patch.object(N, "MAX_ATTEMPTS", 1):
+            core, _ = self.run_once([n], job_for(n, ("Failed", "DeadlineExceeded")), ec2=ec2)
+        ec2.terminate_instances.assert_called_once()
+
+    # ---- 재발
+
+    def test_returned_node_isolated_again_as_straggler_is_replaced_without_check(self):
+        ec2 = mock.Mock()
+        core, batch = self.run_once([node(**{K.ANN_FAULTY_RETURNED_AT: "2026-12-01T00:00:00Z"})], ec2=ec2)
+        ec2.terminate_instances.assert_called_once_with(InstanceIds=["i-0abc"])
+        self.assertEqual(core.patch_node.call_args.args[1]["metadata"]["annotations"][K.ANN_FAULTY_REPLACE], "recurrence")
+        batch.read_namespaced_job.assert_not_called()
+        batch.create_namespaced_job.assert_not_called()
+
+    def test_returned_node_that_is_not_isolated_now_is_left_alone(self):
+        ec2 = mock.Mock()
+        back = node(by=None, at=None, reason=None, taints=(), **{K.ANN_FAULTY_RETURNED_AT: "2026-12-01T00:00:00Z"})
+        core, _ = self.run_once([back], ec2=ec2)
+        core.patch_node.assert_not_called()
+        ec2.terminate_instances.assert_not_called()
+
+    def test_returned_node_isolated_for_other_reasons_follows_that_reason(self):
+        ec2 = mock.Mock()
+        core, _ = self.run_once([node(reason="hardware", **{K.ANN_FAULTY_RETURNED_AT: "x"})], ec2=ec2)
+        self.assertEqual(core.patch_node.call_args.args[1]["metadata"]["annotations"][K.ANN_FAULTY_REPLACE], "hardware")
+        core, _ = self.run_once([node(reason="spot", **{K.ANN_FAULTY_RETURNED_AT: "x"})], ec2=ec2)
+        core.patch_node.assert_not_called()
 
     def test_instance_id_from_provider_id(self):
         self.assertEqual(N.instance_id("aws:///us-east-2a/i-0abc"), "i-0abc")

@@ -263,15 +263,16 @@ relocator가 `moveToSpare`로 격리한 노드를 원인에 따라 검사하고,
 
 | 원인 | relocator가 하는 일 |
 | --- | --- |
-| `straggler` | 검사 Job 생성 → 통과: 격리 해제 / 느림: 교체 / 오류·시간 초과: 격리 유지 |
+| `straggler` | 검사 Job 생성 → 통과: 격리 해제 / 느림: 교체 / 오류·시간 초과: 다시 검사, `NODE_CHECK_MAX_ATTEMPTS`(기본 3)번 모두 오류면 교체 |
+| `straggler`, 복귀 이력(`devoops/faulty-returned-at`) 있음 | 검사 없이 교체 (재발) |
 | `hardware` | 검사 없이 교체 (격리한 뒤 첫 루프) |
 | `spot`·`software`·`az`·`unknown` | 아무것도 하지 않는다 |
 
 **검사 Job**
 
 - 틀: 각 EKS의 ConfigMap `monitoring/gpu-check-job-template`, 키 `job.yaml`. relocator는 `NODE_NAME`을 노드 이름으로 바꾸고 아래만 덮어쓴다. 틀이 없으면 검사를 건너뛰고 격리는 그대로 둔다.
-  - 이름 `gpu-check-<격리 건 해시 10자>`. 격리 건 = 노드 UID + `devoops/faulty-by` + `devoops/faulty-at`. 같은 노드를 다시 격리하면 이름이 달라진다.
-  - 주석 `devoops/check-node`·`devoops/check-node-uid`·`devoops/faulty-by`·`devoops/faulty-at`.
+  - 이름 `gpu-check-<해시 10자>`. 해시 = 격리 건(노드 UID + `devoops/faulty-by` + `devoops/faulty-at`) + 시도 번호. 같은 노드를 다시 격리하거나 다시 검사하면 이름이 달라진다.
+  - 주석 `devoops/check-node`·`devoops/check-node-uid`·`devoops/faulty-by`·`devoops/faulty-at`·`devoops/check-attempt`(1부터).
 - 결과는 Job 상태와 그 Job Pod의 컨테이너 종료 코드로만 읽는다. 로그·속도 수치는 보지 않고, relocator에는 임계값이 없다.
 
 | 읽는 값 | 뜻 |
@@ -285,18 +286,21 @@ relocator가 `moveToSpare`로 격리한 노드를 원인에 따라 검사하고,
 
 **적용**
 
-- 적용 전에 검사 Job 주석의 노드 이름·UID·격리한 요청·격리 시각이 지금 노드와 같은지 확인한다. 다르면 결과를 쓰지 않는다.
+- 적용 전에 검사 Job 주석의 노드 이름·UID·격리한 요청·격리 시각·시도 번호가 지금 노드와 같은지 확인한다. 다르면 결과를 쓰지 않는다.
 - 노드 patch에는 읽을 때의 `resourceVersion`을 붙인다. 충돌(409)·노드 없음(404)이면 다음 루프에서 다시 본다.
-- 격리 해제: `devoops/faulty` taint 제거, uncordon, 주석 `devoops/faulty-reason`·`-at`·`-by`·`-check`·`-replace` 제거. 다른 taint는 남긴다.
-- 느림: 주석 `devoops/faulty-check=slow`, `devoops/faulty-replace=slow`. 오류: `devoops/faulty-check=error`.
-- `hardware`: 주석 `devoops/faulty-replace=hardware`.
-- 한 번 결과를 적은 격리 건은 다시 검사하지 않는다.
+- 격리 해제: `devoops/faulty` taint 제거, uncordon, 주석 `devoops/faulty-reason`·`-at`·`-by`·`-check`·`-check-attempts`·`-replace`·`-replaced-at` 제거, `devoops/faulty-returned-at`(복귀 시각) 기록. 다른 taint는 남긴다.
+- 느림: 주석 `devoops/faulty-check=slow`, `devoops/faulty-replace=slow` → 교체.
+- 오류: `devoops/faulty-check-attempts`에 오류로 끝난 횟수를 적고 다음 루프에서 새 Job으로 다시 검사한다. 횟수가 `NODE_CHECK_MAX_ATTEMPTS`에 닿으면 `devoops/faulty-check=error`, `devoops/faulty-replace=error` → 교체.
+- 재발: `straggler`로 격리된 노드에 `devoops/faulty-returned-at`이 있으면 검사 없이 `devoops/faulty-replace=recurrence` → 교체. 검사는 GPU 계산 속도만 재므로, 통과하고도 다시 느려졌다면 검사가 못 잡는 문제로 본다(모니터링 담당 제안, 2026-12-02). 이력은 인스턴스가 바뀌면 노드 객체와 같이 사라지므로 relocator가 지우지 않는다.
+- `hardware`: 주석 `devoops/faulty-replace=hardware` → 교체.
+- 결과가 정해진 격리 건(`devoops/faulty-check` 있음)은 다시 검사하지 않는다.
+- 검사 Job 틀·이미지·풀 시크릿이 깨져 있으면 검사가 계속 오류로 끝나 `straggler` 격리 노드가 교체된다. 틀은 모니터링 담당이 관리한다.
 
 **교체** (2026-12-02 결정: 실행은 relocator, 시점은 격리 직후)
 
-- 교체 대상 = `hardware`로 격리한 노드, `straggler` 검사 결과가 느림인 노드. 주석 `devoops/faulty-replace=<hardware|slow>`를 남긴다.
+- 교체 대상 = `hardware`로 격리한 노드, `straggler` 검사 결과가 느림이거나 정해진 횟수 모두 오류인 노드, 복귀했다가 또 `straggler`로 격리된 노드. 주석 `devoops/faulty-replace=<hardware|slow|error|recurrence>`를 남긴다.
 - `NODE_REPLACE_ENABLED=on`이면 그 노드의 EC2 인스턴스를 종료하고 `devoops/faulty-replaced-at`(종료를 요청한 시각)을 적는다. 고정 노드그룹이 새 인스턴스를 채운다. 꺼져 있으면 표시까지만 한다.
-- 시점: `hardware`는 격리한 뒤 첫 루프(`NODE_RETURN_INTERVAL_SECONDS` 안), 느림은 검사 결과를 읽은 루프. 재배치 요청이 끝나기를 기다리지 않는다.
+- 시점: `hardware`·재발은 격리한 뒤 첫 루프(`NODE_RETURN_INTERVAL_SECONDS` 안), 느림·마지막 오류는 검사 결과를 읽은 루프. 재배치 요청이 끝나기를 기다리지 않는다.
 - 인스턴스 ID는 노드 `spec.providerID`에서 읽는다. relocator는 EC2를 조회하지 않고 `TerminateInstances`만 부른다. ID를 못 읽으면(kind 등) 표시만 한다.
 - 대상을 좁히는 것은 두 겹이다. relocator는 GPU 노드 라벨·`devoops/faulty` taint·자기 격리 기록이 모두 있는 노드만 본다. 그 밖의 인스턴스를 내리지 못하게 하는 것은 IAM 조건(학습·예비 노드그룹 태그)이다.
 - 종료가 실패하면 표시를 남기지 않고 다음 루프에서 다시 한다. 이미 `devoops/faulty-replaced-at`이 있으면 다시 종료하지 않는다.
@@ -307,7 +311,7 @@ relocator가 `moveToSpare`로 격리한 노드를 원인에 따라 검사하고,
 
 | 대상 | 변경 | 담당 |
 | --- | --- | --- |
-| relocator Deployment | 변경 없이도 동작한다(`NODE_RETURN_ENABLED`·`NODE_REPLACE_ENABLED` 둘 다 기본 on). 끄려면 env를 `off`로 넣는다. 필요하면 `NODE_RETURN_INTERVAL_SECONDS`·`NODE_CHECK_NAMESPACE`·`NODE_CHECK_TEMPLATE`·`NODE_CHECK_TEMPLATE_KEY` | Gitops |
+| relocator Deployment | 변경 없이도 동작한다(`NODE_RETURN_ENABLED`·`NODE_REPLACE_ENABLED` 둘 다 기본 on). 끄려면 env를 `off`로 넣는다. 필요하면 `NODE_RETURN_INTERVAL_SECONDS`·`NODE_CHECK_MAX_ATTEMPTS`·`NODE_CHECK_NAMESPACE`·`NODE_CHECK_TEMPLATE`·`NODE_CHECK_TEMPLATE_KEY` | Gitops |
 | relocator Deployment (AWS) | 교체를 켜려면 `aws-auth` 사이드카·`aws-cert` 볼륨·Secret `relocator-aws`·9911 대기·env `AWS_REGION`·`AWS_EC2_METADATA_SERVICE_ENDPOINT`를 유지한다(GPU-303 정리 대상에서 제외). `EC2_EVIDENCE`는 쓰지 않으므로 지워도 된다 | Gitops |
 | IAM | relocator 역할·Roles Anywhere profile·인증서를 다시 만든다. 권한은 `ec2:TerminateInstances` 하나, 조건 `aws:ResourceTag/eks:nodegroup-name`이 학습·예비 노드그룹일 때만. `ec2:DescribeInstances`·`eks:DescribeCluster`는 필요 없다 | 인프라 |
 | 워커 RBAC | relocator SA에 `monitoring` 네임스페이스 `batch/jobs` create·get, `pods` list, `configmaps` get(`gpu-check-job-template`) 추가. `relocator-nodes`(nodes get/list/patch)는 그대로 | 인프라 |
