@@ -227,3 +227,7 @@ site 대피·OOM 거절·HOLD·straggler 조건은 유지한다. [상세 정책�
 노드 이름으로 작업을 추측하거나 세대·노드·JobSet을 변경하지 않는다. 학습 없음이 확인된
 노드의 사건 억제는 분류기 책임이다. 상세 경계와 회귀 기준은
 [spot-identity.md](docs/spot-identity.md)를 따른다.
+
+## init 실패 분류기 우선 처리 (GPU-322)
+
+job.init_failed도 기본 5분 동안 같은 작업·세대·클러스터의 분류기 사건을 기다립니다. 관련 사건이 있으면 별도 init 재제출을 하지 않고 연결 기록을 남기며, 없으면 기존 init 원인별 정책을 적용합니다. 대기 마감은 재시작·중복 수신으로 늘어나지 않습니다. [상세 계약](docs/init-classifier-wait.md).
