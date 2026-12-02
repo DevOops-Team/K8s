@@ -272,23 +272,16 @@ relocator가 `moveToSpare`로 격리한 노드를 원인에 따라 검사하고,
 - 틀: 각 EKS의 ConfigMap `monitoring/gpu-check-job-template`, 키 `job.yaml`. relocator는 `NODE_NAME`을 노드 이름으로 바꾸고 아래만 덮어쓴다. 틀이 없으면 검사를 건너뛰고 격리는 그대로 둔다.
   - 이름 `gpu-check-<격리 건 해시 10자>`. 격리 건 = 노드 UID + `devoops/faulty-by` + `devoops/faulty-at`. 같은 노드를 다시 격리하면 이름이 달라진다.
   - 주석 `devoops/check-node`·`devoops/check-node-uid`·`devoops/faulty-by`·`devoops/faulty-at`.
-- 결과는 Job 상태로만 읽는다. Pod·로그·속도 수치는 보지 않고, relocator에는 임계값이 없다.
+- 결과는 Job 상태와 그 Job Pod의 컨테이너 종료 코드로만 읽는다. 로그·속도 수치는 보지 않고, relocator에는 임계값이 없다.
 
-| Job 상태 | 뜻 | 컨테이너 종료 코드 |
-| --- | --- | --- |
-| `Complete` | 통과 | 0 |
-| `Failed`, reason `PodFailurePolicy` | 느림 | 10 |
-| `Failed`, 그 밖 (`BackoffLimitExceeded`·`DeadlineExceeded` 등) | 오류 | 그 밖, 시간 초과 |
+| 읽는 값 | 뜻 |
+| --- | --- |
+| Job `Complete` | 통과 (종료 코드 0) |
+| Job `Failed`, 그 Job의 Pod(라벨 `batch.kubernetes.io/job-name`) 종료 코드 10 | 느림 |
+| Job `Failed`, 그 밖 | 오류 (종료 코드 그 밖, 시간 초과, Pod가 이미 지워져 종료 코드를 못 읽는 경우) |
 
-- 느림과 오류를 Job 상태에서 구별하려면 틀에 아래 규칙이 있어야 한다. 없으면 느림도 오류로 읽혀 교체 대상 표시 없이 격리만 유지된다.
-
-```yaml
-spec:
-  podFailurePolicy:
-    rules:
-      - action: FailJob
-        onExitCodes: {operator: In, values: [10]}
-```
+- 종료 코드의 뜻(0 통과 / 10 느림 / 그 밖 오류)은 검사 Job 틀과 맞춘 값이다. 바꾸려면 양쪽을 같이 바꾼다.
+- Pod 조회가 실패하면(권한 없음·API 오류) 결과를 적지 않고 다음 루프에서 다시 읽는다.
 
 **적용**
 
@@ -304,5 +297,5 @@ spec:
 | 대상 | 변경 | 담당 |
 | --- | --- | --- |
 | relocator Deployment | env `NODE_RETURN_ENABLED`(기본 off) 추가. 필요하면 `NODE_RETURN_INTERVAL_SECONDS`·`NODE_CHECK_NAMESPACE`·`NODE_CHECK_TEMPLATE`·`NODE_CHECK_TEMPLATE_KEY` | Gitops |
-| 워커 RBAC | relocator SA에 `monitoring` 네임스페이스 `batch/jobs` create·get, `configmaps` get(`gpu-check-job-template`) 추가. `relocator-nodes`(nodes get/list/patch)는 그대로 | 인프라 |
-| 검사 Job 틀 | ConfigMap `monitoring/gpu-check-job-template` 배포, `podFailurePolicy` 규칙 추가 | 모니터링 |
+| 워커 RBAC | relocator SA에 `monitoring` 네임스페이스 `batch/jobs` create·get, `pods` list, `configmaps` get(`gpu-check-job-template`) 추가. `relocator-nodes`(nodes get/list/patch)는 그대로 | 인프라 |
+| 검사 Job 틀 | ConfigMap `monitoring/gpu-check-job-template` 배포 | 모니터링 |

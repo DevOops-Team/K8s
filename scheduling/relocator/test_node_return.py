@@ -46,10 +46,18 @@ def job_for(n, *conditions, **override):
         status=SimpleNamespace(conditions=[SimpleNamespace(type=t, status="True", reason=r) for t, r in conditions]))
 
 
+def pod(*codes):
+    """끝난 컨테이너의 종료 코드들. None은 아직 안 끝난 컨테이너"""
+    return SimpleNamespace(status=SimpleNamespace(container_statuses=[
+        SimpleNamespace(state=SimpleNamespace(terminated=None if c is None else SimpleNamespace(exit_code=c)))
+        for c in codes]))
+
+
 class NodeReturn(unittest.TestCase):
-    def run_once(self, nodes, job=None, template=TEMPLATE):
+    def run_once(self, nodes, job=None, template=TEMPLATE, pods=()):
         core, batch = mock.Mock(), mock.Mock()
         core.list_node.return_value.items = nodes
+        core.list_namespaced_pod.return_value.items = list(pods)
         if template is None:
             core.read_namespaced_config_map.side_effect = client.ApiException(status=404)
         else:
@@ -118,6 +126,7 @@ class NodeReturn(unittest.TestCase):
         self.assertIsNone(body["spec"]["unschedulable"])
         self.assertEqual([t["key"] for t in body["spec"]["taints"]], [K.TAINT_SPARE])   # 다른 taint는 남긴다
         batch.create_namespaced_job.assert_not_called()
+        core.list_namespaced_pod.assert_not_called()   # 통과는 Job 상태만으로 안다
 
     def test_pass_with_no_other_taint_clears_taints(self):
         n = node()
@@ -126,18 +135,38 @@ class NodeReturn(unittest.TestCase):
 
     def test_slow_marks_replace_and_keeps_isolation(self):
         n = node()
-        core, _ = self.run_once([n], job_for(n, ("FailureTarget", "PodFailurePolicy"), ("Failed", "PodFailurePolicy")))
+        job = job_for(n, ("FailureTarget", "BackoffLimitExceeded"), ("Failed", "BackoffLimitExceeded"))
+        core, _ = self.run_once([n], job, pods=[pod(10)])
         body = core.patch_node.call_args.args[1]
         self.assertEqual(body["metadata"]["annotations"], {K.ANN_FAULTY_CHECK: "slow", K.ANN_FAULTY_REPLACE: "slow"})
         self.assertNotIn("spec", body)
+        self.assertEqual(core.list_namespaced_pod.call_args.args[0], "monitoring")
+        self.assertEqual(core.list_namespaced_pod.call_args.kwargs["label_selector"],
+                         f"batch.kubernetes.io/job-name={job.metadata.name}")
 
-    def test_error_and_deadline_keep_isolation_without_replace(self):
-        for reason in ("BackoffLimitExceeded", "DeadlineExceeded"):
+    def test_error_deadline_and_unreadable_exit_code_keep_isolation_without_replace(self):
+        cases = [("BackoffLimitExceeded", [pod(1)]),      # GPU가 안 보임 등
+                 ("BackoffLimitExceeded", [pod(137)]),
+                 ("DeadlineExceeded", [pod(None)]),       # 시간 초과로 끝나지 못한 Pod
+                 ("DeadlineExceeded", []),                # Pending인 채 시간 초과
+                 ("BackoffLimitExceeded", [])]            # Pod가 이미 지워져 종료 코드를 못 읽음
+        for reason, pods in cases:
             n = node()
-            core, _ = self.run_once([n], job_for(n, ("Failed", reason)))
+            core, _ = self.run_once([n], job_for(n, ("Failed", reason)), pods=pods)
             body = core.patch_node.call_args.args[1]
             self.assertEqual(body["metadata"]["annotations"], {K.ANN_FAULTY_CHECK: "error"})
             self.assertNotIn("spec", body)
+
+    def test_failed_job_whose_pods_cannot_be_read_is_retried_next_loop(self):
+        n = node()
+        core, batch = mock.Mock(), mock.Mock()
+        core.list_node.return_value.items = [n]
+        core.list_namespaced_pod.side_effect = client.ApiException(status=403)
+        batch.read_namespaced_job.return_value = job_for(n, ("Failed", "BackoffLimitExceeded"))
+        with mock.patch.object(N.client, "CoreV1Api", return_value=core), mock.patch.object(
+                N.client, "BatchV1Api", return_value=batch):
+            N.reconcile(mock.Mock(get=mock.Mock(return_value={"eks-a": object()})))
+        core.patch_node.assert_not_called()   # 권한이 없어 못 읽은 것을 오류 결과로 적지 않는다
 
     def test_running_job_waits(self):
         n = node()

@@ -31,7 +31,7 @@ ADR-38: `moveToSpare` 재제출본은 `devoops/recovery-source-cluster`로 원�
 - `keys.py`: 다른 파트와 맞물리는 이름(라벨·어노테이션·CRD). 이름 바꿀 땐 여기만.
 - `placement.py`·`recovery_render.py`: 디스패처(빈 패킹)·재배치 실행기 판단만 떼어 낸 순수 함수. `python -m unittest test_*.py`
 - 재배치 실행기는 S3·DynamoDB에 가지 않는다(ADR-50). 입력은 RR spec(`toGeneration`·`stopDeadline`·`jobSet` 원본 등), 결과는 RR `status.recoveryProgress`(옛 실행 종료 증거, 관리 클러스터 새 JobSet 이름·UID)뿐이다. 원본 JobSet에서 JobSet 템플릿 6절 값만 바꿔 `job-{id}-g{4자리}`로 제출한다. 펜싱 표 기록(`OLD_RUN_STOPPED`·`NEW_RUN_SUBMITTED`·`new_jobset_name/uid`)은 복구 컨트롤러가 status를 보고 한다. 컨트롤러 신호는 RR 주석 두 개: `devoops/recovery-stop-recorded=true`(OLD_RUN_STOPPED 기록됨 → 재제출), `devoops/recovery-cancel`(만든 JobSet 철회 → `Cancelled`). kind에서는 e2e 하네스가 복구 컨트롤러를 흉내 내며 `scheduling-local-store`의 `recovery-code-<id>`·`recovery-fencing-<id>`를 쓴다.
-- 워커 접속: 재배치 실행기는 노드 cordon·taint와, `NODE_RETURN_ENABLED=on`일 때 격리한 노드의 검사 Job 생성·상태 확인(`monitoring`의 batch/jobs create·get, 틀 ConfigMap get)에만 워커에 접속한다. 옛 실행 종료 확인은 복구 컨트롤러가 워커 API로 하고 RR 주석으로 넘긴다(GPU-318·303). 접속 정보는 `kueue-system/<워커>-relocator-kubeconfig`(EKS별 relocator SA, nodes get/list/patch)를 먼저 쓰고, 없으면(kind) MultiKueue Secret. AWS 권한은 없다.
+- 워커 접속: 재배치 실행기는 노드 cordon·taint와, `NODE_RETURN_ENABLED=on`일 때 격리한 노드의 검사 Job 생성·결과 확인(`monitoring`의 batch/jobs create·get, pods list, 틀 ConfigMap get)에만 워커에 접속한다. 옛 실행 종료 확인은 복구 컨트롤러가 워커 API로 하고 RR 주석으로 넘긴다(GPU-318·303). 접속 정보는 `kueue-system/<워커>-relocator-kubeconfig`(EKS별 relocator SA, nodes get/list/patch)를 먼저 쓰고, 없으면(kind) MultiKueue Secret. AWS 권한은 없다.
 - 둘 다 "N초마다 전체를 다시 보고 하나를 바꾼다"(폴링 루프). 상태는 쿠버네티스 객체에만 있어서 재시작해도 이어서 동작.
 - HA: 컨트롤러마다 레플리카 3개를 `platform-worker=true` 노드(worker1~3)에 하나씩 둠. `leader.py`가 Lease `platform/scheduling-<이름>`으로 리더 하나만 일하게 함(`python -m unittest -v test_leader.py`). 리더 노드가 죽으면 15s(`LEASE_SECONDS`) 안에 넘어가고, 정상 종료면 Lease를 내려놓아 바로 넘어감.
 
@@ -120,7 +120,7 @@ CI는 저장소 루트 `.github/workflows/ci.yml` 하나다 (GPU-127, 담당 노
   - `straggler`: 각 EKS의 ConfigMap `monitoring/gpu-check-job-template`(키 `job.yaml`, 모니터링 담당)에서 `NODE_NAME`만 바꿔 검사 Job을 만든다.
     통과면 `devoops/faulty` taint·cordon·주석을 지우고, 느림이면 `devoops/faulty-replace=slow`를 남기고, 오류·시간 초과면 격리를 유지한다.
   - `hardware`: 검사 없이 `devoops/faulty-replace=hardware`를 남긴다. 그 밖(`spot` 등)은 건드리지 않는다.
-  - 결과는 검사 Job 상태로만 읽는다(속도 수치·임계값은 relocator에 없다). 노드 UID·격리한 요청·격리 시각이 검사 Job에 적힌 것과 같을 때만 적용한다.
+  - 결과는 검사 Job 상태와 그 Job Pod의 컨테이너 종료 코드(10 = 느림)로만 읽는다(속도 수치·임계값은 relocator에 없다). 노드 UID·격리한 요청·격리 시각이 검사 Job에 적힌 것과 같을 때만 적용한다.
   - 교체 대상 표시는 주석까지다. 인스턴스 교체는 하지 않는다(AWS 권한 없음). 한 번 결과를 적은 격리 건은 다시 검사하지 않는다.
 - **종료 확인 범위 (재배치 실행기)**: 옛 실행이 멈췄는지는 원래 워커(`spec.sourceCluster`)뿐 아니라 디스패처가 지명·입장시켰던
   워커(`status.seenClusters`, 관리 클러스터 Workload에서 모음)에서도 확인한다. 지명만 된 상태에서도 워커에 복사본·Pod가 있을 수 있다.

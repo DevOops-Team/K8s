@@ -1,6 +1,7 @@
 """격리한 노드의 검사·복귀 (GPU-341) — relocator 루프 안에서 돈다. 새 파드가 아니다.
 
-보는 것:  워커 GPU 노드 가운데 relocator가 격리 기록(devoops/faulty-by)을 남긴 노드, 그 노드의 검사 Job 상태
+보는 것:  워커 GPU 노드 가운데 relocator가 격리 기록(devoops/faulty-by)을 남긴 노드, 그 노드의 검사 Job 상태와
+          실패한 검사 Job의 Pod 종료 코드
 판단:     원인(devoops/faulty-reason)과 검사 Job 결과를 아래 표대로 옮길 뿐이다. 느린지 아닌지는 검사 Job이 정한다
 바꾸는 것: 워커의 검사 Job 생성 / 노드 taint·cordon 해제 / 노드 주석
 
@@ -9,10 +10,10 @@
   hardware    검사 없이 교체 대상 표시
   그 밖       아무것도 하지 않는다 (spot은 AWS가 인스턴스를 회수한다)
 
-검사 Job 결과는 Job 상태로만 읽는다 (Pod·로그·속도 수치는 보지 않는다):
-  Complete                        통과 (종료 코드 0)
-  Failed, reason=PodFailurePolicy 느림 (종료 코드 10. 틀의 podFailurePolicy가 10을 FailJob으로 잡는다)
-  Failed, 그 밖                   오류 (DeadlineExceeded 포함)
+검사 Job 결과는 Job 상태와 컨테이너 종료 코드로만 읽는다 (로그·속도 수치는 보지 않는다):
+  Job Complete                          통과 (종료 코드 0)
+  Job Failed, 그 Job의 Pod 종료 코드 10  느림
+  Job Failed, 그 밖                      오류 (시간 초과, Pod가 이미 지워져 종료 코드를 못 읽는 경우 포함)
 
 검사 Job의 틀은 모니터링 담당이 각 EKS의 ConfigMap에 둔다. relocator는 NODE_NAME만 바꿔 넣고 이름·격리 건 표시만 덮어쓴다.
 틀이 없으면 검사를 건너뛴다 (격리는 그대로).
@@ -44,6 +45,8 @@ CHECK_NS = os.getenv("NODE_CHECK_NAMESPACE", "monitoring")
 TEMPLATE = os.getenv("NODE_CHECK_TEMPLATE", "gpu-check-job-template")   # ConfigMap 이름
 TEMPLATE_KEY = os.getenv("NODE_CHECK_TEMPLATE_KEY", "job.yaml")
 PLACEHOLDER = "NODE_NAME"
+JOB_POD_LABEL = "batch.kubernetes.io/job-name"   # Job 컨트롤러가 Pod에 붙이는 라벨
+SLOW_EXIT_CODE = 10                              # 검사 Job 틀과 맞춘 값 (0 통과 / 10 느림 / 그 밖 오류)
 
 CHECKED = "straggler"    # 검사 뒤 처리하는 원인
 REPLACED = "hardware"    # 검사 없이 교체 대상
@@ -83,15 +86,20 @@ def same_incident(job, node, inc):
             ann.get(K.ANN_FAULTY_AT)) == (node.metadata.name, *inc)
 
 
-def result(job):
-    """끝난 Job이면 pass·slow·error, 아직이면 None"""
-    for c in (job.status.conditions or []) if job.status else []:
-        if c.status != "True":
-            continue
-        if c.type == "Complete":
-            return PASS
-        if c.type == "Failed":
-            return SLOW if c.reason == "PodFailurePolicy" else ERROR
+def exit_codes(core, name):
+    """그 검사 Job의 Pod에서 끝난 컨테이너의 종료 코드들"""
+    pods = core.list_namespaced_pod(CHECK_NS, label_selector=f"{JOB_POD_LABEL}={name}", _request_timeout=kube.TIMEOUT)
+    return [cs.state.terminated.exit_code for p in pods.items for cs in (p.status.container_statuses or [])
+            if cs.state and cs.state.terminated]
+
+
+def result(core, job):
+    """끝난 Job이면 pass·slow·error, 아직이면 None. 느림과 오류는 Job 상태에서 구별되지 않아 Pod 종료 코드를 본다"""
+    done = {c.type for c in ((job.status.conditions or []) if job.status else []) if c.status == "True"}
+    if "Complete" in done:
+        return PASS
+    if "Failed" in done:
+        return SLOW if SLOW_EXIT_CODE in exit_codes(core, job.metadata.name) else ERROR
     return None
 
 
@@ -149,7 +157,7 @@ def check(cluster, core, batch, node, inc):
     if not same_incident(job, node, inc):
         log.warning("%s: 검사 Job %s가 %s의 지금 격리 건과 다름 -> 결과를 쓰지 않음", cluster, name, node.metadata.name)
         return
-    res = result(job)
+    res = result(core, job)
     if res == PASS:
         if release(core, node):
             log.info("%s: %s 검사 통과 -> 격리 해제", cluster, node.metadata.name)
