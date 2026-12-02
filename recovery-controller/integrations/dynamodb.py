@@ -82,18 +82,28 @@ class Store:
         return inbox_record(self.table.get_item(Key={'pk':'event#'+rid}, ConsistentRead=True)['Item'])
 
     def save(self, rid, **values):
+        condition = {}
         if values.get('state') == 'HOLD':
             from recovery.hold_reason import hold_reason_code
             values['hold_reason_code'] = hold_reason_code(values.get('reason'))
+            from recovery.hold_diagnostic import snapshot
+            current = self.get(rid)
+            if current['state'] != 'HOLD':
+                values['hold_diagnostic'] = snapshot(current, values, int(self.clock()))
+            # Serialize the snapshot with the transition it describes.
+            condition = {'ConditionExpression': 'attribute_exists(pk) AND #prior_state = :prior_state'}
         values['updated_at'] = int(time.time())
         names = {'#'+str(i):k for i,k in enumerate(values)}
         vals = {':'+str(i):v for i,v in enumerate(values.values())}
+        if condition:
+            names['#prior_state'] = 'state'
+            vals[':prior_state'] = current['state']
         state = values.get('state')
         count_transition = state in ('HOLD', 'REJECTED')
         previous = self.table.update_item(Key={'pk':'event#'+rid},
             UpdateExpression='SET '+', '.join('#'+str(i)+' = :'+str(i) for i in range(len(values))),
             ExpressionAttributeNames=names, ExpressionAttributeValues=vals,
-            ReturnValues='ALL_OLD' if count_transition else 'ALL_NEW')['Attributes']
+            ReturnValues='ALL_OLD' if count_transition else 'ALL_NEW', **condition)['Attributes']
         if count_transition:
             if previous.get('state') != state:
                 from runtime.metrics import record_hold, record_rejected
@@ -667,11 +677,15 @@ class Store:
             ExpressionAttributeNames=names, ExpressionAttributeValues=vals)
 
     def watchdog_notice(self, rid):
+        from recovery.hold_diagnostic import snapshot
+        reason = 'watchdog_missing_and_no_gpu_fault'
+        item = dict(pk='event#'+rid, kind='event', state='HOLD', action='HOLD',
+                    reason=reason, hold_reason_code=reason, published=False,
+                    event=dict(event_id=rid, job_id=None, generation=None))
+        item['hold_diagnostic'] = snapshot({}, item, int(self.clock()))
         try:
             self.table.put_item(
-                Item=dict(pk='event#'+rid, kind='event', state='HOLD', action='HOLD',
-                          reason='watchdog_missing_and_no_gpu_fault', published=False,
-                          event=dict(event_id=rid, job_id=None, generation=None)),
+                Item=item,
                 ConditionExpression='attribute_not_exists(pk)')
         except Exception as exc:
             if getattr(exc, 'response', {}).get('Error', {}).get('Code') != 'ConditionalCheckFailedException':
