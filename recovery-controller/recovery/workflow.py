@@ -166,7 +166,7 @@ class Workflow:
                 or event.get('suggested_action') != 'evacuate_preemptive'
                 or not isinstance(facts, dict)
                 or type(facts.get('duration_seconds')) is not int
-                or facts['duration_seconds'] < 600
+                or facts['duration_seconds'] < 180
                 or facts.get('cause_node') != event['node']
                 or type(facts.get('estimated_gain_seconds')) is not int
                 or facts['estimated_gain_seconds'] <= 0):

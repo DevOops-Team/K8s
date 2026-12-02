@@ -187,7 +187,7 @@ Like the HOLD counter, it resets on Pod restart and can first be scraped at 1.
 
 Kafka 이벤트에는 `category: straggler`, `suggested_action: evacuate_preemptive`,
 `collector_healthy: true` 및 `straggler_evidence`가 필요하다. 증거 입력 계약은
-`duration_seconds`(600 이상), `cause_node`(이벤트 node와 동일),
+`duration_seconds`(180 이상), `cause_node`(이벤트 node와 동일),
 `estimated_gain_seconds`(이전 비용을 포함한 순절감 시간, 양의 정수)다.
 이 값은 탐지·분류 쪽에서 공급해야 한다. 증거가 없거나 조회에 실패하면 HOLD로 남긴다.
 
