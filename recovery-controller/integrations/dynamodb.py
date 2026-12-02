@@ -83,13 +83,15 @@ class Store:
 
     def save(self, rid, **values):
         condition = {}
+        history_entry = None
         if values.get('state') == 'HOLD':
             from recovery.hold_reason import hold_reason_code
             values['hold_reason_code'] = hold_reason_code(values.get('reason'))
             from recovery.hold_diagnostic import snapshot
             current = self.get(rid)
             if current['state'] != 'HOLD':
-                values['hold_diagnostic'] = snapshot(current, values, int(self.clock()))
+                history_entry = snapshot(current, values, int(self.clock()))
+                values['hold_diagnostic'] = history_entry
             # Serialize the snapshot with the transition it describes.
             condition = {'ConditionExpression': 'attribute_exists(pk) AND #prior_state = :prior_state'}
         values['updated_at'] = int(time.time())
@@ -98,13 +100,23 @@ class Store:
         if condition:
             names['#prior_state'] = 'state'
             vals[':prior_state'] = current['state']
+        updates = [f'#{i} = :{i}' for i in range(len(values))]
+        history_seed = []
+        if history_entry is not None:
+            prior = current.get('hold_diagnostic')
+            if isinstance(prior, dict):
+                history_seed = [prior]
+            vals.update({':history_seed': history_seed, ':history_entry': [history_entry]})
+            updates.append('hold_history = list_append(if_not_exists(hold_history, :history_seed), :history_entry)')
         state = values.get('state')
         count_transition = state in ('HOLD', 'REJECTED')
         previous = self.table.update_item(Key={'pk':'event#'+rid},
-            UpdateExpression='SET '+', '.join('#'+str(i)+' = :'+str(i) for i in range(len(values))),
+            UpdateExpression='SET '+', '.join(updates),
             ExpressionAttributeNames=names, ExpressionAttributeValues=vals,
             ReturnValues='ALL_OLD' if count_transition else 'ALL_NEW', **condition)['Attributes']
         if count_transition:
+            if history_entry is not None:
+                values['hold_history'] = previous.get('hold_history', history_seed) + [history_entry]
             if previous.get('state') != state:
                 from runtime.metrics import record_hold, record_rejected
                 record = record_hold if state == 'HOLD' else record_rejected
@@ -683,6 +695,7 @@ class Store:
                     reason=reason, hold_reason_code=reason, published=False,
                     event=dict(event_id=rid, job_id=None, generation=None))
         item['hold_diagnostic'] = snapshot({}, item, int(self.clock()))
+        item['hold_history'] = [item['hold_diagnostic']]
         try:
             self.table.put_item(
                 Item=item,
