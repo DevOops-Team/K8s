@@ -221,7 +221,7 @@ jobSet:
 
 **relocator 권한 정리 (GPU-303)**
 
-relocator는 AWS를 쓰지 않고, 워커에는 노드 cordon·taint 용도로만 접속한다. 옛 실행 종료 확인은 복구 컨트롤러가 워커 API로 하고 주석으로 넘긴다(GPU-318).
+relocator는 AWS를 쓰지 않고, 워커에는 노드 cordon·taint와 격리 노드 검사 Job(8절) 용도로만 접속한다. 옛 실행 종료 확인은 복구 컨트롤러가 워커 API로 하고 주석으로 넘긴다(GPU-318).
 
 | 대상 | 변경 | 담당 |
 | --- | --- | --- |
@@ -250,3 +250,59 @@ relocator는 AWS를 쓰지 않고, 워커에는 노드 cordon·taint 용도로�
 현재 변경: EC2 직접 조회 제거, 여러 격리 대상의 Node 삭제 경쟁 처리, 검증된 종료 증거 수신과 Held 이후 진행. 근거 없이 Terminating Pod를 강제 삭제하거나 종료로 간주하지 않는다. 실제 EKS 통합 검증은 컨트롤러 증거 생산 경로가 켜진 뒤 진행한다.
 
 노드그룹 0대는 학습·예비만 내리는 경우와 시스템 노드까지 내리는 경우를 구분한다. 시스템 컨트롤러가 없어져 JobSet·Workload가 남는 조건도 가짜 API로 먼저 검증하고, 이후 EKS에서 실제 삭제·복원·첫 step을 확인한다. 복구 컨트롤러 코드·운영 매니페스트·IAM은 이 스케줄링 변경에서 수정하지 않는다.
+
+## 8. 격리 노드 검사·복귀 (GPU-341)
+
+relocator가 `moveToSpare`로 격리한 노드를 원인에 따라 검사하고, 통과하면 격리를 푼다. 복구 컨트롤러는 따로 지시하지 않는다(2026-12-02 복구 담당 합의). 검사 Job의 틀과 통과 기준은 모니터링 담당(GPU-335)이 갖는다.
+
+이 절은 relocator가 자기가 건 노드 격리를 푸는 경우에만 해당한다. 복구 입력과 옛 실행 종료 판단은 위 절 그대로 복구 컨트롤러가 준 것만 쓴다.
+
+**대상**: 워커 GPU 노드 가운데 `devoops/faulty` taint와 relocator의 격리 기록(`devoops/faulty-by`·`devoops/faulty-at`)이 둘 다 있는 노드. 사람이 건 cordon·taint, 사람이 이미 푼 노드는 건드리지 않는다.
+
+**원인별 처리** (`devoops/faulty-reason` = RR `spec.reason`)
+
+| 원인 | relocator가 하는 일 |
+| --- | --- |
+| `straggler` | 검사 Job 생성 → 통과: 격리 해제 / 느림: 교체 대상 표시 / 오류·시간 초과: 격리 유지 |
+| `hardware` | 검사 없이 교체 대상 표시 |
+| `spot`·`software`·`az`·`unknown` | 아무것도 하지 않는다 |
+
+**검사 Job**
+
+- 틀: 각 EKS의 ConfigMap `monitoring/gpu-check-job-template`, 키 `job.yaml`. relocator는 `NODE_NAME`을 노드 이름으로 바꾸고 아래만 덮어쓴다. 틀이 없으면 검사를 건너뛰고 격리는 그대로 둔다.
+  - 이름 `gpu-check-<격리 건 해시 10자>`. 격리 건 = 노드 UID + `devoops/faulty-by` + `devoops/faulty-at`. 같은 노드를 다시 격리하면 이름이 달라진다.
+  - 주석 `devoops/check-node`·`devoops/check-node-uid`·`devoops/faulty-by`·`devoops/faulty-at`.
+- 결과는 Job 상태로만 읽는다. Pod·로그·속도 수치는 보지 않고, relocator에는 임계값이 없다.
+
+| Job 상태 | 뜻 | 컨테이너 종료 코드 |
+| --- | --- | --- |
+| `Complete` | 통과 | 0 |
+| `Failed`, reason `PodFailurePolicy` | 느림 | 10 |
+| `Failed`, 그 밖 (`BackoffLimitExceeded`·`DeadlineExceeded` 등) | 오류 | 그 밖, 시간 초과 |
+
+- 느림과 오류를 Job 상태에서 구별하려면 틀에 아래 규칙이 있어야 한다. 없으면 느림도 오류로 읽혀 교체 대상 표시 없이 격리만 유지된다.
+
+```yaml
+spec:
+  podFailurePolicy:
+    rules:
+      - action: FailJob
+        onExitCodes: {operator: In, values: [10]}
+```
+
+**적용**
+
+- 적용 전에 검사 Job 주석의 노드 이름·UID·격리한 요청·격리 시각이 지금 노드와 같은지 확인한다. 다르면 결과를 쓰지 않는다.
+- 노드 patch에는 읽을 때의 `resourceVersion`을 붙인다. 충돌(409)·노드 없음(404)이면 다음 루프에서 다시 본다.
+- 격리 해제: `devoops/faulty` taint 제거, uncordon, 주석 `devoops/faulty-reason`·`-at`·`-by`·`-check`·`-replace` 제거. 다른 taint는 남긴다.
+- 느림: 주석 `devoops/faulty-check=slow`, `devoops/faulty-replace=slow`. 오류: `devoops/faulty-check=error`.
+- `hardware`: 주석 `devoops/faulty-replace=hardware`.
+- 한 번 결과를 적은 격리 건은 다시 검사하지 않는다. 교체 대상 표시는 주석까지이며 relocator는 인스턴스를 바꾸지 않는다(AWS 권한 없음). 교체 실행 주체는 미정이다.
+
+**배포 담당에 전달할 변경**
+
+| 대상 | 변경 | 담당 |
+| --- | --- | --- |
+| relocator Deployment | env `NODE_RETURN_ENABLED`(기본 off) 추가. 필요하면 `NODE_RETURN_INTERVAL_SECONDS`·`NODE_CHECK_NAMESPACE`·`NODE_CHECK_TEMPLATE`·`NODE_CHECK_TEMPLATE_KEY` | Gitops |
+| 워커 RBAC | relocator SA에 `monitoring` 네임스페이스 `batch/jobs` create·get, `configmaps` get(`gpu-check-job-template`) 추가. `relocator-nodes`(nodes get/list/patch)는 그대로 | 인프라 |
+| 검사 Job 틀 | ConfigMap `monitoring/gpu-check-job-template` 배포, `podFailurePolicy` 규칙 추가 | 모니터링 |

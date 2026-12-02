@@ -74,6 +74,12 @@ TAINT_FAULTY = "devoops/faulty"              # 고장 노드 taint (NoSchedule)
 ANN_FAULTY_REASON = "devoops/faulty-reason"  # 격리 원인 = RR spec.reason 그대로 (hardware·straggler 등). 없으면 "unknown"
 ANN_FAULTY_AT = "devoops/faulty-at"          # 격리한 시각 (RFC3339 UTC)
 ANN_FAULTY_BY = "devoops/faulty-by"          # 격리한 재배치 요청 "<네임스페이스>/<이름>"
+# 격리한 노드의 검사·복귀 (GPU-341, relocator/node_return.py). 격리를 풀 때 위 셋과 같이 지운다
+ANN_FAULTY_CHECK = "devoops/faulty-check"    # 이 격리 건의 검사 결과: "slow" 또는 "error". 통과면 격리를 풀므로 남지 않는다
+ANN_FAULTY_REPLACE = "devoops/faulty-replace"  # 교체 대상 표시. 값 = 이유 ("hardware" 또는 "slow"). 표시까지만, 교체는 하지 않는다
+# 검사 Job에 남기는 격리 건 표시 (노드 이름·UID. 격리한 요청·시각은 ANN_FAULTY_BY·ANN_FAULTY_AT을 그대로 쓴다)
+ANN_CHECK_NODE = "devoops/check-node"
+ANN_CHECK_NODE_UID = "devoops/check-node-uid"
 GPU_NODE_SELECTOR = os.getenv("GPU_NODE_SELECTOR", "devoops/gpu=true")   # GPU 노드 라벨 (11/05 아키텍처 v5, 11/10 정본 확정)
 TAINT_SPARE = "devoops/spare"   # 예비 GPU 노드 taint (값 true, NoSchedule). 같은 키의 라벨도 붙음. 복구 잡만 toleration을 가짐
 PLACEHOLDER_PRIORITY_CLASS = "spare-placeholder"   # 예비 노드 자리 표시 Pod

@@ -1,0 +1,221 @@
+"""GPU-341: 격리한 노드의 검사 Job 생성, 결과 적용(해제·교체 대상 표시·유지), 격리 건 대조."""
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from kubernetes import client
+
+import keys as K
+import node_return as N
+
+TEMPLATE = """
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gpu-check-NODE_NAME
+  namespace: monitoring
+  labels: {app.kubernetes.io/name: gpu-check}
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      nodeSelector: {kubernetes.io/hostname: NODE_NAME}
+      containers: [{name: gpu-check, image: trainer}]
+"""
+
+
+def taint(key):
+    return client.V1Taint(key=key, value="true", effect="NoSchedule")
+
+
+def node(name="n1", reason="straggler", uid="uid-1", by="training/rr-1", at="2026-12-02T01:00:00Z",
+         taints=(K.TAINT_FAULTY,), **extra):
+    ann = {K.ANN_FAULTY_REASON: reason, K.ANN_FAULTY_BY: by, K.ANN_FAULTY_AT: at, **extra}
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name=name, uid=uid, resource_version="7",
+                                 annotations={k: v for k, v in ann.items() if v}),
+        spec=SimpleNamespace(taints=[taint(k) for k in taints], unschedulable=True))
+
+
+def job_for(n, *conditions, **override):
+    inc = N.incident(n)
+    ann = {K.ANN_CHECK_NODE: n.metadata.name, K.ANN_CHECK_NODE_UID: inc[0],
+           K.ANN_FAULTY_BY: inc[1], K.ANN_FAULTY_AT: inc[2], **override}
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name=N.job_name(inc), annotations=ann),
+        status=SimpleNamespace(conditions=[SimpleNamespace(type=t, status="True", reason=r) for t, r in conditions]))
+
+
+class NodeReturn(unittest.TestCase):
+    def run_once(self, nodes, job=None, template=TEMPLATE):
+        core, batch = mock.Mock(), mock.Mock()
+        core.list_node.return_value.items = nodes
+        if template is None:
+            core.read_namespaced_config_map.side_effect = client.ApiException(status=404)
+        else:
+            core.read_namespaced_config_map.return_value = SimpleNamespace(data={"job.yaml": template})
+        if job is None:
+            batch.read_namespaced_job.side_effect = client.ApiException(status=404)
+        else:
+            batch.read_namespaced_job.return_value = job
+        with mock.patch.object(N.client, "CoreV1Api", return_value=core), \
+                mock.patch.object(N.client, "BatchV1Api", return_value=batch):
+            N.reconcile(mock.Mock(get=mock.Mock(return_value={"eks-a": object()})))
+        return core, batch
+
+    # ---- 검사 Job 생성
+
+    def test_straggler_creates_check_job_from_template(self):
+        n = node()
+        core, batch = self.run_once([n])
+        ns, body = batch.create_namespaced_job.call_args.args
+        self.assertEqual(ns, "monitoring")
+        self.assertEqual(body["metadata"]["name"], N.job_name(N.incident(n)))
+        self.assertEqual(body["metadata"]["namespace"], "monitoring")
+        self.assertEqual(body["spec"]["template"]["spec"]["nodeSelector"], {"kubernetes.io/hostname": "n1"})
+        self.assertEqual(body["metadata"]["labels"], {"app.kubernetes.io/name": "gpu-check"})
+        self.assertEqual(body["metadata"]["annotations"], {
+            K.ANN_CHECK_NODE: "n1", K.ANN_CHECK_NODE_UID: "uid-1",
+            K.ANN_FAULTY_BY: "training/rr-1", K.ANN_FAULTY_AT: "2026-12-02T01:00:00Z"})
+        core.patch_node.assert_not_called()
+
+    def test_job_name_differs_per_incident_and_fits(self):
+        long = node(name="ip-172-28-92-168.ap-northeast-2.compute.internal")
+        names = {N.job_name(N.incident(x)) for x in (
+            node(), node(at="2026-12-02T02:00:00Z"), node(uid="uid-2"), node(by="training/rr-2"), long)}
+        self.assertEqual(len(names), 4)   # 노드 이름은 격리 건에 들어가지 않는다 (UID가 구별)
+        self.assertTrue(all(len(x) <= 63 for x in names))
+
+    def test_missing_template_skips_check_and_keeps_isolation(self):
+        core, batch = self.run_once([node()], template=None)
+        batch.create_namespaced_job.assert_not_called()
+        core.patch_node.assert_not_called()
+
+    def test_template_that_is_not_a_job_is_not_created(self):
+        core, batch = self.run_once([node()], template="kind: Pod\nspec: {}\n")
+        batch.create_namespaced_job.assert_not_called()
+        core.patch_node.assert_not_called()
+
+    def test_job_created_by_another_loop_is_fine(self):
+        core, batch = mock.Mock(), mock.Mock()
+        batch.read_namespaced_job.side_effect = client.ApiException(status=404)
+        batch.create_namespaced_job.side_effect = client.ApiException(status=409)
+        core.read_namespaced_config_map.return_value = SimpleNamespace(data={"job.yaml": TEMPLATE})
+        n = node()
+        N.check("eks-a", core, batch, n, N.incident(n))   # 예외 없이 지나간다
+        core.patch_node.assert_not_called()
+
+    # ---- 결과 적용
+
+    def test_pass_releases_only_our_marks(self):
+        n = node(taints=(K.TAINT_SPARE, K.TAINT_FAULTY))
+        core, batch = self.run_once([n], job_for(n, ("Complete", None)))
+        name, body = core.patch_node.call_args.args
+        self.assertEqual(name, "n1")
+        self.assertEqual(body["metadata"]["resourceVersion"], "7")
+        self.assertEqual(body["metadata"]["annotations"], dict.fromkeys(
+            (K.ANN_FAULTY_REASON, K.ANN_FAULTY_AT, K.ANN_FAULTY_BY, K.ANN_FAULTY_CHECK, K.ANN_FAULTY_REPLACE)))
+        self.assertIsNone(body["spec"]["unschedulable"])
+        self.assertEqual([t["key"] for t in body["spec"]["taints"]], [K.TAINT_SPARE])   # 다른 taint는 남긴다
+        batch.create_namespaced_job.assert_not_called()
+
+    def test_pass_with_no_other_taint_clears_taints(self):
+        n = node()
+        core, _ = self.run_once([n], job_for(n, ("Complete", None)))
+        self.assertIsNone(core.patch_node.call_args.args[1]["spec"]["taints"])
+
+    def test_slow_marks_replace_and_keeps_isolation(self):
+        n = node()
+        core, _ = self.run_once([n], job_for(n, ("FailureTarget", "PodFailurePolicy"), ("Failed", "PodFailurePolicy")))
+        body = core.patch_node.call_args.args[1]
+        self.assertEqual(body["metadata"]["annotations"], {K.ANN_FAULTY_CHECK: "slow", K.ANN_FAULTY_REPLACE: "slow"})
+        self.assertNotIn("spec", body)
+
+    def test_error_and_deadline_keep_isolation_without_replace(self):
+        for reason in ("BackoffLimitExceeded", "DeadlineExceeded"):
+            n = node()
+            core, _ = self.run_once([n], job_for(n, ("Failed", reason)))
+            body = core.patch_node.call_args.args[1]
+            self.assertEqual(body["metadata"]["annotations"], {K.ANN_FAULTY_CHECK: "error"})
+            self.assertNotIn("spec", body)
+
+    def test_running_job_waits(self):
+        n = node()
+        core, batch = self.run_once([n], job_for(n))
+        core.patch_node.assert_not_called()
+        batch.create_namespaced_job.assert_not_called()
+
+    def test_recorded_result_is_not_checked_again(self):
+        for res in ("slow", "error"):
+            core, batch = self.run_once([node(**{K.ANN_FAULTY_CHECK: res})])
+            batch.read_namespaced_job.assert_not_called()
+            batch.create_namespaced_job.assert_not_called()
+            core.patch_node.assert_not_called()
+
+    # ---- 격리 건 대조
+
+    def test_result_of_another_incident_is_not_applied(self):
+        n = node()
+        for override in ({K.ANN_CHECK_NODE_UID: "old-uid"}, {K.ANN_FAULTY_AT: "2026-12-01T00:00:00Z"},
+                         {K.ANN_FAULTY_BY: "training/rr-0"}, {K.ANN_CHECK_NODE: "n2"}):
+            core, _ = self.run_once([n], job_for(n, ("Complete", None), **override))
+            core.patch_node.assert_not_called()
+
+    def test_node_changed_since_read_is_left_for_next_loop(self):
+        n = node()
+        core, batch = mock.Mock(), mock.Mock()
+        batch.read_namespaced_job.return_value = job_for(n, ("Complete", None))
+        for status in (409, 404):
+            core.patch_node.side_effect = client.ApiException(status=status)
+            N.check("eks-a", core, batch, n, N.incident(n))   # 예외 없이 지나간다
+
+    # ---- 원인별
+
+    def test_hardware_marks_replace_without_check(self):
+        core, batch = self.run_once([node(reason="hardware")])
+        self.assertEqual(core.patch_node.call_args.args[1]["metadata"]["annotations"], {K.ANN_FAULTY_REPLACE: "hardware"})
+        batch.read_namespaced_job.assert_not_called()
+        core, _ = self.run_once([node(reason="hardware", **{K.ANN_FAULTY_REPLACE: "hardware"})])
+        core.patch_node.assert_not_called()   # 이미 표시했으면 다시 쓰지 않는다
+
+    def test_other_reasons_are_left_alone(self):
+        for reason in ("spot", "software", "az", "unknown", None):
+            core, batch = self.run_once([node(reason=reason)])
+            core.patch_node.assert_not_called()
+            batch.read_namespaced_job.assert_not_called()
+
+    def test_nodes_not_isolated_by_relocator_are_left_alone(self):
+        nodes = [node(by=None),                 # 사람이 cordon·taint만 건 노드
+                 node(at=None),                 # 기록이 덜 된 노드
+                 node(taints=())]               # 사람이 taint를 이미 푼 노드
+        core, batch = self.run_once(nodes)
+        core.patch_node.assert_not_called()
+        batch.read_namespaced_job.assert_not_called()
+
+    # ---- 한 곳이 막혀도 나머지는 본다
+
+    def test_one_failing_node_does_not_block_the_next(self):
+        a, b = node(name="a", uid="ua", reason="hardware"), node(name="b", uid="ub", reason="hardware")
+        core, batch = mock.Mock(), mock.Mock()
+        core.list_node.return_value.items = [a, b]
+        core.patch_node.side_effect = [client.ApiException(status=500), None]
+        with mock.patch.object(N.client, "CoreV1Api", return_value=core), \
+                mock.patch.object(N.client, "BatchV1Api", return_value=batch):
+            N.reconcile(mock.Mock(get=mock.Mock(return_value={"eks-a": object()})))
+        self.assertEqual([c.args[0] for c in core.patch_node.call_args_list], ["a", "b"])
+
+    def test_unreachable_worker_does_not_block_the_next(self):
+        down, up = mock.Mock(), mock.Mock()
+        down.list_node.side_effect = OSError("timeout")
+        up.list_node.return_value.items = [node(reason="hardware")]
+        with mock.patch.object(N.client, "CoreV1Api", side_effect=[down, up]), \
+                mock.patch.object(N.client, "BatchV1Api", return_value=mock.Mock()):
+            N.reconcile(mock.Mock(get=mock.Mock(return_value={"eks-a": object(), "eks-b": object()})))
+        up.patch_node.assert_called_once()
+
+    def test_off_by_default(self):
+        self.assertFalse(N.ENABLED)
+
+
+if __name__ == "__main__":
+    unittest.main()

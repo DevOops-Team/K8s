@@ -1,0 +1,187 @@
+"""격리한 노드의 검사·복귀 (GPU-341) — relocator 루프 안에서 돈다. 새 파드가 아니다.
+
+보는 것:  워커 GPU 노드 가운데 relocator가 격리 기록(devoops/faulty-by)을 남긴 노드, 그 노드의 검사 Job 상태
+판단:     원인(devoops/faulty-reason)과 검사 Job 결과를 아래 표대로 옮길 뿐이다. 느린지 아닌지는 검사 Job이 정한다
+바꾸는 것: 워커의 검사 Job 생성 / 노드 taint·cordon 해제 / 노드 주석
+
+  원인        하는 일
+  straggler   검사 Job 생성 -> 통과: 격리 해제 / 느림: 교체 대상 표시 / 오류·시간 초과: 격리 유지
+  hardware    검사 없이 교체 대상 표시
+  그 밖       아무것도 하지 않는다 (spot은 AWS가 인스턴스를 회수한다)
+
+검사 Job 결과는 Job 상태로만 읽는다 (Pod·로그·속도 수치는 보지 않는다):
+  Complete                        통과 (종료 코드 0)
+  Failed, reason=PodFailurePolicy 느림 (종료 코드 10. 틀의 podFailurePolicy가 10을 FailJob으로 잡는다)
+  Failed, 그 밖                   오류 (DeadlineExceeded 포함)
+
+검사 Job의 틀은 모니터링 담당이 각 EKS의 ConfigMap에 둔다. relocator는 NODE_NAME만 바꿔 넣고 이름·격리 건 표시만 덮어쓴다.
+틀이 없으면 검사를 건너뛴다 (격리는 그대로).
+
+격리 건 = 노드 UID + devoops/faulty-by + devoops/faulty-at. Job 이름을 여기서 만들고 Job 주석에도 적어 두어,
+같은 노드를 다시 격리했거나 인스턴스가 바뀌었으면 예전 검사 결과를 쓰지 않는다. 노드 patch에는 읽을 때의 resourceVersion을 붙인다.
+
+상태는 노드 주석에만 둔다. 한 번 결과를 적은 격리 건은 다시 검사하지 않는다 (다시 돌릴지는 사람·알림이 정한다).
+교체 대상 표시는 주석까지다. relocator는 AWS 권한이 없어 인스턴스를 바꾸지 않는다.
+
+NODE_RETURN_ENABLED=on일 때만 돈다 (기본 off).
+"""
+import hashlib
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
+
+import yaml
+from kubernetes import client
+
+import keys as K
+import kube
+
+ENABLED = os.getenv("NODE_RETURN_ENABLED", "off").strip().lower() == "on"
+INTERVAL = int(os.getenv("NODE_RETURN_INTERVAL_SECONDS", "30"))
+CHECK_NS = os.getenv("NODE_CHECK_NAMESPACE", "monitoring")
+TEMPLATE = os.getenv("NODE_CHECK_TEMPLATE", "gpu-check-job-template")   # ConfigMap 이름
+TEMPLATE_KEY = os.getenv("NODE_CHECK_TEMPLATE_KEY", "job.yaml")
+PLACEHOLDER = "NODE_NAME"
+
+CHECKED = "straggler"    # 검사 뒤 처리하는 원인
+REPLACED = "hardware"    # 검사 없이 교체 대상
+PASS, SLOW, ERROR = "pass", "slow", "error"
+
+log = kube.logging.getLogger("relocator")
+
+
+def incident(node):
+    """격리 건: (노드 UID, 격리한 요청, 격리 시각). 우리 기록이 없으면 None"""
+    ann = node.metadata.annotations or {}
+    by, at = ann.get(K.ANN_FAULTY_BY), ann.get(K.ANN_FAULTY_AT)
+    return (node.metadata.uid, by, at) if by and at else None
+
+
+def job_name(inc):
+    return "gpu-check-" + hashlib.sha256("|".join(inc).encode()).hexdigest()[:10]
+
+
+def render(text, node, inc):
+    """틀의 NODE_NAME을 노드 이름으로 바꾸고 이름·네임스페이스·격리 건 표시를 덮어쓴다. Job이 아니면 ValueError"""
+    job = yaml.safe_load(text.replace(PLACEHOLDER, node.metadata.name))
+    if not isinstance(job, dict) or job.get("kind") != "Job" or not isinstance(job.get("spec"), dict):
+        raise ValueError("검사 Job 틀이 batch/v1 Job이 아님")
+    meta = job.setdefault("metadata", {})
+    meta["name"], meta["namespace"] = job_name(inc), CHECK_NS
+    meta.pop("generateName", None)
+    uid, by, at = inc
+    meta["annotations"] = {**(meta.get("annotations") or {}), K.ANN_CHECK_NODE: node.metadata.name,
+                           K.ANN_CHECK_NODE_UID: uid, K.ANN_FAULTY_BY: by, K.ANN_FAULTY_AT: at}
+    return job
+
+
+def same_incident(job, node, inc):
+    ann = job.metadata.annotations or {}
+    return (ann.get(K.ANN_CHECK_NODE), ann.get(K.ANN_CHECK_NODE_UID), ann.get(K.ANN_FAULTY_BY),
+            ann.get(K.ANN_FAULTY_AT)) == (node.metadata.name, *inc)
+
+
+def result(job):
+    """끝난 Job이면 pass·slow·error, 아직이면 None"""
+    for c in (job.status.conditions or []) if job.status else []:
+        if c.status != "True":
+            continue
+        if c.type == "Complete":
+            return PASS
+        if c.type == "Failed":
+            return SLOW if c.reason == "PodFailurePolicy" else ERROR
+    return None
+
+
+def patch(core, node, body):
+    """읽을 때의 resourceVersion으로만 고친다. 그 사이 노드가 바뀌었거나 사라졌으면 다음 루프에서 다시 본다"""
+    body.setdefault("metadata", {})["resourceVersion"] = node.metadata.resource_version
+    try:
+        core.patch_node(node.metadata.name, body, _request_timeout=kube.TIMEOUT)
+        return True
+    except client.ApiException as e:
+        if e.status not in (404, 409):
+            raise
+        log.info("노드 %s가 그 사이 바뀜(%s) -> 다음 루프에서 다시", node.metadata.name, e.status)
+        return False
+
+
+def release(core, node):
+    taints = [t.to_dict() for t in (node.spec.taints or []) if t.key != K.TAINT_FAULTY]
+    return patch(core, node, {
+        "metadata": {"annotations": dict.fromkeys(
+            (K.ANN_FAULTY_REASON, K.ANN_FAULTY_AT, K.ANN_FAULTY_BY, K.ANN_FAULTY_CHECK, K.ANN_FAULTY_REPLACE))},
+        "spec": {"unschedulable": None, "taints": taints or None}})
+
+
+def mark(core, node, **ann):
+    return patch(core, node, {"metadata": {"annotations": ann}})
+
+
+def check(cluster, core, batch, node, inc):
+    """straggler 격리 건 하나: 검사 Job이 없으면 만들고, 끝났으면 결과대로 한다"""
+    name = job_name(inc)
+    try:
+        job = batch.read_namespaced_job(name, CHECK_NS, _request_timeout=kube.TIMEOUT)
+    except client.ApiException as e:
+        if e.status != 404:
+            raise
+        try:
+            cm = core.read_namespaced_config_map(TEMPLATE, CHECK_NS, _request_timeout=kube.TIMEOUT)
+        except client.ApiException as e2:
+            if e2.status != 404:
+                raise
+            log.info("%s: 검사 Job 틀 %s/%s 없음 -> %s 검사 건너뜀", cluster, CHECK_NS, TEMPLATE, node.metadata.name)
+            return
+        text = (cm.data or {}).get(TEMPLATE_KEY)
+        if not text:
+            log.warning("%s: 검사 Job 틀 %s/%s에 %s 키가 없음", cluster, CHECK_NS, TEMPLATE, TEMPLATE_KEY)
+            return
+        try:
+            batch.create_namespaced_job(CHECK_NS, render(text, node, inc), _request_timeout=kube.TIMEOUT)
+        except client.ApiException as e2:
+            if e2.status != 409:   # 409 = 같은 격리 건의 Job이 방금 생김
+                raise
+        log.info("%s: %s 검사 Job %s 생성", cluster, node.metadata.name, name)
+        return
+    if not same_incident(job, node, inc):
+        log.warning("%s: 검사 Job %s가 %s의 지금 격리 건과 다름 -> 결과를 쓰지 않음", cluster, name, node.metadata.name)
+        return
+    res = result(job)
+    if res == PASS:
+        if release(core, node):
+            log.info("%s: %s 검사 통과 -> 격리 해제", cluster, node.metadata.name)
+    elif res == SLOW:
+        if mark(core, node, **{K.ANN_FAULTY_CHECK: SLOW, K.ANN_FAULTY_REPLACE: SLOW}):
+            log.info("%s: %s 검사 느림 -> 교체 대상 표시", cluster, node.metadata.name)
+    elif res == ERROR:
+        if mark(core, node, **{K.ANN_FAULTY_CHECK: ERROR}):
+            log.info("%s: %s 검사 오류 -> 격리 유지", cluster, node.metadata.name)
+
+
+def reconcile_cluster(cluster, api):
+    core, batch = client.CoreV1Api(api), client.BatchV1Api(api)
+    for node in core.list_node(label_selector=K.GPU_NODE_SELECTOR, _request_timeout=kube.TIMEOUT).items:
+        inc = incident(node)
+        if not inc or not any(t.key == K.TAINT_FAULTY for t in (node.spec.taints or [])):
+            continue   # 우리가 격리한 노드가 아니거나, 사람이 이미 풀었다
+        ann = node.metadata.annotations or {}
+        reason = ann.get(K.ANN_FAULTY_REASON)
+        try:
+            if reason == REPLACED:
+                if not ann.get(K.ANN_FAULTY_REPLACE) and mark(core, node, **{K.ANN_FAULTY_REPLACE: REPLACED}):
+                    log.info("%s: %s 원인 %s -> 검사 없이 교체 대상 표시", cluster, node.metadata.name, reason)
+            elif reason == CHECKED and not ann.get(K.ANN_FAULTY_CHECK):
+                check(cluster, core, batch, node, inc)
+        except Exception:  # noqa: BLE001  노드 하나가 막혀도 나머지는 본다
+            log.exception("%s: %s 검사·복귀 실패, 다음 루프에서 다시", cluster, node.metadata.name)
+
+
+def reconcile(workers):
+    for cluster, api in sorted(workers.get().items()):
+        try:
+            reconcile_cluster(cluster, api)
+        except Exception as e:  # noqa: BLE001  끊긴 워커가 다른 워커를 막지 않게
+            log.warning("%s: 격리 노드 조회 실패: %s", cluster, e)
