@@ -332,22 +332,24 @@ class StragglerWorkflowTests(unittest.TestCase):
 
         event = dict(EVENT, category='straggler', suggested_action='evacuate_preemptive',
                      collector_healthy=True, straggler_evidence={
-                         'duration_seconds': 600, 'cause_node': EVENT['node'],
+                         'duration_seconds': 180, 'cause_node': EVENT['node'],
                          'estimated_gain_seconds': 120,
                      })
         for case, expected in (
             ('disabled', 'straggler_auto_migration_disabled'),
             ('used', 'straggler_migration_limit'),
             ('missing_evidence', 'straggler_evidence_incomplete'),
+            ('short_duration', 'straggler_evidence_incomplete'),
             ('unreachable', 'straggler_capacity_unknown'),
             ('insufficient', 'straggler_capacity_insufficient'),
             ('available', None),
+            ('available_legacy_duration', None),
         ):
             with self.subTest(case=case):
                 store, requests = MemoryStore(), Requests()
                 store.nodes['gpu_count'] = 4
                 capacity = Mock()
-                capacity.check.return_value = case == 'available'
+                capacity.check.return_value = expected is None
                 if case == 'unreachable':
                     capacity.check.side_effect = TimeoutError()
                 if case == 'used':
@@ -355,6 +357,10 @@ class StragglerWorkflowTests(unittest.TestCase):
                 signal = dict(event)
                 if case == 'missing_evidence':
                     signal.pop('straggler_evidence')
+                elif case in ('short_duration', 'available_legacy_duration'):
+                    signal['straggler_evidence'] = dict(
+                        event['straggler_evidence'], duration_seconds=179 if case == 'short_duration' else 600,
+                    )
                 workflow = Workflow(store, requests, execute=True,
                                     straggler_capacity=None if case == 'disabled' else capacity)
                 workflow.accept(signal)

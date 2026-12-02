@@ -13,7 +13,7 @@ Deployment·ServiceAccount는 platform/recovery-controller입니다. 최신 스�
 Kafka 모드에서는 Lease 리더만 소비·복구 작업을 실행합니다.
 관찰 모드의 사건은 OBSERVED로 끝나며 실행 모드 전환 뒤 자동 재실행하지 않습니다.
 
-실행은 mode=execute, execution_enabled=true, redispatch_policy=controller-only,
+실행은 mode=execute, execution_enabled=true,
 scheduler_policy_confirmed=true를 요구합니다. job_namespace는 기본 training입니다.
 해당 namespace에 scheduling RelocationRequest CRD와 relocator를 먼저 설치해야 합니다.
 요청 생성·확인/취소 주석은 create/get/patch 권한을 사용합니다. Node 변경 권한은 relocator 담당입니다.
@@ -187,7 +187,7 @@ Like the HOLD counter, it resets on Pod restart and can first be scraped at 1.
 
 Kafka 이벤트에는 `category: straggler`, `suggested_action: evacuate_preemptive`,
 `collector_healthy: true` 및 `straggler_evidence`가 필요하다. 증거 입력 계약은
-`duration_seconds`(600 이상), `cause_node`(이벤트 node와 동일),
+`duration_seconds`(180 이상), `cause_node`(이벤트 node와 동일),
 `estimated_gain_seconds`(이전 비용을 포함한 순절감 시간, 양의 정수)다.
 이 값은 탐지·분류 쪽에서 공급해야 한다. 증거가 없거나 조회에 실패하면 HOLD로 남긴다.
 
