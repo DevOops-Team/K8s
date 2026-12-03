@@ -175,12 +175,20 @@ class Runner:
 
     def deliver(self, record, now):
         rid = record['event']['event_id']
+        if ((record['state'] in ('HOLD', 'REJECTED', 'RECOVERED') and not record.get('published'))
+                or record.get('pending_results')):
+            from recovery.job_failed import result_record
+            record = result_record(self, record, now)
+            if record is None:
+                return
         pending = copy.deepcopy(record.get('pending_results', []))
         for index in range(len(pending)):
             if pending[index].get('published'):
                 continue
             def persist(**values):
                 pending[index].update(values)
+                if 'job_failed_event_id' in record and 'job_failed_event_id' not in pending[index]:
+                    pending[index]['job_failed_event_id'] = record['job_failed_event_id']
                 self.store.save(rid, pending_results=pending)
                 return copy.deepcopy(pending[index])
             self._deliver_result(pending[index], now, persist)
@@ -217,13 +225,19 @@ class Runner:
             payload['reason_code'] = hold_reason_code(record.get('reason'))
         # fault.held is the classifier's input; recovery.held is this controller's decision.
         # Keep legacy flat result fields while adding the collector's event envelope.
+        from recovery.job_failed import is_fault
+        links = {}
+        if is_fault(record['event']):
+            links = dict(fault_event_id=rid, job_failed_event_id=record.get('job_failed_event_id'))
+        elif record['event'].get('lifecycle_type') == 'job.failed':
+            links = dict(fault_event_id=None, job_failed_event_id=rid)
         envelope = dict(payload, schema_version=1,
                         type='recovery.held' if record['state'] in ('HOLD', 'REVIEW') else 'recovery.decided',
                         occurred_at=record['result_occurred_at'], source='recovery-controller',
                         cluster=record['event'].get('cluster'), node=record['event'].get('node'),
                         payload=dict(payload, recovery_id=rid,
                                      source_event_id=rid,
-                                     dedup_key=record['event'].get('dedup_key')))
+                                     dedup_key=record['event'].get('dedup_key'), **links))
         try:
             self.producer.produce(self.topic, key=payload['job_id'], value=json.dumps(envelope),
                                   on_delivery=lambda err, msg: errors.append(err))

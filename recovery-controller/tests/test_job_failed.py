@@ -14,7 +14,22 @@ class FailedStore(MemoryStore):
         super().accept(event, digest)
         self.events[event['event_id']].setdefault('created_at', 1000)
     def records(self):
-        return list(copy.deepcopy(self.events).values())
+        return [copy.deepcopy(record) for record in self.events.values() if record['state'] != 'LINKED']
+
+    def save(self, rid, *, expected_state=None, **values):
+        if expected_state is not None:
+            assert self.events[rid]['state'] == expected_state
+        return super().save(rid, **values)
+
+    def link_job_failure(self, fault, failure):
+        current = self.events[fault['event']['event_id']]
+        if current.get('job_failed_event_id') or current.get('result_occurred_at') or current.get('published'):
+            return False
+        failed_id = failure['event']['event_id']
+        current.update(job_failed_event_id=failed_id, job_failed_received_at=failure['created_at'],
+                       job_failed_deadline=failure['job_failed_deadline'])
+        self.events[failed_id].update(state='LINKED', related_event_id=fault['event']['event_id'])
+        return True
 
 
 class JobFailedTests(unittest.TestCase):
@@ -67,12 +82,63 @@ class JobFailedTests(unittest.TestCase):
         self.assertEqual(self.tick(1200)['job_failed_deadline'], 1300)
         self.assertEqual(self.tick(1300)['state'], 'HOLD')
 
-    def test_matching_fault_before_or_after_failure_suppresses_hold(self):
-        for component in (None, 'ckpt-init'):
-            self.store.events['fault'] = dict(state='RECEIVED', event=dict(
-                event_id='fault', job_id='j1', generation=1, cluster='eks-a', component=component))
-            self.assertEqual(self.tick(1300)['state'], 'IGNORED')
-            self.store.events[self.rid]['state'] = 'RECEIVED'
+    def fault(self, at, event_id='fault', **fields):
+        event = dict(event_id=event_id, job_id='j1', generation=1, cluster='eks-a',
+                     node='worker', suggested_action='hold', classification_type='fault.detected')
+        self.workflow.accept(event)
+        self.store.events[event_id].update(created_at=at, **fields)
+        return self.store.get(event_id)
+
+    def test_failed_first_links_to_fault_without_creating_a_second_result(self):
+        self.assertEqual(self.tick(1000)['job_failed_deadline'], 1300)
+        self.fault(1030)
+        result = self.tick(1030)
+        self.assertEqual((result['state'], result['related_event_id']), ('LINKED', 'fault'))
+        fault = self.store.get('fault')
+        self.assertEqual(fault['job_failed_event_id'], self.rid)
+        self.assertEqual(fault['job_failed_deadline'], 1300)
+        accept_message(self.consumer, self.workflow, self.message)
+        self.assertEqual(len(self.store.records()), 1)
+        self.assertEqual(self.store.get(self.rid)['state'], 'LINKED')
+        self.runner.deliver(result, 1030)
+        self.runner.producer.produce.assert_not_called()
+        result = self.runner.operation(fault, 1031, False)
+        self.runner.producer.flush.return_value = 0
+        self.runner.producer.produce.side_effect = lambda *a, **kw: kw['on_delivery'](None, None)
+        self.runner.deliver(result, 1031)
+        envelope = json.loads(self.runner.producer.produce.call_args.kwargs['value'])
+        self.assertEqual(envelope['type'], 'recovery.held')
+        self.assertEqual(envelope['event_id'], 'fault:result')
+        self.assertEqual(envelope['payload']['fault_event_id'], 'fault')
+        self.assertEqual(envelope['payload']['job_failed_event_id'], self.rid)
+        self.assertEqual(envelope['payload']['recovery_id'], 'fault')
+
+    def test_fault_first_finishes_before_failed_and_publishes_both_ids(self):
+        fault = self.fault(970, state='RECOVERED', finalized=True)
+        self.runner.deliver(fault, 990)
+        self.runner.producer.produce.assert_not_called()
+        # Simulate the fault being scanned before the failure on the expiration tick.
+        self.runner.producer.flush.return_value = 0
+        self.runner.producer.produce.side_effect = lambda *a, **kw: kw['on_delivery'](None, None)
+        self.runner.deliver(fault, 1270)
+        envelope = json.loads(self.runner.producer.produce.call_args.kwargs['value'])
+        self.assertEqual(envelope['type'], 'recovery.decided')
+        self.assertEqual(envelope['payload']['fault_event_id'], 'fault')
+        self.assertEqual(envelope['payload']['job_failed_event_id'], self.rid)
+        self.assertEqual(envelope['payload']['recovery_id'], 'fault')
+        self.assertEqual(self.store.get(self.rid)['state'], 'LINKED')
+
+    def test_ambiguous_faults_do_not_claim_failure(self):
+        self.fault(1022)
+        self.fault(1051, 'another-fault')
+        self.assertEqual(self.tick(1052)['state'], 'RECEIVED')
+        self.assertEqual(self.tick(1300)['reason'], 'ambiguous_job_failure')
+        self.assertNotIn('job_failed_event_id', self.store.get('fault'))
+
+    def test_init_failure_suppresses_hold_without_pairing(self):
+        self.store.events['init'] = dict(state='RECEIVED', event=dict(
+            event_id='init', job_id='j1', generation=1, cluster='eks-a', component='ckpt-init'))
+        self.assertEqual(self.tick(1300)['state'], 'IGNORED')
 
     def test_unrelated_job_generation_cluster_do_not_suppress(self):
         for changes in (dict(job_id='j2'), dict(generation=2), dict(cluster='eks-b')):
@@ -89,10 +155,10 @@ class JobFailedTests(unittest.TestCase):
 
     def test_fencing_superseded_or_claimed_suppresses(self):
         self.store.fence = dict(generation=2)
-        self.assertEqual(self.tick(1000)['state'], 'STALE')
+        self.assertEqual(self.tick(1300)['state'], 'STALE')
         self.store.events[self.rid]['state'] = 'RECEIVED'
         self.store.fence = dict(generation=1, recovery_id='fault', recovery_from_gen=1, owner='eks-a')
-        self.assertEqual(self.tick(1000)['state'], 'IGNORED')
+        self.assertEqual(self.tick(1300)['state'], 'IGNORED')
 
     def test_failed_reads_do_not_turn_into_unclassified_hold(self):
         self.store.records = Mock(side_effect=OSError('database unreachable'))
@@ -120,6 +186,8 @@ class JobFailedTests(unittest.TestCase):
         self.assertEqual(envelope['type'], 'recovery.held')
         self.assertEqual(envelope['payload']['reason'], 'unclassified_job_failure')
         self.assertEqual(envelope['payload']['stage'], 'WAITING_FOR_FAULT')
+        self.assertIsNone(envelope['payload']['fault_event_id'])
+        self.assertEqual(envelope['payload']['job_failed_event_id'], self.rid)
         self.assertTrue(self.store.get(self.rid)['published'])
 
     def test_fault_scan_second_page_and_db_commit_order(self):
@@ -127,9 +195,10 @@ class JobFailedTests(unittest.TestCase):
         table = Mock()
         table.scan.side_effect = [dict(Items=[], LastEvaluatedKey={'pk': 'cursor'}),
                                  dict(Items=[dict(kind='event', event=dict(event_id='fault',
-                                      job_id='j1', generation=1, cluster='eks-a'), state='RECEIVED')])]
+                                      job_id='j1', generation=1, cluster='eks-a'), created_at=1020, state='RECEIVED')])]
+        self.fault(1020)
         self.store.records = lambda: Store(table, Mock()).records()
-        self.assertEqual(self.tick(1300)['state'], 'IGNORED')
+        self.assertEqual(self.tick(1300)['state'], 'LINKED')
         self.assertEqual(table.scan.call_args.kwargs,
                          dict(ConsistentRead=True, ExclusiveStartKey={'pk': 'cursor'}))
 
@@ -139,6 +208,32 @@ class JobFailedTests(unittest.TestCase):
         with self.assertRaises(OSError):
             accept_message(self.consumer, self.workflow, self.message)
         self.consumer.commit.assert_not_called()
+
+    def test_outbox_timeout_without_failure_uses_only_the_fault_id(self):
+        fault = self.fault(1000, state='REJECTED')
+        self.store.events.pop(self.rid)
+        producer = self.runner.producer
+        producer.flush.return_value = 0
+        producer.produce.side_effect = lambda *a, **kw: kw['on_delivery'](None, None)
+        self.runner.deliver(fault, 1299)
+        producer.produce.assert_not_called()
+        self.runner.deliver(fault, 1300)
+        payload = json.loads(producer.produce.call_args.kwargs['value'])['payload']
+        self.assertEqual(payload['fault_event_id'], 'fault')
+        self.assertIsNone(payload['job_failed_event_id'])
+        self.assertEqual(payload['recovery_id'], 'fault')
+
+    def test_link_transaction_updates_both_items(self):
+        from integrations.dynamodb import Store
+        table = Mock()
+        table.name = 'recovery'
+        failure = self.tick(1000)
+        fault = self.fault(1030)
+        self.assertTrue(Store(table, Mock()).link_job_failure(fault, failure))
+        writes = table.meta.client.transact_write_items.call_args.kwargs['TransactItems']
+        self.assertEqual([write['Update']['Key']['pk'] for write in writes], ['event#fault', 'event#'+self.rid])
+        self.assertIn('attribute_not_exists(job_failed_event_id)', writes[0]['Update']['ConditionExpression'])
+        self.assertEqual(writes[1]['Update']['ExpressionAttributeValues'][':receipt'], 'job_failed_receipt')
 
     def test_wait_duration_configurable(self):
         self.runner.policy['job_failed_wait_seconds'] = 60

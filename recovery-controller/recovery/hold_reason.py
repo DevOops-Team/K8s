@@ -4,6 +4,7 @@ _CODES = {
     'init configuration mismatch requires correction': 'config_mismatch',
     'init fencing registration missing; do not create it': 'registration_missing',
     'unclassified_job_failure': 'unclassified_job_failure',
+    'ambiguous_job_failure': 'ambiguous_job_failure',
     'ckpt-init requires pod_uid and jobset_uid from the producer': 'init_identity_missing',
     'init failure is not transient; verify permissions and configuration before retry': 'init_non_transient_failure',
     'init transient hint must be a boolean; inspect failure details before retry': 'init_detail_invalid',
