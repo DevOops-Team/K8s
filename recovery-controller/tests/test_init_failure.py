@@ -5,6 +5,7 @@ from decimal import Decimal
 from integrations.dynamodb import Store
 from recovery.policy import plan
 from recovery.init_failure import collect, decision
+from recovery.hold_reason import hold_reason_code
 from recovery.workflow import Workflow
 from recovery.retry_policy import Runner
 from test_fencing import RecoveryTable, FencingTable
@@ -102,22 +103,25 @@ class InitPolicyTests(unittest.TestCase):
         self.assertEqual(self.requests.calls, [])
 
     def test_exit_codes_override_generic_recommendation(self):
-        expected = {2:'HOLD', 3:'HOLD', 4:'RETRY_GROUP', 5:'NEEDS_CONFIG_FIX', 6:'NEEDS_CONFIG_FIX', 7:'RETRY_GROUP'}
+        expected = {2:'HOLD', 3:'HOLD', 4:'RETRY_GROUP', 5:'HOLD', 6:'HOLD', 7:'RETRY_GROUP'}
         for code, action in expected.items():
             with self.subTest(code=code):
                 self.assertEqual(plan(event(code, suggested_action='fence_evacuate'))['suggested_action'], action)
 
     def test_authority_and_configuration_errors_never_advance(self):
-        for code, state in [(2,'HOLD'),(3,'HOLD'),(5,'REJECTED'),(6,'REJECTED')]:
+        for code in (2, 3, 5, 6):
             result = self.process(event(code, event_id='code-'+str(code)))
-            self.assertEqual(result['state'], state)
+            self.assertEqual((result['state'], result['action']), ('HOLD', 'HOLD'))
             self.assertEqual(result['exit_code'], code)
+            if code in (5, 6):
+                self.assertEqual(hold_reason_code(result['reason']),
+                                 'config_mismatch' if code == 5 else 'registration_missing')
         self.assertEqual(self.store.fencing.item['generation'], 1)
         self.assertEqual(self.requests.calls, [])
 
-    def test_missing_registration_is_rejected_without_creating_it(self):
+    def test_missing_registration_is_held_without_creating_it(self):
         self.store.fencing.item = {}
-        self.assertEqual(self.process(event(6))['state'], 'REJECTED')
+        self.assertEqual(self.process(event(6))['state'], 'HOLD')
         self.assertEqual(self.store.fencing.calls, [])
 
     def test_connection_failure_uses_existing_generation_and_retry_budget(self):
@@ -191,9 +195,10 @@ class InitPolicyTests(unittest.TestCase):
     def test_connection_failure_limit_emits_actual_count(self):
         self.store.fencing.item['retry_count'] = 3
         result = self.process(event(4))
-        self.assertEqual(result['state'], 'REJECTED')
+        self.assertEqual((result['state'], result['action']), ('HOLD', 'HOLD'))
         self.assertEqual(result['retry_count'], 3)
         self.assertEqual(self.store.fencing.calls, [])
+        self.assertEqual(self.requests.calls, [])
 
     def test_stale_signal_never_quarantines_current_checkpoint(self):
         self.store.fencing.item['generation'] = 2
@@ -326,13 +331,15 @@ class InitPolicyTests(unittest.TestCase):
                       checkpoint=dict(generation=Decimal(1), step=Decimal(1000)))
         self.store.fencing.item['retry_count'] = 3
         result = self.flow.tick(self.store.get('e1'))
-        self.assertEqual(result['state'], 'REJECTED')
+        self.assertEqual((result['state'], result['action']), ('HOLD', 'HOLD'))
         result['generation'] = Decimal(1)
         result['retry_count'] = Decimal(2)
         producer = WarningProducer()
         Runner(self.store, self.flow, producer, 'recovery.action').deliver(result, 0)
         self.assertEqual(producer.payload['generation'], 1)
         self.assertEqual(producer.payload['exit_code'], 7)
+        self.assertEqual(producer.payload['type'], 'recovery.held')
+        self.assertEqual(producer.payload['reason_code'], 'retry_limit_reached')
         self.assertTrue(self.store.get('e1')['published'])
 
     def test_lost_claim_response_reuses_original_init_event(self):

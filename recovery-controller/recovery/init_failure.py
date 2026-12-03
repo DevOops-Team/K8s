@@ -7,8 +7,8 @@ POLICY = {
     2: ('HOLD', 'GENERATION_MISMATCH', 'init generation mismatch; do not take execution authority'),
     3: ('HOLD', 'OWNER_CONFLICT', 'init owner claim denied; do not take execution authority'),
     4: ('RETRY_GROUP', 'TRANSIENT_CONNECTION', 'init connection retries exhausted; bounded group retry'),
-    5: ('NEEDS_CONFIG_FIX', 'CONFIG_MISMATCH', 'init configuration mismatch requires correction'),
-    6: ('NEEDS_CONFIG_FIX', 'REGISTRATION_MISSING', 'init fencing registration missing; do not create it'),
+    5: ('HOLD', 'CONFIG_MISMATCH', 'init configuration mismatch requires correction'),
+    6: ('HOLD', 'REGISTRATION_MISSING', 'init fencing registration missing; do not create it'),
     7: ('RETRY_GROUP', 'CHECKPOINT_CORRUPT', 'restore previous approved checkpoint, or restart from scratch if absent/corrupt'),
 }
 

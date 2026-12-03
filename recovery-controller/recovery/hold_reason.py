@@ -1,6 +1,8 @@
 """Finite HOLD reason labels; raw errors and identifiers never become Prometheus labels."""
 _CODES = {
     'HOLD': 'classifier_hold',
+    'init configuration mismatch requires correction': 'config_mismatch',
+    'init fencing registration missing; do not create it': 'registration_missing',
     'unclassified_job_failure': 'unclassified_job_failure',
     'ckpt-init requires pod_uid and jobset_uid from the producer': 'init_identity_missing',
     'init failure is not transient; verify permissions and configuration before retry': 'init_non_transient_failure',
@@ -30,6 +32,7 @@ _CODES = {
     'original object must be a JobSet': 'original_jobset_invalid',
 }
 _PREFIXES = {
+    'automatic recovery limit reached (': 'retry_limit_reached',
     'stage deadline exceeded:': 'stage_timeout',
     'API attempt budget exhausted:': 'api_attempts_exhausted',
     'operation error:': 'operation_error',

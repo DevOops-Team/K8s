@@ -234,9 +234,6 @@ class Workflow:
                     return self.store.save(rid, state='HOLD', action='HOLD', reason='failed checkpoint does not match verified restore baseline')
                 self.store.block_checkpoint(e)
                 record = self.store.save(rid, blocked_checkpoint=failed, reason=init['reason'])
-            if e['exit_code'] not in (4, 7):
-                terminal = 'REJECTED' if action == 'NEEDS_CONFIG_FIX' else 'HOLD'
-                return self.store.save(rid, state=terminal, action=action, reason=init['reason'])
         if is_straggler(e):
             if monitoring_hold and state == 'RECEIVED':
                 return record
@@ -276,7 +273,7 @@ class Workflow:
         try:
             job = self.store.claim(e)
         except RetryLimitReached as exc:
-            return self.store.save(rid, state='REJECTED', action='NEEDS_CONFIG_FIX', reason=str(exc),
+            return self.store.save(rid, state='HOLD', action='HOLD', reason=str(exc),
                                    retry_count=self.store.fencing_record(e['job_id']).get('retry_count'))
         except RecoveryBlocked as exc:
             return self.store.save(rid, state='HOLD', action='HOLD', reason=str(exc),

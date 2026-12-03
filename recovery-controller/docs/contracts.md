@@ -182,7 +182,7 @@ Pod Running, owner 선점, RR Done, heartbeat만으로 COMPLETED로 처리하지
 
 - 일시적 DynamoDB/Kubernetes API 오류는 같은 단계에서 총 3회(최초 포함). 시도 전 기록하며, 리더 교체·응답 유실도 보수적으로 시도 1회로 계산한다. 정상 조회 반복은 재시도 횟수에 포함하지 않으며 단계 시각을 연장하지 않는다. 영구 오류는 즉시 HOLD. SDK 내부 재시도는 꺼 이중 재시도를 방지한다.
 - 단계별 대기 기본값: 소유권/세대 전환·완료 기록 300초, 옛 실행 종료 900초, 재제출 900초, 복원·실제 학습 진행 확인 1800초. 정책 예시값으로 retry_policy에서 변경 가능하며 체크포인트 문서의 확정 시간으로 간주하지 않는다. 초과 시 HOLD. HOLD는 요청 취소·이미 시작한 relocator 작업의 중단을 뜻하지 않으며 자동 새 세대 제출을 멈춘다.
-- 작업 전체 자동 복구 최대 3회. fencing retry_count를 조건부로 검사하고 세대 전환과 한 번만 증가시킨다. 4번째는 action=NEEDS_CONFIG_FIX, state=REJECTED. 3번째 복구 진행 중 재조회·재처리는 허용한다.
+- 작업 전체 자동 복구 최대 3회. fencing retry_count를 조건부로 검사하고 세대 전환과 한 번만 증가시킨다. 4번째는 `retry_limit_reached` 사유의 `HOLD`로 기록하며 신규 요청이나 세대 전환을 하지 않는다. 3번째 복구 진행 중 재조회·재처리는 허용한다.
 - Kafka 결과 outbox는 삭제하지 않는다. 전송 실패 시 5→10→20초…최대 300초 간격으로 재전송한다. 전송 시도·다음 시각은 별도 저장하며, 이미 완료된 학습 복구를 다시 수행하지 않는다. 결과 event_id는 동일하므로 수집기는 중복 제거해야 한다.
 - HOLD 알림은 구조화 로그와 recovery.action 사건으로 내보낸다. Slack 직접 전송은 없고 모니터링/수집기 알림 연결이 필요하다. Kafka 장애 중에는 사건이 쌓이므로 로그 기반 알림 경로를 따로 확보해야 한다.
 - DB 자체 장애로 시도 기록을 저장할 수 없으면 외부 복구 동작을 실행하지 않는다. DB 연결 상태 확인과 Lease/Watchdog 폴링은 상시 감시이며 3회 중단 대상이 아니다.
@@ -224,8 +224,8 @@ Pod Running, owner 선점, RR Done, heartbeat만으로 COMPLETED로 처리하지
 | 2 | GENERATION_MISMATCH | HOLD. 현재 실행 세대와 다르면 STALE. 세대/owner 선점 강행 안 함 |
 | 3 | OWNER_CONFLICT | HOLD. owner를 지우거나 덮어쓰지 않음 |
 | 4 | TRANSIENT_CONNECTION / INIT_NON_TRANSIENT_FAILURE / INIT_FAILURE_DETAIL_INVALID | transient=true 또는 힌트 미제공인 기존 생산자는 현재 JobSet 동일성 확인 후 제한된 RETRY_GROUP. 명시적 false 또는 형식 오류는 HOLD |
-| 5 | CONFIG_MISMATCH | NEEDS_CONFIG_FIX / REJECTED. 자동 재제출 안 함 |
-| 6 | REGISTRATION_MISSING | NEEDS_CONFIG_FIX / REJECTED. fencing 항목을 생성하지 않음 |
+| 5 | CONFIG_MISMATCH | HOLD. 자동 재제출 안 함 |
+| 6 | REGISTRATION_MISSING | HOLD. fencing 항목을 생성하지 않음 |
 | 7 | CHECKPOINT_CORRUPT | 손상 승인본 격리 → prev_approved 복원, 없거나 손상 시 처음부터 학습. 기존 재시도 한도 유지 |
 
 코드 4·7은 fencing의 현재 세대와 실행 클러스터, 현재 JobSet UID를 확인한다. 복구 중이면 fencing.new_jobset_uid, 정상 첫 실행이면 recovery_table의 job 메타데이터 `jobset_uid`·`placement_generation`·`cluster`를 사용한다. 증거가 없거나 일치하지 않으면 HOLD한다. 코드 4는 다른 recovery_id의 잠금을 빼앗지 않는다. 코드 7은 현재 새 JobSet UID와 복원 기준이 확인되고 단계가 NEW_RUN_SUBMITTED/RESUMING일 때에 한해 기존 잠금을 조건부 인계하고 다음 세대로 복구한다.
