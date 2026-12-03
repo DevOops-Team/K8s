@@ -447,9 +447,10 @@ Kafka의 분류기 사건과 `job.lifecycle`의 `job.failed`는 각자 기존 �
   기록하고, `job.failed`는 재수신을 식별할 영수증으로 전환한다. 영수증은
   별도의 복구 판단이나 결과를 발행하지 않는다. 실제 복구 판단, RR, 펜싱의
   `recovery_id`는 기존처럼 분류기 사건 ID를 사용한다.
-- 분류기 사건이 먼저 와도 복구 실행은 즉시 진행한다. 연결 대상이 아직 없으면
-  최종 Kafka 결과 발행만 대기 창 끝까지 미룬다. 창 안에 실패가 수신되었지만
-  아직 처리되지 않았다면 발행 전에 한 번 더 확인한다.
+- 분류기 사건이 먼저 와도 복구 실행은 즉시 진행한다. 확정된 HOLD는 즉시 Kafka에
+  발행하고, 아직 연결된 실패가 없으면 job_failed_event_id를 null로 남긴다.
+  REJECTED나 RECOVERED 결과는 연결 대상이 없으면 대기 창 끝까지 발행만 미룬다.
+  창 안에 수신된 실패는 발행 전에 한 번 더 확인한다.
 - `recovery.decided`와 `recovery.held` payload에 `fault_event_id`,
   `job_failed_event_id`, `recovery_id`를 담는다. 연결되지 않은 원본 ID는 null이다.
   이미 발행을 시도한 결과는 같은 ID로 새 payload를 만들지 않는다.

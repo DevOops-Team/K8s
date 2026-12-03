@@ -181,12 +181,6 @@ class Runner:
 
     def deliver(self, record, now):
         rid = record['event']['event_id']
-        if ((record['state'] in ('HOLD', 'REJECTED', 'RECOVERED') and not record.get('published'))
-                or record.get('pending_results')):
-            from recovery.job_failed import result_record
-            record = result_record(self, record, now)
-            if record is None:
-                return
         pending = copy.deepcopy(record.get('pending_results', []))
         for index in range(len(pending)):
             if pending[index].get('published'):
@@ -198,6 +192,12 @@ class Runner:
                 self.store.save(rid, pending_results=pending)
                 return copy.deepcopy(pending[index])
             self._deliver_result(pending[index], now, persist)
+        # HOLD is already decided: Kafka delivery must not wait for optional correlation.
+        if record['state'] in ('REJECTED', 'RECOVERED') and not record.get('published'):
+            from recovery.job_failed import result_record
+            record = result_record(self, record, now)
+            if record is None:
+                return
         self._deliver_result(record, now, lambda **values: self.store.save(rid, **values))
 
     def _deliver_result(self, record, now, persist):
