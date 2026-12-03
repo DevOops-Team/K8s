@@ -52,3 +52,13 @@
 ```
 
 배포 전에 관리 클러스터 입장 정책에서 신규 어노테이션의 작성 권한을 복구 컨트롤러로 제한하고, 워커 재지명이 중단된 뒤에만 수신부가 `WaitingForStop`에 진입하는지 확인한다. 실제 대상 워커를 모두 등록한다. 기존 relocator 조회는 새 수신부와 읽기 권한을 배포하고 전체 경로를 EKS에서 확인한 뒤 제거한다.
+
+## GPU-342 실행 중 Secret 갱신
+
+WorkerAPI는 각 요청에서 기존 token_file과 ca_file이 속한 같은 Kubernetes Secret volume의 server·CA·token을 다시 읽는다. 정적 config.json의 server는 시작 설정 호환용이며 실행 중 접속 주소의 원본은 마운트된 server 파일이다. 현재 GitOps의 /var/run/worker-stop/eks-{a,b,c}/{server,ca.crt,token} 구조를 그대로 사용하므로 manifest 변경은 필요 없다.
+
+Kubernetes AtomicWriter의 ..data 링크를 한 버전으로 고정해 읽는다. Secret volume 전체 마운트가 필요하며 subPath·서로 다른 디렉터리·일반 파일 복사 방식은 허용하지 않는다. 누락·형식 오류·CA 검증 실패·갱신 중인 파일은 이전 주소로 대체하지 않고 조회 실패로 처리한다. TLS를 비활성화하거나 redirect/proxy로 토큰을 전달하지 않는다.
+
+요청 도중 및 JobSet/Workload/Pod 전체 종료 검사 사이에 자격 증명 버전이 바뀌면 그 회차 종료 증거를 폐기한다. 다음 reconcile에서 새 버전으로 전체 검사를 다시 한다. 토큰/CA/주소를 갱신하는 작업, VSO refresh, kubelet Secret volume 반영 시간은 기존 경로를 따른다. 즉시 반영을 보장하지 않는다.
+
+새 이미지의 최초 배포는 필요하다. 배포 후 Secret 갱신에는 별도 컨트롤러 롤링이 필요 없다. config.json을 읽는 진단 명령에는 시작 때 server가 남아 있을 수 있으므로 실제 마운트 server와 구분한다. 마감·HOLD·기존 ACK·DB 권한·세대·retry_count 정책은 변경하지 않는다. 이미 Held/HOLD인 요청의 자동 해제를 추가하는 변경이 아니다. EKS 재생성 시 새 API 응답만으로 삭제된 클러스터의 EC2 실행까지 종료됐다고 확대 해석하지 않는다.

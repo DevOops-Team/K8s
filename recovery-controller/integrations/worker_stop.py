@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from http.client import HTTPSConnection, HTTPException
 import json
+import hashlib
 from pathlib import Path
 import ssl
 import time
@@ -38,23 +39,58 @@ class WorkerAPI:
     def __init__(self, workers):
         self.workers = workers
 
-    def get(self, cluster, path):
+    def _credentials(self, cluster):
         entry = self.workers[cluster]
-        url = urlsplit(entry['server'])
-        token = Path(entry['token_file']).read_text().strip()
-        if not token:
-            raise ValueError('empty worker API token')
-        tls = ssl.create_default_context(cafile=entry['ca_file'])
+        root = Path(entry['token_file']).parent
+        if Path(entry['ca_file']).parent != root:
+            raise ValueError('worker credentials must share one Secret volume')
+        # Kubernetes AtomicWriter swaps ..data atomically. Pin one generation;
+        # never read server/CA/token through three independently changing links.
+        link = root / '..data'
+        if not link.is_symlink():
+            raise ValueError('worker credentials require a projected Secret volume')
+        generation = link.resolve(strict=True)
+        if generation.parent != root.resolve(strict=True):
+            raise ValueError('invalid worker Secret generation')
+        server = (generation / 'server').read_text().strip()
+        token = (generation / Path(entry['token_file']).name).read_text().strip()
+        ca = (generation / Path(entry['ca_file']).name).read_text()
+        url = urlsplit(server)
+        if (url.scheme != 'https' or not url.hostname or url.username or url.password
+                or url.path not in ('', '/') or url.query or url.fragment):
+            raise ValueError('invalid mounted worker API endpoint')
+        # Accessing port also rejects malformed values before a token is sent.
+        url.port
+        if not token or any(ord(ch) < 32 or ord(ch) == 127 for ch in token):
+            raise ValueError('invalid worker API token')
+        version = (str(generation), hashlib.sha256(
+            json.dumps([server, token, ca]).encode()).digest())
+        if link.resolve(strict=True) != generation:
+            raise ValueError('worker credentials changed during read')
+        return url, token, ca, version
+
+    def credential_version(self, cluster):
+        return self._credentials(cluster)[3]
+
+    def get(self, cluster, path):
+        url, token, ca, version = self._credentials(cluster)
+        tls = ssl.create_default_context(cadata=ca)
+        if self.credential_version(cluster) != version:
+            raise ValueError('worker credentials changed before request')
         # A direct connection never forwards the bearer token to a redirect or proxy.
         connection = HTTPSConnection(url.hostname, url.port, context=tls, timeout=3)
         try:
             connection.request('GET', path, headers={'Authorization': 'Bearer ' + token})
             response = connection.getresponse()
+            if self.credential_version(cluster) != version:
+                raise ValueError('worker credentials changed during request')
             if response.status not in (200, 404):
                 return response.status, None
             body = response.read(MAX_RESPONSE + 1)
             if len(body) > MAX_RESPONSE:
                 raise ValueError('worker API response exceeds limit')
+            if self.credential_version(cluster) != version:
+                raise ValueError('worker credentials changed during response')
             return response.status, json.loads(body)
         finally:
             connection.close()
@@ -145,8 +181,18 @@ class WorkerStopInput:
                 previous = None
             if isinstance(previous, dict) and previous.get('clusters') == clusters:
                 return None
-        if not all(self.clock() < stop and self._gone(cluster, evidence['namespace'], evidence['jobset_name'])
-                   for cluster in clusters):
+        # Reject a proof assembled from different Secret generations, including
+        # rotation between JobSet/Workload/Pod reads or between worker checks.
+        try:
+            versions = ({cluster: self.api.credential_version(cluster) for cluster in clusters}
+                        if isinstance(self.api, WorkerAPI) else None)
+            if not all(self.clock() < stop and self._gone(cluster, evidence['namespace'], evidence['jobset_name'])
+                       for cluster in clusters):
+                return None
+            if versions is not None and any(
+                    self.api.credential_version(cluster) != versions[cluster] for cluster in clusters):
+                return None
+        except (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError):
             return None
         # Recheck durable authority after network I/O. The RR patch itself is resourceVersion guarded.
         fence = self.store.fencing_record(event['job_id'])

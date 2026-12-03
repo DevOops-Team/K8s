@@ -209,6 +209,35 @@ class JobFailedTests(unittest.TestCase):
             accept_message(self.consumer, self.workflow, self.message)
         self.consumer.commit.assert_not_called()
 
+    def test_classifier_hold_publishes_without_waiting_for_job_failed(self):
+        fault = self.fault(1000, state='HOLD', action='HOLD', reason='classifier_hold')
+        self.store.events.pop(self.rid)
+        producer = self.runner.producer
+        producer.flush.return_value = 0
+        producer.produce.side_effect = lambda *a, **kw: kw['on_delivery'](None, None)
+        self.runner.deliver(fault, 1001)
+        envelope = json.loads(producer.produce.call_args.kwargs['value'])
+        self.assertEqual(envelope['type'], 'recovery.held')
+        self.assertEqual(envelope['payload']['fault_event_id'], 'fault')
+        self.assertIsNone(envelope['payload']['job_failed_event_id'])
+        self.assertTrue(self.store.get('fault')['published'])
+
+    def test_pending_hold_publishes_while_recovered_result_waits_for_correlation(self):
+        fault = self.fault(1000, state='HOLD', action='HOLD', reason='classifier_hold')
+        self.store.events.pop(self.rid)
+        self.store.save('fault', state='RECOVERED', finalized=True, pending_results=[fault], result_sequence=1)
+        producer = self.runner.producer
+        producer.flush.return_value = 0
+        producer.produce.side_effect = lambda *a, **kw: kw['on_delivery'](None, None)
+        self.runner.deliver(self.store.get('fault'), 1001)
+        producer.produce.assert_called_once()
+        envelope = json.loads(producer.produce.call_args.kwargs['value'])
+        self.assertEqual(envelope['type'], 'recovery.held')
+        self.assertIsNone(envelope['payload']['job_failed_event_id'])
+        saved = self.store.get('fault')
+        self.assertTrue(saved['pending_results'][0]['published'])
+        self.assertFalse(saved.get('published', False))
+
     def test_outbox_timeout_without_failure_uses_only_the_fault_id(self):
         fault = self.fault(1000, state='REJECTED')
         self.store.events.pop(self.rid)

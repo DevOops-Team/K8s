@@ -7,7 +7,7 @@ from urllib.error import HTTPError
 DEFAULTS = dict(max_recovery_attempts=3, api_attempts=3, claim_timeout_seconds=300,
                 stop_timeout_seconds=900, submit_timeout_seconds=900,
                 resume_timeout_seconds=1800, kafka_backoff_seconds=5,
-                kafka_max_backoff_seconds=300, job_failed_wait_seconds=300)
+                kafka_max_backoff_seconds=300, job_failed_wait_seconds=300, init_failed_wait_seconds=300)
 
 
 class Runner:
@@ -93,6 +93,12 @@ class Runner:
         if record['event'].get('lifecycle_type') == 'job.failed':
             from recovery.job_failed import reconcile
             return reconcile(self, record, now)
+        if record['event'].get('component') == 'ckpt-init':
+            from recovery.init_wait import before_init
+            waiting = before_init(self, record, now)
+            if waiting is not None:
+                return waiting
+            record = self.store.get(rid)
         if (record.get('relocation_request') and not getattr(self.workflow, 'execute', True)
                 and (record['state'] not in TERMINAL or record['state'] == 'HOLD'
                      or (record['state'] == 'RECOVERED' and not record.get('finalized')))):
@@ -175,12 +181,6 @@ class Runner:
 
     def deliver(self, record, now):
         rid = record['event']['event_id']
-        if ((record['state'] in ('HOLD', 'REJECTED', 'RECOVERED') and not record.get('published'))
-                or record.get('pending_results')):
-            from recovery.job_failed import result_record
-            record = result_record(self, record, now)
-            if record is None:
-                return
         pending = copy.deepcopy(record.get('pending_results', []))
         for index in range(len(pending)):
             if pending[index].get('published'):
@@ -192,6 +192,12 @@ class Runner:
                 self.store.save(rid, pending_results=pending)
                 return copy.deepcopy(pending[index])
             self._deliver_result(pending[index], now, persist)
+        # HOLD is already decided: Kafka delivery must not wait for optional correlation.
+        if record['state'] in ('REJECTED', 'RECOVERED') and not record.get('published'):
+            from recovery.job_failed import result_record
+            record = result_record(self, record, now)
+            if record is None:
+                return
         self._deliver_result(record, now, lambda **values: self.store.save(rid, **values))
 
     def _deliver_result(self, record, now, persist):
