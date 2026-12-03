@@ -7,7 +7,7 @@ from urllib.error import HTTPError
 DEFAULTS = dict(max_recovery_attempts=3, api_attempts=3, claim_timeout_seconds=300,
                 stop_timeout_seconds=900, submit_timeout_seconds=900,
                 resume_timeout_seconds=1800, kafka_backoff_seconds=5,
-                kafka_max_backoff_seconds=300, job_failed_wait_seconds=300)
+                kafka_max_backoff_seconds=300, job_failed_wait_seconds=300, init_failed_wait_seconds=300)
 
 
 class Runner:
@@ -93,6 +93,12 @@ class Runner:
         if record['event'].get('lifecycle_type') == 'job.failed':
             from recovery.job_failed import reconcile
             return reconcile(self, record, now)
+        if record['event'].get('component') == 'ckpt-init':
+            from recovery.init_wait import before_init
+            waiting = before_init(self, record, now)
+            if waiting is not None:
+                return waiting
+            record = self.store.get(rid)
         if (record.get('relocation_request') and not getattr(self.workflow, 'execute', True)
                 and (record['state'] not in TERMINAL or record['state'] == 'HOLD'
                      or (record['state'] == 'RECOVERED' and not record.get('finalized')))):
