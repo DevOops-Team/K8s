@@ -81,7 +81,38 @@ class Store:
     def get(self, rid):
         return inbox_record(self.table.get_item(Key={'pk':'event#'+rid}, ConsistentRead=True)['Item'])
 
-    def save(self, rid, **values):
+    def link_job_failure(self, fault, failure):
+        fault_key, failure_key = ('event#' + r['event']['event_id'] for r in (fault, failure))
+        table = self.table.name
+        try:
+            # The DynamoDB resource client serializes native attribute values.
+            self.table.meta.client.transact_write_items(TransactItems=[
+                {'Update': dict(TableName=table, Key={'pk': fault_key},
+                    UpdateExpression='SET job_failed_event_id = :id, job_failed_received_at = :received, '
+                                     'job_failed_deadline = :deadline',
+                    ConditionExpression='attribute_exists(pk) AND attribute_not_exists(job_failed_event_id) '
+                                        'AND published = :false AND '
+                                        '(attribute_not_exists(result_occurred_at) OR attribute_type(result_occurred_at, :null))',
+                    ExpressionAttributeValues={':id': failure['event']['event_id'],
+                        ':received': failure['created_at'], ':deadline': failure['job_failed_deadline'],
+                        ':false': False, ':null': 'NULL'})},
+                {'Update': dict(TableName=table, Key={'pk': failure_key},
+                    UpdateExpression='SET kind = :receipt, #state = :linked, related_event_id = :id',
+                    ConditionExpression='kind = :event AND #state = :received',
+                    ExpressionAttributeNames={'#state': 'state'},
+                    ExpressionAttributeValues={':receipt': 'job_failed_receipt', ':linked': 'LINKED',
+                        ':id': fault['event']['event_id'], ':event': 'event', ':received': 'RECEIVED'})},
+            ])
+        except Exception as exc:
+            response = getattr(exc, 'response', {})
+            reasons = {reason.get('Code') for reason in response.get('CancellationReasons', [])}
+            if (response.get('Error', {}).get('Code') == 'TransactionCanceledException'
+                    and 'ConditionalCheckFailed' in reasons and reasons <= {'ConditionalCheckFailed', 'None', None}):
+                return False
+            raise
+        return True
+
+    def save(self, rid, *, expected_state=None, **values):
         condition = {}
         history_entry = None
         if values.get('state') == 'HOLD':
@@ -94,12 +125,14 @@ class Store:
                 values['hold_diagnostic'] = history_entry
             # Serialize the snapshot with the transition it describes.
             condition = {'ConditionExpression': 'attribute_exists(pk) AND #prior_state = :prior_state'}
+        if expected_state is not None:
+            condition = {'ConditionExpression': 'attribute_exists(pk) AND #prior_state = :prior_state'}
         values['updated_at'] = int(time.time())
         names = {'#'+str(i):k for i,k in enumerate(values)}
         vals = {':'+str(i):v for i,v in enumerate(values.values())}
         if condition:
             names['#prior_state'] = 'state'
-            vals[':prior_state'] = current['state']
+            vals[':prior_state'] = expected_state if expected_state is not None else current['state']
         updates = [f'#{i} = :{i}' for i in range(len(values))]
         history_seed = []
         if history_entry is not None:

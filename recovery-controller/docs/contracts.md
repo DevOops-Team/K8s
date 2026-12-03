@@ -432,33 +432,31 @@ fencing_progress_input.enabled 및 producer_contract_confirmed를 켜지 않는�
 배치 증거 입력도 별도로 필요하며 이 PR은 실제 EKS/Kafka 종단 간 배포 완료를 뜻하지 않는다.
 
 
-## GPU-120: 원인 미분류 job.failed 안전망
+## GPU-120: job.failed 안전망과 복구 기록 연결
 
-`job.lifecycle`의 v1 `job.failed`를 관리 감시기의 봉투 필드
-(event_id/job_id/generation/cluster)로 검증하여 inbox에 저장한 뒤 offset을 커밋한다.
-Kafka source 문자열을 인증으로 간주하지 않는다. 이 입력은 학습 성공 증거가 아니며
-세대/승인 포인터/노드/JobSet을 변경하지 않는다. 취소·정상 종료 사건은 여전히 제외한다.
+Kafka의 분류기 사건과 `job.lifecycle`의 `job.failed`는 각자 기존 스키마와
+이벤트 ID를 유지한다. 컨트롤러는 수신을 영속 저장한 뒤 오프셋을 커밋한다.
 
-- 최초 inbox 수신 created_at + retry_policy.job_failed_wait_seconds(기본 300초)를
-  job_failed_deadline에 고정한다. 사건 발생 시각이 오래됐어도 수신부터 기다린다.
-  중복 수신·재시작·폴링·설정 변경으로 이미 고정된 deadline을 연장하지 않는다.
-- 같은 job_id·generation·cluster의 다른 장애/init 사건을 inbox에서 확인하면
-  IGNORED로 닫고 related_event_id를 기록한다. fencing의 세대가 이미 증가했으면
-  STALE, 해당 세대 복구가 시작됐으면 IGNORED로 닫는다. 다른 job.failed는 증거가 아니다.
-- 상관관계 조회는 기존 foundation 규모의 ConsistentRead 전체 페이지 scan을 사용한다.
-  조회 실패는 '관련 사건 없음'으로 취급하지 않고 다음 reconcile에서 다시 확인한다.
-  규모가 커지면 job/세대 상관관계용 인덱스가 필요하다.
-- 300초 후에도 근거가 없으면 HOLD, reason=unclassified_job_failure,
-  stage/stopped_stage=WAITING_FOR_FAULT로 기록한다. 모니터링 Watchdog HOLD 중에도
-  이 읽기 전용 안전망은 동작한다. observe 모드에서는 OBSERVED만 기록한다.
-- 기존 recovery_hold_total{job_id,reason="unclassified_job_failure"} 및 구조화 로그,
-  recovery.action의 recovery.held outbox를 사용한다. 직접 Slack 전송은 추가하지 않는다.
-  Alertmanager 기존 HOLD 룰이 이 reason을 포함하는지는 모니터링 담당과 배포 시 확인한다.
-- 이미 HOLD를 남긴 뒤 뒤늦게 장애 사건이 도착해도 이 HOLD를 자동 해제하지 않는다.
-  별도 gpu.fault의 기존 복구 판단을 차단하는 job lock은 만들지 않는다.
-
-이 안전망은 실패 사건이 도착한 경우에만 동작한다. EKS 상태 전달까지 끊겨
-job.failed 자체가 오지 않는 모든 네트워크 장애를 감지한다고 가정하지 않는다.
+- `job.failed`가 먼저 도착하면 최초 수신 시각 기준 300초(기본
+  `job_failed_wait_seconds`)를 기다린다. 중복 수신이나 리더 재시작은 마감을
+  갱신하지 않는다.
+- 작업 ID·세대·클러스터가 같고, 영속 수신 시각이 대기 창 안인 분류기 후보
+  한 건만 연결한다. 노드 일치를 요구하지 않는다. 후보가 여러 건이면 임의로
+  고르지 않고 `ambiguous_job_failure`로 보류한다.
+- 연결 시 DynamoDB 트랜잭션으로 분류기 사건에 실패 ID와 최초 수신 시각·마감을
+  기록하고, `job.failed`는 재수신을 식별할 영수증으로 전환한다. 영수증은
+  별도의 복구 판단이나 결과를 발행하지 않는다. 실제 복구 판단, RR, 펜싱의
+  `recovery_id`는 기존처럼 분류기 사건 ID를 사용한다.
+- 분류기 사건이 먼저 와도 복구 실행은 즉시 진행한다. 연결 대상이 아직 없으면
+  최종 Kafka 결과 발행만 대기 창 끝까지 미룬다. 창 안에 실패가 수신되었지만
+  아직 처리되지 않았다면 발행 전에 한 번 더 확인한다.
+- `recovery.decided`와 `recovery.held` payload에 `fault_event_id`,
+  `job_failed_event_id`, `recovery_id`를 담는다. 연결되지 않은 원본 ID는 null이다.
+  이미 발행을 시도한 결과는 같은 ID로 새 payload를 만들지 않는다.
+- 창 안에 관련 사건이 없으면 `unclassified_job_failure`로 HOLD한다. 같은
+  세대의 init 실패가 이미 있으면 안전망 HOLD를 생략하고, 이전 세대는 STALE로
+  닫는다. DB 조회 실패는 관련 사건 부재로 해석하지 않는다. 이 안전망은 새
+  JobSet이나 세대를 만들지 않으며, 뒤늦은 분류 사건의 독립 실행을 막지 않는다.
 
 ## GPU-297: 다중 노드 장애 RR 멱등성
 
