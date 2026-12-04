@@ -204,6 +204,12 @@ class Workflow:
         if revised is not None:
             return revised
         init = init_decision(e)
+        # Explicit, scoped operator recheck after correcting non-transient S3/config
+        # failures. Original event/detail remain immutable. Identity checks still run.
+        if (init and record.get('hold_configuration_retry') is True
+                and init['failure_class'] == 'INIT_NON_TRANSIENT_FAILURE'):
+            init = dict(init, action='RETRY_GROUP', reason='operator verified configuration correction')
+            action = 'RETRY_GROUP'
         if init and state == 'RECEIVED':
             fence = self.store.fencing_record(e['job_id'])
             context = dict(stage='CKPT_INIT', exit_code=e['exit_code'],

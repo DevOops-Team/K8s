@@ -44,27 +44,38 @@ class Runner:
         rid = record['event']['event_id']
         try:
             progress = inspect(record)
+            if not progress:
+                from recovery.hold_recheck import inspect as recheck
+                progress = recheck(self.workflow, record, now)
         except Exception as exc:
             failures = int(record.get('hold_poll_errors', 0)) + 1
             delay = min(300, 5 * 2 ** min(failures - 1, 6))
             return self.store.save(rid, hold_poll_errors=failures, hold_poll_error=type(exc).__name__,
                                    hold_poll_next_at=now + delay)
         if not progress:
-            return record
+            legacy_stop = (record.get('stopped_stage') in ('REQUESTED', 'GENERATION_ADVANCED')
+                           and record.get('reason') == 'stage deadline exceeded: ' + str(record.get('stopped_stage')))
+            return record if legacy_stop else self.store.save(rid, hold_poll_next_at=now + 30, hold_poll_errors=0)
         pending = copy.deepcopy(record.get('pending_results', []))
         if not record.get('published'):
             snapshot = copy.deepcopy(record)
             snapshot.pop('pending_results', None)
             pending.append(snapshot)
         phase = progress['phase']
-        budget = 'OLD_RUN_STOPPED' if phase == 'OLD_RUN_STOPPED' else 'RESUME'
+        budget = ('OLD_RUN_STOPPED' if phase == 'OLD_RUN_STOPPED' else
+                  phase if phase in ('RECEIVED', 'CLAIMED') else 'RESUME')
         audit = list(record.get('hold_resume_history', []))
         audit.append(dict(recovery_id=rid, generation=progress['generation'],
                           prior_reason=record.get('reason'), observed_phase=phase,
                           observed_at=now, checked_by='recovery-controller',
-                          basis='relocator-owned fencing phase'))
-        return self.store.save(rid, state='REQUESTED', action=progress['action'],
-                               reason='continuing same recovery after relocator stop confirmation',
+                          basis=progress.get('basis', 'relocator-owned fencing phase'),
+                          approval=record.get('hold_recheck_request') if progress.get('basis', '').startswith('operator') else None))
+        resume = getattr(self.store, 'resume_hold', None)
+        save = (lambda **values: resume(record, **values)) if resume else (lambda **values: self.store.save(rid, **values))
+        return save(state=progress.get('state', 'REQUESTED'), action=progress['action'],
+                               hold_recheck_consumed=(record.get('hold_recheck_request') or {}).get('id'),
+                               hold_configuration_retry=progress.get('configuration_retry', False),
+                               reason='continuing same recovery after verified HOLD resolution',
                                stage=phase, waiting_phase=phase, stopped_stage=None,
                                budget_stage=budget, stage_started_at=now, api_attempts=0,
                                hold_resume_history=audit, hold_poll_errors=0, hold_poll_next_at=0,

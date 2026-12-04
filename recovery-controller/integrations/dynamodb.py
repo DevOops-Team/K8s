@@ -61,6 +61,34 @@ class Store:
         self.max_recovery_attempts = max_recovery_attempts
         self.table = table  # Our durable event inbox and placement/template metadata.
         self.fencing = fencing_table  # Hyunsu's table: PK job_id, sole generation/owner authority.
+    def resume_hold(self, record, **values):
+        """CAS a recheck result against the exact HOLD/approval inspected by the leader."""
+        names = {'#state': 'state', '#reason': 'reason'}
+        args = {':held': 'HOLD', ':reason': record.get('reason')}
+        condition = '#state=:held AND #reason=:reason'
+        for field in ('hold_recheck_request', 'hold_recheck_consumed'):
+            if field in record:
+                name, value = '#' + field, ':' + field
+                names[name] = field
+                args[value] = record[field]
+                condition += ' AND ' + name + '=' + value
+            else:
+                condition += ' AND attribute_not_exists(' + field + ')'
+        assignments = []
+        for index, (key, value) in enumerate(values.items()):
+            name, marker = '#v' + str(index), ':v' + str(index)
+            names[name], args[marker] = key, dynamo_value(value)
+            assignments.append(name + '=' + marker)
+        try:
+            result = self.table.update_item(Key={'pk': 'event#' + record['event']['event_id']},
+                UpdateExpression='SET ' + ', '.join(assignments), ConditionExpression=condition,
+                ExpressionAttributeNames=names, ExpressionAttributeValues=args, ReturnValues='ALL_NEW')
+        except Exception as exc:
+            if getattr(exc, 'response', {}).get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
+                return self.get(record['event']['event_id'])
+            raise
+        return inbox_record(result['Attributes'])
+
     def accept(self, event, digest):
         key = 'event#' + event['event_id']
         try:
