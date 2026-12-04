@@ -1,0 +1,114 @@
+"""Keep historical HOLD I/O behind fresh faults, active recoveries and explicit stops."""
+from recovery.evidence import whole
+from recovery.workflow import TERMINAL
+from recovery.hold_recheck import METADATA, approval
+from recovery.straggler_recheck import CAPACITY_HOLDS, fresh_source
+
+
+def retirement_reason(record, job):
+    if (record.get('state') != 'HOLD' or record.get('relocation_cancelled') is False
+            or record.get('explicit_cancel_request')):
+        return None
+    generation = record.get('generation', record['event'].get('generation'))
+    if not whole(generation):
+        return None
+    # A submission/stop barrier still needs to be projected/ACKed, even if an
+    # external observer says the JobSet finished. Do not strand the second ACK.
+    if record.get('relocation_request') and record.get('waiting_phase', record.get('budget_stage')) not in (
+            'NEW_RUN_SUBMITTED', 'RESUMING', 'RESUME'):
+        return None
+    terminal = job.get('terminal_execution') or {}
+    if (terminal.get('generation') == generation and terminal.get('jobset_uid')
+            and terminal.get('type') in ('job.completed','job.cancelled')):
+        return terminal['type']
+    if job.get('user_stop_generation') == generation and job.get('user_stop_jobset_uid'):
+        return 'user_stop_confirmed'
+    return None
+
+
+def recheckable(record, now):
+    if record.get('hold_recheck_retired'):
+        return False
+    reason = record.get('reason', '')
+    if approval(record, now) or (reason in CAPACITY_HOLDS and fresh_source(record, now)):
+        return True
+    if reason in METADATA and not record.get('relocation_request'):
+        return True
+    if record.get('relocation_request'):
+        if reason.startswith('trusted restore/training failure:'):
+            return False
+        return reason.startswith(('stage deadline exceeded:', 'API attempt budget exhausted:'))
+    return False
+
+
+def delivery_due(record, now):
+    def due(item):
+        return (item.get('state') in TERMINAL and not item.get('published')
+                and not (item.get('state') == 'RECOVERED' and not item.get('finalized'))
+                and now >= int(item.get('publish_next_at',0)))
+    return due(record) or any(due(p) for p in record.get('pending_results', []))
+
+
+class Schedule:
+    def __init__(self):
+        self.held_next, self.held_served, self.delivery_served, self.budget_served = {}, {}, {}, {}
+
+    def operations(self, records, jobs, now, execute):
+        live = {r['event']['event_id'] for r in records}
+        for cache in (self.held_next,self.held_served,self.delivery_served,self.budget_served):
+            for rid in set(cache)-live:
+                cache.pop(rid,None)
+        fast, background = [], []
+        for record in records:
+            rid, state = record['event']['event_id'], record['state']
+            request = record.get('explicit_cancel_request')
+            pending_cancel = (record.get('relocation_cancelled') is False
+                              and record.get('relocation_cancel_reason') != 'observe_mode_cancel')
+            explicit = isinstance(request,dict) and (record.get('explicit_cancel_applied') != request.get('id')
+                or (pending_cancel and now >= int(record.get('relocation_cancel_next_at',0))))
+            if explicit or (pending_cancel and now >= int(record.get('relocation_cancel_next_at',0))):
+                fast.append((0,record));continue
+            if state == 'RECEIVED':
+                fast.append((1,record));continue
+            if state not in TERMINAL or (state == 'RECOVERED' and not record.get('finalized')):
+                fast.append((2,record));continue
+            if state != 'HOLD' or not execute:
+                continue
+            if record.get('hold_recheck_retired'):
+                continue
+            job = jobs.get(record['event'].get('job_id'),{})
+            reason = retirement_reason(record,job)
+            if reason:
+                background.append((record,reason));continue
+            if (now >= max(int(record.get('hold_poll_next_at',0)),self.held_next.get(rid,0))
+                    and recheckable(record,now)):
+                background.append((record,None))
+        fast.sort(key=lambda pair:(pair[0],int(pair[1].get('created_at',0)),pair[1]['event']['event_id']))
+        background.sort(key=lambda pair:(self.held_served.get(pair[0]['event']['event_id'],-1),
+                                          0 if pair[0].get('relocation_request') else 1,
+                                          pair[0]['event']['event_id']))
+        selected = [(r,None) for _,r in fast]
+        # One background operation per pass prevents 50 old HOLDs monopolizing
+        # the serial worker. Cooldown/fairness is local, no noop DynamoDB writes.
+        for record,reason in background[:1]:
+            rid=record['event']['event_id'];self.held_served[rid]=now
+            self.held_next[rid]=now+30
+            selected.append((record,reason))
+        return selected
+
+    def deliveries(self, records, now, changed=()):
+        candidates=[r for r in records if delivery_due(r,now)]
+        candidates.sort(key=lambda r:(0 if r['event']['event_id'] in changed else 1,
+                                      self.delivery_served.get(r['event']['event_id'],-1),
+                                      r['event']['event_id']))
+        for record in candidates[:1]:
+            self.delivery_served[record['event']['event_id']]=now
+            yield record
+
+    def budgets(self, records):
+        candidates=[r for r in records if r['state']=='RECOVERED' and r.get('finalized') and not r.get('retry_budget_checked')]
+        candidates.sort(key=lambda r:(self.budget_served.get(r['event']['event_id'],0),
+                                      -int(r.get('created_at',0))))
+        for record in candidates[:1]:
+            rid=record['event']['event_id'];self.budget_served[rid]=self.budget_served.get(rid,0)+1
+            yield record

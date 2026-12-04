@@ -188,8 +188,16 @@ class RelocationClient:
         """Lost authority: relocator withdraws its new JobSet and ends Cancelled (Done/Failed too)."""
         path, existing = self._owned(event, name)
         annotations = existing.get('metadata', {}).get('annotations') or {}
-        if annotations.get(CANCEL_ANNOTATION) or existing.get('status', {}).get('phase') in ('Duplicate', 'Cancelled'):
+        current = annotations.get(CANCEL_ANNOTATION)
+        explicit = {'user_stop', 'operator_cancel'}
+        if reason == 'observe_mode_cancel':
+            raise ValueError('observe mode does not authorize cancellation')
+        if (existing.get('status', {}).get('phase') == 'Duplicate' or current in explicit
+                or (current and reason not in explicit)
+                or (existing.get('status', {}).get('phase') == 'Cancelled' and reason not in explicit)):
             return False
+        # An explicit whole-job stop may upgrade an earlier authority-only cancel.
+        # _owned validates RR identity; resourceVersion protects the PATCH.
         return self._annotate(path, existing, CANCEL_ANNOTATION, str(reason)[:256] or 'cancelled')
 
 

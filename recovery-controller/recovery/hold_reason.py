@@ -1,5 +1,6 @@
 """Finite HOLD reason labels; raw errors and identifiers never become Prometheus labels."""
 _CODES = {
+    'restart blocked by non-transient init failure': 'init_non_transient_failure',
     'HOLD': 'classifier_hold',
     'init configuration mismatch requires correction': 'config_mismatch',
     'init fencing registration missing; do not create it': 'registration_missing',

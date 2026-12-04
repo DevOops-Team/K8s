@@ -39,22 +39,27 @@ def lifecycle_failure(envelope):
     return event
 
 
-REGISTRATION_TYPES = ('job.submitted', 'job.placement')  # GPU-276: integrations/job_registration.py
+REGISTRATION_TYPES = ('job.submitted', 'job.placed', 'job.placement', 'job.completed')  # GPU-276: integrations/job_registration.py
 
 
 def accept_message(consumer, workflow, msg, registry=None):
     envelope=json.loads(msg.value())
     lifecycle = msg.topic() == JOB_LIFECYCLE_TOPIC if hasattr(msg, 'topic') else False
     if lifecycle:
+        if envelope.get('type') == 'job.cancelled' and registry is not None:
+            registry.ingest(envelope)
         if envelope.get('type') in REGISTRATION_TYPES and registry is not None:
             # Infrastructure errors (DynamoDB) propagate: the offset stays uncommitted.
             registry.ingest(envelope)
             consumer.commit(message=msg, asynchronous=False)
             return False
-        if envelope.get('type') not in ('job.init_failed', 'job.failed'):
+        if envelope.get('type') not in ('job.init_failed', 'job.failed', 'job.cancelled', 'job.stopped'):
             consumer.commit(message=msg, asynchronous=False)
             return False
-        if envelope['type'] == 'job.failed':
+        if envelope['type'] in ('job.cancelled', 'job.stopped'):
+            from recovery.cancellation import lifecycle_stop
+            event = lifecycle_stop(envelope)
+        elif envelope['type'] == 'job.failed':
             if type(envelope.get('schema_version')) is not int or envelope['schema_version'] != 1:
                 raise ValueError('job.failed requires schema_version 1')
             event = {key: envelope.get(key) for key in

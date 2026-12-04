@@ -8,6 +8,8 @@ class Store:
         self.finished = 0
         self.fence = dict(recovery_id='e', generation=2, recovery_phase='GENERATION_ADVANCED')
         self.record['generation'] = 2
+    def get(self, rid):
+        return copy.deepcopy(self.record)
     def fencing_record(self, job_id):
         return copy.deepcopy(self.fence)
     def save(self, rid, **values):
@@ -34,18 +36,18 @@ class RetryTests(unittest.TestCase):
         self.store=Store();self.flow=Workflow(self.store);self.producer=Producer()
         self.runner=Runner(self.store,self.flow,self.producer,'result')
     def step(self, now): return self.runner.operation(copy.deepcopy(self.store.record),now,False)
-    def test_observe_cancels_existing_request_without_advancing_recovery(self):
+    def test_observe_preserves_existing_request_without_cancelling(self):
         from unittest.mock import Mock
 
         self.flow.execute = False
         self.flow.retry_cancel = Mock(side_effect=lambda record, now: record)
         self.store.record['relocation_request'] = 'rr'
         result = self.step(0)
-        self.assertEqual(result['state'], 'HOLD')
-        self.assertEqual(result['relocation_cancel_reason'], 'observe_mode_cancel')
-        self.assertFalse(result['relocation_cancelled'])
+        self.assertEqual(result['state'], 'REQUESTED')
+        self.assertNotIn('relocation_cancel_reason',result)
+        self.assertNotIn('relocation_cancelled',result)
         self.assertEqual(self.flow.calls, 0)
-        self.flow.retry_cancel.assert_called_once_with(result, 0)
+        self.flow.retry_cancel.assert_not_called()
 
     def test_three_attempts_survive_runner_restart(self):
         self.flow.fail=True

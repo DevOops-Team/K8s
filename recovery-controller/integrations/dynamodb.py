@@ -111,6 +111,49 @@ class Store:
             raise
         return inbox_record(result['Attributes'])
 
+    def queue_explicit_cancel(self, record, request):
+        """Persist a stop intent on its exact existing RR; the worker owns API delivery."""
+        event = record['event']
+        try:
+            result = self.table.update_item(Key={'pk':'event#'+event['event_id']},
+                UpdateExpression='SET explicit_cancel_request=:request',
+                ConditionExpression='attribute_exists(pk) AND #event.#job=:job AND #event.#gen=:gen '
+                                    'AND relocation_request=:rr AND attribute_not_exists(explicit_cancel_request)',
+                ExpressionAttributeNames={'#event':'event','#job':'job_id','#gen':'generation'},
+                ExpressionAttributeValues={':request':dynamo_value(request),':job':event['job_id'],
+                                           ':gen':event['generation'],':rr':record['relocation_request']},
+                ReturnValues='ALL_NEW')
+        except Exception as exc:
+            if getattr(exc,'response',{}).get('Error',{}).get('Code') == 'ConditionalCheckFailedException':
+                current = self.get(event['event_id'])
+                if current.get('explicit_cancel_request'):
+                    return current
+            raise
+        return inbox_record(result['Attributes'])
+
+    def remember_user_stop(self, event):
+        """Keep a verified stopped generation from being resurrected by a late fault."""
+        self.table.update_item(Key={'pk':'job#'+event['job_id']},
+            UpdateExpression='SET user_stop_generation=:gen, user_stop_jobset_uid=:uid, user_stop_event_id=:id',
+            ConditionExpression='attribute_exists(pk) AND placement_generation=:gen AND jobset_uid=:uid',
+            ExpressionAttributeValues={':gen':event['generation'],':uid':event['jobset_uid'],':id':event['event_id']})
+
+    def record_terminal_execution(self, job_id, generation, jobset_uid, event_id, kind):
+        """Only an already registered matching execution can become terminal."""
+        try:
+            self.table.update_item(Key={'pk':'job#'+job_id},
+                UpdateExpression='SET terminal_execution=:terminal',
+                ConditionExpression='attribute_exists(pk) AND ((placement_generation=:gen AND jobset_uid=:uid) OR '
+                                    '(initial_jobset_identity.#generation=:gen AND initial_jobset_identity.jobset_uid=:uid))',
+                ExpressionAttributeNames={'#generation':'generation'},
+                ExpressionAttributeValues={':gen':generation,':uid':jobset_uid,
+                    ':terminal':dict(generation=generation,jobset_uid=jobset_uid,event_id=event_id,type=kind)})
+        except Exception as exc:
+            if getattr(exc,'response',{}).get('Error',{}).get('Code') == 'ConditionalCheckFailedException':
+                return False
+            raise
+        return True
+
     def accept(self, event, digest):
         key = 'event#' + event['event_id']
         try:
@@ -584,6 +627,22 @@ class Store:
             ExpressionAttributeValues={':event': event_id})
         return False
 
+    def register_initial_jobset(self, job_id, identity):
+        """Record the early manager UID separately from actual worker placement."""
+        try:
+            self.table.update_item(Key={'pk': 'job#' + job_id},
+                UpdateExpression='SET initial_jobset_identity = if_not_exists(initial_jobset_identity, :identity)',
+                ConditionExpression=('attribute_not_exists(initial_jobset_identity) OR '
+                                     '(initial_jobset_identity.jobset_uid = :uid AND initial_jobset_identity.#cluster = :cluster)'),
+                ExpressionAttributeNames={'#cluster': 'cluster'},
+                ExpressionAttributeValues={':identity': identity, ':uid': identity['jobset_uid'],
+                                           ':cluster': identity['cluster']})
+        except Exception as exc:
+            if not self._conditional_failed(exc):
+                raise
+            return False
+        return True
+
     def register_placement(self, job_id, generation, cluster, active_nodes, jobset_uid,
                            observed_at, event_id, recovery_id=None):
         """job.placement of a non-recovery generation: where faults are matched (context())."""
@@ -632,10 +691,14 @@ class Store:
 
     def records(self):
         # Foundation-scale scan; replace with a pending/outbox GSI for larger workloads.
+        self.job_snapshots = {}
         args = {'ConsistentRead':True}
         while True:
             response = self.table.scan(**args)
             for item in response.get('Items', []):
+                if isinstance(item.get('pk'),str) and item['pk'].startswith('job#'):
+                    self.job_snapshots[item['pk'][4:]] = {key:item[key] for key in (
+                        'terminal_execution','user_stop_generation','user_stop_jobset_uid') if key in item}
                 if item.get('kind') == 'event':
                     yield inbox_record(item)
             if not response.get('LastEvaluatedKey'):

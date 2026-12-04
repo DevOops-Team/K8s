@@ -304,3 +304,24 @@ class PlacementAgeTests(unittest.TestCase):
         for kind, received in (('progress', 990), ('placement', 1001)):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'deferred receipt'):
                 writer.write(dict(kind=kind), authenticated_producer='job-watcher', received_at=received)
+
+
+class EarlyJobsetRegistrationTests(unittest.TestCase):
+    def test_job_placed_registers_verified_manager_identity_separately(self):
+        from integrations.job_registration import JobRegistry
+        table = Mock()
+        store = Store(table, Mock())
+        registry = JobRegistry(store)
+        envelope = dict(schema_version=1, event_id='job-abc-g0001-placed',
+                        type='job.placed', source='job-watcher', job_id='abc', generation=1,
+                        cluster='eks-a', payload=dict(cluster='eks-a', jobset_name='job-abc-g0001',
+                                                      jobset_uid='manager-uid'))
+        self.assertEqual(registry.ingest(envelope), 'registered')
+        write = table.update_item.call_args.kwargs
+        self.assertEqual(write['Key'], {'pk': 'job#abc'})
+        self.assertEqual(write['ExpressionAttributeValues'][':identity']['jobset_uid'], 'manager-uid')
+        self.assertNotIn('active_nodes', write['UpdateExpression'])
+        table.reset_mock()
+        self.assertEqual(registry.ingest(dict(envelope, generation=2)), 'ignored')
+        self.assertEqual(registry.ingest(dict(envelope, cluster='eks-b')), 'rejected')
+        table.update_item.assert_not_called()

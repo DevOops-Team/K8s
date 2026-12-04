@@ -58,12 +58,36 @@ class InitClassifierWaitTests(unittest.TestCase):
         self.assertEqual(self.requests.calls[0][1], 'restartInPlace')
         self.assertEqual(self.store.fencing.item['retry_count'], 1)
 
-    def test_nontransient_fallback_holds_without_claim(self):
+    def test_nontransient_holds_immediately_and_later_classifier_cannot_claim(self):
         self.store.events['e1']['event']['detail'] = {'transient': False}
-        self.assertEqual(self.tick(1000)['state'], 'RECEIVED')
-        result = self.tick(1300)
-        self.assertEqual(result['failure_class'], 'INIT_NON_TRANSIENT_FAILURE')
+        result = self.tick(1000)
+        self.assertEqual((result['state'], result['failure_class']), ('HOLD', 'INIT_NON_TRANSIENT_FAILURE'))
+        signal = self.fault()
+        blocked = self.runner.operation(self.store.get(signal['event_id']), 1050, False)
+        self.assertEqual((blocked['state'], blocked['related_event_id']), ('HOLD', 'e1'))
         self.assertEqual(self.store.fencing.calls, [])
+        self.assertEqual(self.requests.calls, [])
+
+    def test_late_job_placed_verifies_uid_without_restarting(self):
+        self.store.events['e1']['event']['detail'] = {'transient': False}
+        self.store.nodes.pop('placement_generation')
+        signal = self.fault()
+        # Controller may scan the classifier before the earlier init report.
+        result = self.runner.operation(self.store.get(signal['event_id']), 1000, False)
+        self.assertEqual(result['state'], 'HOLD')
+        self.assertEqual(self.tick(1001)['failure_class'], 'INIT_IDENTITY_UNVERIFIED')
+        self.store.nodes['initial_jobset_identity'] = dict(generation=1, cluster='eks-a', jobset_uid='wrong')
+        self.assertEqual(self.tick(1002)['failure_class'], 'INIT_IDENTITY_UNVERIFIED')
+        self.store.nodes['initial_jobset_identity']['jobset_uid'] = 'initial-uid'
+        self.assertEqual(self.tick(1003)['failure_class'], 'INIT_NON_TRANSIENT_FAILURE')
+        self.assertEqual(self.requests.calls, [])
+
+    def test_missing_init_uid_blocks_restart_without_borrowing_registered_uid(self):
+        self.store.events['e1']['event'].update(detail={'transient': False}, jobset_uid=None)
+        self.assertEqual(self.tick(1000)['failure_class'], 'INIT_IDENTITY_MISSING')
+        signal = self.fault()
+        self.assertEqual(self.runner.operation(self.store.get(signal['event_id']), 1001, False)['state'], 'HOLD')
+        self.assertEqual(self.requests.calls, [])
 
     def test_classifier_before_or_during_wait_delegates_without_init_claim(self):
         for kind in ('fault.detected', 'fault.held', 'fault.reclassified'):

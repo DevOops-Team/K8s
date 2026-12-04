@@ -1,0 +1,147 @@
+"""Explicit stops bind to a current execution; mode and generic exits never imply stop."""
+import copy
+import json
+import unittest
+from unittest.mock import Mock
+from recovery.cancellation import lifecycle_stop, receive, apply
+from recovery.retry_policy import Runner
+from recovery.workflow import Workflow
+from test_workflow import MemoryStore, Requests, EVENT
+from test_hold_resume import Producer
+from integrations.kafka import accept_message
+
+
+def envelope(kind='job.cancelled', **payload):
+    return dict(schema_version=1,event_id='stop1',type=kind,source='job-watcher',job_id=EVENT['job_id'],
+        generation=1,cluster='eks-a',payload=dict(reason='user',requested_at='2026-12-04T01:00:00Z',jobset_uid='old-uid',**payload))
+
+
+class CancellationTests(unittest.TestCase):
+    def setUp(self):
+        self.store=MemoryStore();self.requests=Requests();self.requests.cancel=Mock(return_value=True)
+        self.flow=Workflow(self.store,self.requests,True,clock=lambda:1000)
+        self.flow.accept(EVENT);self.flow.tick(self.store.get('e1'))
+        self.store.fence.update(recovery_from_gen=1,recovery_to_gen=2,retry_count=1)
+        self.store.nodes.update(jobset_uid='old-uid',placement_generation=1,cluster='eks-a')
+        self.store.remember_user_stop=Mock(side_effect=lambda e:self.store.nodes.update(user_stop_generation=e['generation']))
+        self.store.queue_explicit_cancel=Mock(side_effect=lambda r,q:self.store.save(r['event']['event_id'],explicit_cancel_request=q))
+        self.runner=Runner(self.store,self.flow,Producer(),'recovery.action')
+    def accept(self, env=None):
+        e=lifecycle_stop(env or envelope());self.flow.accept(e);return self.store.get(e['event_id'])
+    def stop(self,env=None):return self.runner.operation(self.accept(env),1000,False)
+    def test_lifecycle_stop_links_and_delivers_user_stop(self):
+        result=self.stop();self.assertEqual(result['related_event_id'],'e1')
+        target=self.runner.operation(self.store.get('e1'),1000,False)
+        self.requests.cancel.assert_called_once_with(EVENT,'recovery-stable','user_stop')
+        self.assertEqual(target['state'],'IGNORED')
+        self.assertTrue(target['relocation_cancelled'])
+        self.assertEqual(len(self.requests.calls),1)
+        self.assertEqual(self.store.fence['generation'],2)
+    def test_kafka_intake_preserves_user_stop_identity_before_commit(self):
+        msg,consumer=Mock(),Mock();msg.topic.return_value='job.lifecycle';msg.headers.return_value=[]
+        msg.value.return_value=json.dumps(envelope()).encode()
+        self.assertFalse(accept_message(consumer,self.flow,msg))
+        self.assertEqual(self.store.get('stop1')['event']['jobset_uid'],'old-uid')
+        consumer.commit.assert_called_once()
+    def test_generic_stopped_missing_reason_is_not_a_cancel(self):
+        e=envelope('job.stopped');e['payload'].pop('reason')
+        self.assertEqual(self.stop(e)['reason'],'stop_intent_or_identity_unverified')
+        self.store.queue_explicit_cancel.assert_not_called()
+    def test_fencing_stop_does_not_cancel_recovery(self):
+        e=envelope('job.stopped');e['payload']['reason']='fencing'
+        self.stop(e);self.store.queue_explicit_cancel.assert_not_called()
+    def test_wrong_uid_generation_source_or_conflicting_identity_is_ignored(self):
+        changes=[lambda e:e['payload'].update(jobset_uid='other'),lambda e:e.update(generation=3),
+                 lambda e:e.update(source='unknown'),lambda e:e['payload'].update(job_id='other'),
+                 lambda e:e['payload'].pop('requested_at')]
+        for change in changes:
+            env=envelope();change(env);self.store.events.pop('stop1',None)
+            self.assertIn(self.stop(env)['state'],('IGNORED','STALE'))
+        self.store.queue_explicit_cancel.assert_not_called()
+    def test_new_execution_uid_and_recovery_id_match(self):
+        e=envelope();e.update(generation=2);e['payload'].update(jobset_uid='new-uid',recovery_id='e1')
+        self.store.fence.update(owner='eks-a',new_jobset_uid='new-uid')
+        self.assertEqual(self.stop(e)['related_event_id'],'e1')
+    def test_wait_for_rr_without_inventing_one(self):
+        self.store.save('e1',relocation_request=None)
+        record=self.stop();self.assertEqual(record['state'],'RECEIVED')
+        self.assertEqual(record['stop_target_recovery_id'],'e1')
+        self.assertEqual(len(self.requests.calls),1)
+        self.store.save('e1',relocation_request='recovery-stable')
+        self.assertEqual(self.runner.operation(record,1005,False)['state'],'IGNORED')
+    def test_marker_blocks_late_fault_for_stopped_generation(self):
+        self.store.fence=dict(generation=1,owner='eks-a')
+        self.stop()
+        fault=dict(EVENT,event_id='late');self.flow.accept(fault)
+        self.assertEqual(self.flow.tick(self.store.get('late'))['reason'],'user_stopped_execution')
+        self.assertEqual(len(self.requests.calls),1)
+    def test_cancel_patch_failure_is_retried_without_new_recovery(self):
+        self.stop();self.requests.cancel.side_effect=TimeoutError()
+        result=self.runner.operation(self.store.get('e1'),1000,False)
+        self.assertFalse(result['relocation_cancelled'])
+        self.assertEqual(result['relocation_cancel_next_at'],1005)
+        self.runner.operation(result,1001,False);self.requests.cancel.assert_called_once()
+        self.requests.cancel.side_effect=None
+        self.assertTrue(self.runner.operation(self.store.get('e1'),1005,False)['relocation_cancelled'])
+    def test_no_full_stop_retry_after_authority_changed(self):
+        self.stop();self.requests.cancel.side_effect=TimeoutError()
+        self.runner.operation(self.store.get('e1'),1000,False)
+        self.store.fence['recovery_id']='other'
+        self.runner.operation(self.store.get('e1'),1005,False)
+        self.requests.cancel.assert_called_once()
+    def test_explicit_stop_is_honored_in_observe_but_mode_alone_does_not_cancel(self):
+        self.flow.execute=False
+        before=self.store.get('e1')
+        self.assertEqual(self.runner.operation(before,1000,False),before)
+        self.requests.cancel.assert_not_called()
+        self.stop();self.runner.operation(self.store.get('e1'),1000,False)
+        self.requests.cancel.assert_called_once()
+    def test_legacy_observe_cancel_is_not_retried(self):
+        record=self.store.save('e1',relocation_cancelled=False,relocation_cancel_reason='observe_mode_cancel')
+        self.flow.retry_cancel(record,1000);self.requests.cancel.assert_not_called()
+    def test_user_stop_can_upgrade_authority_only_cancel(self):
+        self.stop();self.store.save('e1',relocation_cancelled=True,relocation_cancel_reason='authority lost')
+        self.runner.operation(self.store.get('e1'),1000,False)
+        self.requests.cancel.assert_called_once_with(EVENT,'recovery-stable','user_stop')
+    def test_operator_cancel_request_uses_same_delivery_without_resetting_retry(self):
+        request=dict(id='op1',reason='operator_cancel',actor='arn:operator',job_id=EVENT['job_id'],
+          recovery_id='e1',from_generation=1,to_generation=2,rr_name='recovery-stable')
+        self.store.save('e1',explicit_cancel_request=request)
+        self.runner.operation(self.store.get('e1'),1000,False)
+        self.requests.cancel.assert_called_once_with(EVENT,'recovery-stable','operator_cancel')
+    def test_cancel_audit_and_unpublished_hold_result_are_preserved(self):
+        self.stop();self.store.save('e1',state='HOLD',reason='old hold',published=False)
+        result=self.runner.operation(self.store.get('e1'),1000,False)
+        self.assertEqual(result['pending_results'][0]['reason'],'old hold')
+        self.assertEqual(result['cancel_history'][0]['reason'],'user_stop')
+        self.runner.operation(self.store.get('e1'),1001,False)
+        self.assertEqual(len(self.store.get('e1')['cancel_history']),1)
+
+class CancelTransportTests(unittest.TestCase):
+    def test_explicit_reason_upgrades_existing_generic_cancel_with_resource_version(self):
+        from integrations.relocation import RelocationClient
+        rr={'metadata':{'resourceVersion':'7','annotations':{'devoops/recovery-cancel':'authority lost'}},
+            'spec':{'requestId':EVENT['event_id'],'jobRef':f"training/job-{EVENT['job_id']}-g0001"},
+            'status':{'phase':'Executing'}}
+        calls=[]
+        def transport(method,path,document=None):
+            if method=='PATCH':calls.append(document)
+            return rr
+        RelocationClient('training',transport).cancel(EVENT,'rr','user_stop')
+        self.assertEqual(calls[0]['metadata']['resourceVersion'],'7')
+        self.assertEqual(calls[0]['metadata']['annotations']['devoops/recovery-cancel'],'user_stop')
+    def test_existing_full_stop_is_not_downgraded(self):
+        from integrations.relocation import RelocationClient
+        rr={'metadata':{'resourceVersion':'7','annotations':{'devoops/recovery-cancel':'user_stop'}},
+            'spec':{'requestId':EVENT['event_id'],'jobRef':f"training/job-{EVENT['job_id']}-g0001"}}
+        transport=Mock(return_value=rr)
+        self.assertFalse(RelocationClient('training',transport).cancel(EVENT,'rr','authority lost'))
+        self.assertEqual(transport.call_count,1)
+    def test_durable_queue_uses_rr_and_generation_cas(self):
+        from integrations.dynamodb import Store
+        table=Mock();table.update_item.return_value={'Attributes':{'event':EVENT,'state':'REQUESTED'}}
+        Store(table,Mock()).queue_explicit_cancel(dict(event=EVENT,relocation_request='rr'),dict(id='op1'))
+        args=table.update_item.call_args.kwargs
+        self.assertIn('relocation_request=:rr',args['ConditionExpression'])
+        self.assertIn('attribute_not_exists(explicit_cancel_request)',args['ConditionExpression'])
+        self.assertEqual(args['ExpressionAttributeValues'][':rr'],'rr')
