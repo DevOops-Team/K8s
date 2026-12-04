@@ -36,7 +36,7 @@ class Runner:
             record = retry(record, now)
         # Polling is read-only and continues after HOLD. Failed reads back off;
         # they neither release HOLD nor reset an execution/API retry budget.
-        if monitoring_hold or now < int(record.get('hold_poll_next_at', 0)):
+        if record.get('hold_recheck_retired') or monitoring_hold or now < int(record.get('hold_poll_next_at', 0)):
             return record
         inspect = getattr(self.workflow, 'held_relocation_progress', None)
         if inspect is None:
@@ -53,9 +53,7 @@ class Runner:
             return self.store.save(rid, hold_poll_errors=failures, hold_poll_error=type(exc).__name__,
                                    hold_poll_next_at=now + delay)
         if not progress:
-            legacy_stop = (record.get('stopped_stage') in ('REQUESTED', 'GENERATION_ADVANCED')
-                           and record.get('reason') == 'stage deadline exceeded: ' + str(record.get('stopped_stage')))
-            return record if legacy_stop else self.store.save(rid, hold_poll_next_at=now + 30, hold_poll_errors=0)
+            return record  # Scheduler owns noop cooldown; persist only errors or real transitions.
         pending = copy.deepcopy(record.get('pending_results', []))
         if not record.get('published'):
             snapshot = copy.deepcopy(record)

@@ -1,0 +1,101 @@
+"""Priority and bounded I/O with a backlog of historical HOLD records."""
+import unittest
+from unittest.mock import Mock
+from runtime.scheduling import Schedule, retirement_reason
+from integrations.dynamodb import Store
+from integrations.job_registration import JobRegistry
+from integrations.kafka import accept_message
+import json
+
+
+def record(rid,state='HOLD',**values):
+    return dict(event=dict(event_id=rid,job_id='job1',generation=1),state=state,published=True,
+                reason='registered recovery job metadata missing',**values)
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_fifty_holds_cannot_precede_new_fault_and_active_recovery(self):
+        holds=[record('h'+str(i)) for i in range(50)]
+        new=record('new','RECEIVED');active=record('active','REQUESTED',generation=2)
+        selected=Schedule().operations(holds+[active,new],{},1000,True)
+        self.assertEqual([r['event']['event_id'] for r,_ in selected[:2]],['new','active'])
+        self.assertEqual(len(selected),3)  # at most one old HOLD operation
+    def test_round_robin_and_local_cooldown_without_record_writes(self):
+        records=[record('a'),record('b')];s=Schedule()
+        self.assertEqual(s.operations(records,{},1000,True)[0][0]['event']['event_id'],'a')
+        self.assertEqual(s.operations(records,{},1005,True)[0][0]['event']['event_id'],'b')
+        self.assertEqual(s.operations(records,{},1010,True),[])
+        self.assertEqual(s.operations(records,{},1030,True)[0][0]['event']['event_id'],'a')
+        self.assertNotIn('hold_poll_next_at',records[0])
+    def test_completed_and_cancelled_holds_are_retired_only_for_matching_generation(self):
+        for kind in ('job.completed','job.cancelled'):
+            job=dict(terminal_execution=dict(generation=1,jobset_uid='uid',type=kind))
+            selected=Schedule().operations([record('h')],{'job1':job},1000,True)
+            self.assertEqual(selected[0][1],kind)
+            job['terminal_execution']['generation']=2
+            self.assertIsNone(retirement_reason(record('h'),job))
+    def test_cancellation_marker_is_confirmed_scope_not_annotation_delivery(self):
+        self.assertEqual(retirement_reason(record('h'),dict(user_stop_generation=1,user_stop_jobset_uid='old')),'user_stop_confirmed')
+        self.assertIsNone(retirement_reason(record('h',relocation_cancelled=True),{}))
+    def test_old_completion_does_not_retire_new_recovery_or_pending_ack(self):
+        job=dict(terminal_execution=dict(generation=1,jobset_uid='old',type='job.completed'))
+        self.assertIsNone(retirement_reason(record('h',generation=2,relocation_request='rr',waiting_phase='RESUMING'),job))
+        job['terminal_execution']['generation']=2
+        self.assertIsNone(retirement_reason(record('h',generation=2,relocation_request='rr',waiting_phase='OLD_RUN_STOPPED'),job))
+    def test_explicit_stop_and_cancel_delivery_precede_faults(self):
+        cancel=record('cancel',relocation_cancelled=False,relocation_cancel_reason='user_stop',relocation_cancel_next_at=0)
+        selected=Schedule().operations([record('new','RECEIVED'),cancel],{},1000,True)
+        self.assertEqual(selected[0][0]['event']['event_id'],'cancel')
+    def test_retired_hold_is_not_rechecked_but_explicit_cancel_can_still_run(self):
+        r=record('h',hold_recheck_retired=True)
+        s=Schedule();self.assertEqual(s.operations([r],{},1000,True),[])
+        r['explicit_cancel_request']={'id':'cancel'}
+        self.assertEqual(len(s.operations([r],{},1000,True)),1)
+    def test_unsupported_holds_and_terminal_history_never_enter_operation(self):
+        s=Schedule()
+        self.assertEqual(s.operations([record('unknown',reason_override='ignored')],{},1000,False),[])
+        records=[dict(record('x'),reason='configuration invalid'),record('done','RECOVERED',finalized=True)]
+        self.assertEqual(s.operations(records,{},1000,True),[])
+    def test_api_backoff_is_respected(self):
+        r=record('h',hold_poll_next_at=1300)
+        self.assertEqual(Schedule().operations([r],{},1000,True),[])
+    def test_outbox_is_preserved_and_bounded_after_urgent_work(self):
+        r=record('retired',hold_recheck_retired=True);r['published']=False
+        newer=record('new','HOLD');newer['published']=False
+        s=Schedule();self.assertEqual(list(s.deliveries([r,newer],1000,{'new'})),[newer])
+        self.assertEqual(list(s.deliveries([r,newer],1005)),[r])
+    def test_finalization_is_not_skipped(self):
+        r=record('done','RECOVERED',finalized=False)
+        self.assertEqual(Schedule().operations([r],{},1000,True)[0][0],r)
+    def test_retry_budget_history_is_bounded_and_fair(self):
+        a=record('a','RECOVERED',finalized=True);b=record('b','RECOVERED',finalized=True)
+        s=Schedule();self.assertEqual(list(s.budgets([a,b])),[a]);self.assertEqual(list(s.budgets([a,b])),[b])
+
+
+class TerminalInputTests(unittest.TestCase):
+    def envelope(self,kind='job.completed'):
+        return dict(schema_version=1,source='job-watcher',type=kind,event_id='completed',job_id='job1',generation=1,
+                    payload=dict(jobset_uid='uid',reason='user'))
+    def test_completed_intake_goes_to_registry_not_fault_recovery(self):
+        message=Mock();message.topic.return_value='job.lifecycle';message.value.return_value=json.dumps(self.envelope()).encode()
+        consumer,flow,registry=Mock(),Mock(),Mock()
+        self.assertFalse(accept_message(consumer,flow,message,registry))
+        registry.ingest.assert_called_once();flow.accept.assert_not_called();consumer.commit.assert_called_once()
+    def test_registry_verifies_source_and_uid_before_terminal_record(self):
+        store=Mock();store.record_terminal_execution.return_value=True
+        registry=JobRegistry(store)
+        self.assertEqual(registry.ingest(self.envelope()),'terminal')
+        fields=store.record_terminal_execution.call_args.kwargs
+        self.assertEqual((fields['generation'],fields['jobset_uid']),(1,'uid'))
+        bad=self.envelope();bad['source']='unknown';store.reset_mock()
+        self.assertEqual(registry.ingest(bad),'ignored');store.record_terminal_execution.assert_not_called()
+    def test_terminal_write_is_conditional_on_registered_uid_and_generation(self):
+        table=Mock();Store(table,Mock()).record_terminal_execution('job1',1,'uid','event','job.completed')
+        kwargs=table.update_item.call_args.kwargs
+        self.assertIn('placement_generation=:gen AND jobset_uid=:uid',kwargs['ConditionExpression'])
+    def test_full_scan_reuses_job_rows_without_extra_get_calls(self):
+        table=Mock();table.scan.side_effect=[dict(Items=[dict(pk='event#h',kind='event',event={'event_id':'h'},state='HOLD')],LastEvaluatedKey={'pk':'p'}),
+            dict(Items=[dict(pk='job#job1',terminal_execution=dict(generation=1,jobset_uid='uid',type='job.completed'))])]
+        store=Store(table,Mock());records=list(store.records())
+        self.assertEqual(len(records),1);self.assertIn('job1',store.job_snapshots)
+        table.get_item.assert_not_called()

@@ -72,6 +72,8 @@ def _run(config, stop, health, tracer):
     guard_lock = threading.Lock()
     consumer, producer = create_clients(config)
     runner = Runner(store, workflow, producer, config['result_topic'], config.get('retry_policy'))
+    from runtime.scheduling import Schedule
+    schedule = Schedule()
 
     def worker():
         next_budget_scan = 0
@@ -84,25 +86,44 @@ def _run(config, stop, health, tracer):
                 check_budgets = execute and now >= next_budget_scan
                 if check_budgets:
                     next_budget_scan = now + 30
-                for record in store.records():
+                records = list(store.records())
+                jobs = dict(getattr(store,'job_snapshots',{}))
+                by_id = {r['event']['event_id']:r for r in records}
+                changed = set()
+                for record, retired in schedule.operations(records,jobs,int(time.time()),execute):
                     if stop.is_set(): break
+                    rid = record['event']['event_id']
                     try:
+                        if retired:
+                            by_id[rid] = store.save(rid,hold_recheck_retired=True,
+                                hold_recheck_retired_reason=retired,hold_recheck_retired_at=int(time.time()))
+                            continue
                         if execute:
                             try:
                                 registry.reconcile(record)
-                            except Exception as exc:  # Never block this record's recovery step.
-                                print(json.dumps({'event_id': record['event']['event_id'],
-                                                  'component': 'job-registration',
-                                                  'error_type': type(exc).__name__}), flush=True)
-                            record = evidence_input.reconcile(record, int(time.time()))
-                        record = runner.operation(record, int(time.time()), monitoring_hold)
-                        runner.deliver(record, int(time.time()))
-                        if (check_budgets and record['state'] == 'RECOVERED'
-                                and record.get('finalized') and not record.get('retry_budget_checked')):
-                            store.reconcile_retry_budget(record)
+                            except Exception as exc:
+                                print(json.dumps({'event_id':rid,'component':'job-registration',
+                                                  'error_type':type(exc).__name__}),flush=True)
+                            record = evidence_input.reconcile(record,int(time.time()))
+                        result = runner.operation(record,int(time.time()),monitoring_hold)
+                        if any(result.get(k)!=record.get(k) for k in ('state','reason','result_sequence','finalized')):
+                            changed.add(rid)
+                        by_id[rid] = result
                     except Exception as exc:
-                        # Preserve current stage. Next scan retries with the same idempotency key.
-                        print(json.dumps({'event_id':record['event']['event_id'],'error_type':type(exc).__name__}),flush=True)
+                        print(json.dumps({'event_id':rid,'error_type':type(exc).__name__}),flush=True)
+                # Outbox and old retry-budget maintenance run AFTER urgent operations
+                # and are bounded too; history cannot stall the next reconciliation.
+                for record in schedule.deliveries(list(by_id.values()),int(time.time()),changed):
+                    try:
+                        runner.deliver(record,int(time.time()))
+                    except Exception as exc:
+                        print(json.dumps({'component':'outbox','error_type':type(exc).__name__}),flush=True)
+                if check_budgets:
+                    for record in schedule.budgets(list(by_id.values())):
+                        try:
+                            store.reconcile_retry_budget(record)
+                        except Exception as exc:
+                            print(json.dumps({'component':'retry-budget','error_type':type(exc).__name__}),flush=True)
                 health['worker_ok']=True
             except Exception as exc:
                 health['worker_ok']=False

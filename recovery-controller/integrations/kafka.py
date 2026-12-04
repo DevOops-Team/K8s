@@ -39,13 +39,15 @@ def lifecycle_failure(envelope):
     return event
 
 
-REGISTRATION_TYPES = ('job.submitted', 'job.placed', 'job.placement')  # GPU-276: integrations/job_registration.py
+REGISTRATION_TYPES = ('job.submitted', 'job.placed', 'job.placement', 'job.completed')  # GPU-276: integrations/job_registration.py
 
 
 def accept_message(consumer, workflow, msg, registry=None):
     envelope=json.loads(msg.value())
     lifecycle = msg.topic() == JOB_LIFECYCLE_TOPIC if hasattr(msg, 'topic') else False
     if lifecycle:
+        if envelope.get('type') == 'job.cancelled' and registry is not None:
+            registry.ingest(envelope)
         if envelope.get('type') in REGISTRATION_TYPES and registry is not None:
             # Infrastructure errors (DynamoDB) propagate: the offset stays uncommitted.
             registry.ingest(envelope)

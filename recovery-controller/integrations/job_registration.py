@@ -119,6 +119,18 @@ def actual_placement(envelope):
                 event_id=envelope['event_id'])
 
 
+def terminal_execution(envelope):
+    if envelope.get('source') != WATCHER:
+        return None
+    job_id,generation,payload = _identity(envelope)
+    uid = payload.get('jobset_uid')
+    if not isinstance(uid,str) or not uid.strip() or len(uid)>128:
+        raise ValueError('terminal execution manager JobSet UID required')
+    if envelope['type']=='job.cancelled' and payload.get('reason') not in ('user','user_stop'):
+        raise ValueError('explicit user cancellation reason required')
+    return dict(job_id=job_id,generation=generation,jobset_uid=uid,event_id=envelope['event_id'],kind=envelope['type'])
+
+
 class JobRegistry:
     def __init__(self, store, evidence_writer=None, evidence_policy=None, clock=time.time):
         from recovery.evidence import policy_config
@@ -128,7 +140,8 @@ class JobRegistry:
     def ingest(self, envelope):
         """Return what happened. Never raises for bad content (logged, then committed)."""
         kind = envelope.get('type')
-        parse = {'job.submitted': submitted_original, 'job.placement': actual_placement, 'job.placed': initial_jobset}.get(kind)
+        parse = {'job.submitted': submitted_original, 'job.placement': actual_placement, 'job.placed': initial_jobset,
+                 'job.completed':terminal_execution,'job.cancelled':terminal_execution}.get(kind)
         if parse is None:
             return 'ignored'
         try:
@@ -139,6 +152,8 @@ class JobRegistry:
         if fields is None:
             return 'ignored'
         try:
+            if kind in ('job.completed','job.cancelled'):
+                return 'terminal' if self.store.record_terminal_execution(**fields) else 'stale'
             if kind == 'job.submitted':
                 return 'registered' if self.store.register_original(**fields) else 'conflict'
             if kind == 'job.placed':

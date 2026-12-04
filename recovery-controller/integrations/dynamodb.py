@@ -138,6 +138,22 @@ class Store:
             ConditionExpression='attribute_exists(pk) AND placement_generation=:gen AND jobset_uid=:uid',
             ExpressionAttributeValues={':gen':event['generation'],':uid':event['jobset_uid'],':id':event['event_id']})
 
+    def record_terminal_execution(self, job_id, generation, jobset_uid, event_id, kind):
+        """Only an already registered matching execution can become terminal."""
+        try:
+            self.table.update_item(Key={'pk':'job#'+job_id},
+                UpdateExpression='SET terminal_execution=:terminal',
+                ConditionExpression='attribute_exists(pk) AND ((placement_generation=:gen AND jobset_uid=:uid) OR '
+                                    '(initial_jobset_identity.#generation=:gen AND initial_jobset_identity.jobset_uid=:uid))',
+                ExpressionAttributeNames={'#generation':'generation'},
+                ExpressionAttributeValues={':gen':generation,':uid':jobset_uid,
+                    ':terminal':dict(generation=generation,jobset_uid=jobset_uid,event_id=event_id,type=kind)})
+        except Exception as exc:
+            if getattr(exc,'response',{}).get('Error',{}).get('Code') == 'ConditionalCheckFailedException':
+                return False
+            raise
+        return True
+
     def accept(self, event, digest):
         key = 'event#' + event['event_id']
         try:
@@ -675,10 +691,14 @@ class Store:
 
     def records(self):
         # Foundation-scale scan; replace with a pending/outbox GSI for larger workloads.
+        self.job_snapshots = {}
         args = {'ConsistentRead':True}
         while True:
             response = self.table.scan(**args)
             for item in response.get('Items', []):
+                if isinstance(item.get('pk'),str) and item['pk'].startswith('job#'):
+                    self.job_snapshots[item['pk'][4:]] = {key:item[key] for key in (
+                        'terminal_execution','user_stop_generation','user_stop_jobset_uid') if key in item}
                 if item.get('kind') == 'event':
                     yield inbox_record(item)
             if not response.get('LastEvaluatedKey'):
