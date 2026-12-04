@@ -62,7 +62,12 @@ class Workflow:
 
     def request_cancel(self, record, reason):
         """Persist the cancel intent before the API call; a failed PATCH is retried by retry_cancel."""
-        if not record.get('relocation_request') or record.get('relocation_cancelled') is True:
+        if not record.get('relocation_request'):
+            return record
+        full_stop = {'user_stop', 'operator_cancel'}
+        current = record.get('relocation_cancel_reason')
+        if (record.get('relocation_cancelled') is True and (current == reason or current in full_stop
+                or reason not in full_stop)):
             return record
         record = self.store.save(record['event']['event_id'], relocation_cancelled=False,
                                  relocation_cancel_reason=reason)
@@ -70,6 +75,8 @@ class Workflow:
 
     def retry_cancel(self, record, now):
         """Retry a pending cancel annotation with backoff. Never releases HOLD."""
+        if record.get('relocation_cancel_reason') == 'observe_mode_cancel':
+            return record  # Obsolete mode-derived intents are not user authorization.
         if record.get('relocation_cancelled') is not False or now < int(record.get('relocation_cancel_next_at', 0)):
             return record
         rid = record['event']['event_id']
@@ -224,6 +231,10 @@ class Workflow:
             if decision.get('reason'):
                 details['reason'] = decision['reason']
             return self.store.save(rid, state='OBSERVED', action=action, **details)
+        if state == 'RECEIVED' and e.get('job_id'):
+            placement = self.store.placement(e['job_id'])
+            if placement.get('user_stop_generation') == e.get('generation'):
+                return self.store.save(rid,state='IGNORED',action='NONE',reason='user_stopped_execution')
         from recovery.reclassification import reconcile
         revised = reconcile(self.store, record, action)
         if revised is not None:

@@ -111,6 +111,33 @@ class Store:
             raise
         return inbox_record(result['Attributes'])
 
+    def queue_explicit_cancel(self, record, request):
+        """Persist a stop intent on its exact existing RR; the worker owns API delivery."""
+        event = record['event']
+        try:
+            result = self.table.update_item(Key={'pk':'event#'+event['event_id']},
+                UpdateExpression='SET explicit_cancel_request=:request',
+                ConditionExpression='attribute_exists(pk) AND #event.#job=:job AND #event.#gen=:gen '
+                                    'AND relocation_request=:rr AND attribute_not_exists(explicit_cancel_request)',
+                ExpressionAttributeNames={'#event':'event','#job':'job_id','#gen':'generation'},
+                ExpressionAttributeValues={':request':dynamo_value(request),':job':event['job_id'],
+                                           ':gen':event['generation'],':rr':record['relocation_request']},
+                ReturnValues='ALL_NEW')
+        except Exception as exc:
+            if getattr(exc,'response',{}).get('Error',{}).get('Code') == 'ConditionalCheckFailedException':
+                current = self.get(event['event_id'])
+                if current.get('explicit_cancel_request'):
+                    return current
+            raise
+        return inbox_record(result['Attributes'])
+
+    def remember_user_stop(self, event):
+        """Keep a verified stopped generation from being resurrected by a late fault."""
+        self.table.update_item(Key={'pk':'job#'+event['job_id']},
+            UpdateExpression='SET user_stop_generation=:gen, user_stop_jobset_uid=:uid, user_stop_event_id=:id',
+            ConditionExpression='attribute_exists(pk) AND placement_generation=:gen AND jobset_uid=:uid',
+            ExpressionAttributeValues={':gen':event['generation'],':uid':event['jobset_uid'],':id':event['event_id']})
+
     def accept(self, event, digest):
         key = 'event#' + event['event_id']
         try:

@@ -1,0 +1,124 @@
+"""Explicit stop intent, distinct from authority loss and observe-mode changes."""
+import copy
+from datetime import datetime
+from recovery.evidence import whole
+
+REASONS = {'user_stop', 'operator_cancel'}
+LIFECYCLE = {'job.cancelled', 'job.stopped'}
+
+
+def lifecycle_stop(envelope):
+    payload = envelope.get('payload')
+    payload = payload if isinstance(payload, dict) else {}
+    event = {key: envelope.get(key) for key in ('event_id', 'job_id', 'generation', 'cluster')}
+    conflict = False
+    for key in ('job_id', 'generation', 'cluster'):
+        if key in payload:
+            if event.get(key) is not None and event[key] != payload[key]:
+                conflict = True
+            event[key] = payload[key]
+    event.update(component='job-stop', lifecycle_type=envelope.get('type'), category='app', suggested_action='hold',
+                 lifecycle_source=envelope.get('source'), stop_reason=payload.get('reason'),
+                 jobset_uid=payload.get('jobset_uid'), recovery_id=payload.get('recovery_id'),
+                 requested_at=payload.get('requested_at'), stop_schema_valid=(
+                    type(envelope.get('schema_version')) is int and envelope['schema_version'] == 1 and not conflict))
+    return event
+
+
+def valid_user_stop(event):
+    if (not event.get('stop_schema_valid') or event.get('lifecycle_source') not in ('job-watcher', 'backend')
+            or event.get('stop_reason') not in ('user', 'user_stop') or not event.get('job_id')
+            or not whole(event.get('generation')) or event['generation'] < 1
+            or not isinstance(event.get('jobset_uid'), str) or not event['jobset_uid']):
+        return False
+    try:
+        stamp = datetime.fromisoformat(event['requested_at'].replace('Z', '+00:00'))
+        return stamp.tzinfo is not None and stamp.utcoffset() is not None
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return False
+
+
+def receive(runner, record, now):
+    store, event = runner.store, record['event']
+    rid = event['event_id']
+    if record['state'] not in ('RECEIVED', 'HOLD') or now < int(record.get('stop_input_next_at', 0)):
+        return record
+    if not valid_user_stop(event):
+        return store.save(rid,state='IGNORED',action='NONE',reason='stop_intent_or_identity_unverified')
+    try:
+        fence = store.fencing_record(event['job_id'])
+        placement = store.placement(event['job_id'])
+        active = fence.get('recovery_id')
+        if active:
+            target = store.get(active)
+            old = target['event']['generation']
+            if (target['event'].get('job_id') != event['job_id']
+                    or fence.get('generation') not in (old, old+1)
+                    or (event.get('recovery_id') and event['recovery_id'] != active)
+                    or (record.get('stop_target_recovery_id') and record['stop_target_recovery_id'] != active)):
+                return store.save(rid,state='STALE',action='NONE',reason='stop_recovery_identity_changed')
+            old_match = (event['generation'] == old and placement.get('placement_generation') == old
+                         and placement.get('jobset_uid') == event['jobset_uid']
+                         and (not event.get('cluster') or placement.get('cluster') == event['cluster']))
+            new_match = (event['generation'] == old+1 and fence.get('generation') == old+1
+                         and fence.get('new_jobset_uid') == event['jobset_uid']
+                         and event.get('recovery_id') == active
+                         and (not event.get('cluster') or not fence.get('owner') or fence['owner'] == event['cluster']))
+            if not (old_match or new_match):
+                return store.save(rid,state='STALE',action='NONE',reason='stop_execution_identity_mismatch')
+            if old_match:
+                store.remember_user_stop(event)
+            if not target.get('relocation_request'):
+                return store.save(rid,stop_target_recovery_id=active,stop_input_next_at=now+5,
+                                  reason='waiting for current recovery RR registration')
+            request = dict(id=rid,reason='user_stop',actor=event['lifecycle_source'],note='explicit user stop lifecycle',
+                           job_id=event['job_id'],recovery_id=active,from_generation=old,to_generation=old+1,
+                           rr_name=target['relocation_request'],requested_at=event['requested_at'],
+                           source_jobset_uid=event['jobset_uid'])
+            store.queue_explicit_cancel(target,request)
+            return store.save(rid,state='IGNORED',action='NONE',reason='user_stop_linked_to_recovery',related_event_id=active)
+        if (fence.get('generation') == event['generation']
+                and placement.get('placement_generation') == event['generation']
+                and placement.get('jobset_uid') == event['jobset_uid']
+                and (not event.get('cluster') or placement.get('cluster') == event['cluster'])):
+            store.remember_user_stop(event)
+            return store.save(rid,state='IGNORED',action='NONE',reason='user_stop_recorded_without_active_rr')
+        return store.save(rid,state='STALE',action='NONE',reason='stop_execution_identity_mismatch')
+    except Exception as exc:
+        failures = int(record.get('stop_input_errors', 0)) + 1
+        return store.save(rid,stop_input_errors=failures,stop_input_error=type(exc).__name__,
+                          stop_input_next_at=now+min(300,5*2**min(failures-1,6)))
+
+
+def apply(runner, record, now):
+    """Honor an explicit persisted request even in observe; never infer one from mode."""
+    request = record.get('explicit_cancel_request')
+    if request is None:
+        return None
+    if not isinstance(request, dict):
+        return runner.store.save(record['event']['event_id'],state='HOLD',action='HOLD',reason='invalid explicit cancel request')
+    event = record['event']
+    if (request.get('reason') not in REASONS or not request.get('id') or not request.get('actor')
+            or request.get('job_id') != event.get('job_id') or request.get('recovery_id') != event['event_id']
+            or request.get('from_generation') != event.get('generation')
+            or request.get('to_generation') != event['generation']+1
+            or request.get('rr_name') != record.get('relocation_request')):
+        return runner.store.save(event['event_id'],state='HOLD',action='HOLD',reason='invalid explicit cancel request')
+    fence = runner.store.fencing_record(event['job_id'])
+    if (fence.get('recovery_id') != event['event_id'] or fence.get('generation') != request['to_generation']
+            or fence.get('recovery_from_gen') != request['from_generation']
+            or fence.get('recovery_to_gen') != request['to_generation']):
+        return record if record.get('explicit_cancel_applied') == request['id'] else None
+    if record.get('explicit_cancel_applied') == request['id']:
+        return runner.workflow.retry_cancel(record,now)
+    pending = copy.deepcopy(record.get('pending_results', []))
+    if record['state'] in ('HOLD','RECOVERED','REJECTED') and not record.get('published'):
+        snapshot = copy.deepcopy(record);snapshot.pop('pending_results',None);pending.append(snapshot)
+    audit = list(record.get('cancel_history', []))
+    audit.append(dict(request_id=request['id'],reason=request['reason'],actor=request['actor'],at=now,
+                      prior_state=record['state'],prior_reason=record.get('reason')))
+    stopped = runner.store.save(event['event_id'],state='IGNORED',action='NONE',reason=request['reason'],
+        explicit_cancel_applied=request['id'],cancel_history=audit,pending_results=pending,
+        result_sequence=int(record.get('result_sequence',0))+1,published=False,publish_attempts=0,
+        publish_next_at=0,result_occurred_at=None)
+    return runner.workflow.request_cancel(stopped,request['reason'])

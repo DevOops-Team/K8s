@@ -103,6 +103,14 @@ class Runner:
     def _operation(self, record, now, monitoring_hold):
         from recovery.workflow import TERMINAL
         rid = record['event']['event_id']
+        from recovery.cancellation import LIFECYCLE, receive, apply
+        if record['event'].get('lifecycle_type') in LIFECYCLE:
+            return receive(self, record, now)
+        # Scan snapshots can be older than a just-persisted explicit stop intent.
+        record = self.store.get(rid)
+        cancelled = apply(self, record, now)
+        if cancelled is not None:
+            return cancelled
         if record['event'].get('lifecycle_type') == 'job.failed':
             from recovery.job_failed import reconcile
             return reconcile(self, record, now)
@@ -112,15 +120,9 @@ class Runner:
             if waiting is not None:
                 return waiting
             record = self.store.get(rid)
-        if (record.get('relocation_request') and not getattr(self.workflow, 'execute', True)
-                and (record['state'] not in TERMINAL or record['state'] == 'HOLD'
-                     or (record['state'] == 'RECOVERED' and not record.get('finalized')))):
-            reason = 'observe_mode_cancel'
-            if record.get('relocation_cancel_reason') != reason:
-                record = self.store.save(rid, state='HOLD', action='HOLD', reason=reason,
-                                         relocation_cancelled=False, relocation_cancel_reason=reason,
-                                         relocation_cancel_next_at=0)
-            return self.workflow.retry_cancel(record, now)
+        if (not getattr(self.workflow, 'execute', True) and
+                (record.get('relocation_request') or record['state'] in ('CLAIMED', 'FENCED', 'REQUESTED', 'SUBMITTED', 'RESUMING'))):
+            return record  # Mode changes pause autonomous recovery, never imply cancellation.
         if getattr(self.workflow, 'execute', False) and not monitoring_hold and record['state'] == 'RECEIVED':
             from recovery.straggler_recheck import reconcile as straggler_reconcile
             # Link reads never grant authority. Retry an unavailable scan with durable

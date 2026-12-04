@@ -145,10 +145,10 @@ class InboxTests(unittest.TestCase):
                 self.assertEqual(store.fencing.calls, [])
                 self.assertEqual(requests.calls, [])
 
-    def test_cancelled_and_failed_do_not_initiate_recovery(self):
+    def test_unrelated_lifecycle_does_not_initiate_recovery(self):
         import json
         from unittest.mock import Mock
-        for kind in ('job.cancelled', 'job.stopped', 'checkpoint.approved'):
+        for kind in ('job.completed', 'job.fenced', 'checkpoint.approved'):
             with self.subTest(kind=kind):
                 workflow, consumer, message = Mock(), Mock(), Mock()
                 message.topic.return_value = 'job.lifecycle'
