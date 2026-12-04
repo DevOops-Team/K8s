@@ -65,8 +65,8 @@ AUTO_UNFENCE = os.getenv("AUTO_UNFENCE_ENABLED", "true").strip().lower() not in 
 # 워커 식별값과 준비 확인에 쓰는 워커 ClusterQueue (eks_gate on-check와 같은 이름)
 UNFENCE_QUEUES = tuple(x.strip() for x in os.getenv("AUTO_UNFENCE_QUEUES", "train-cq,recovery-cq").split(",")
                        if x.strip())
-# relocator 펜싱 자동 해제 (GPU-341): on = 해제, dry-run = 판정·로그만 (기본, 시험 뒤 on), off = 보지 않음
-RELOCATOR_UNFENCE = os.getenv("AUTO_UNFENCE_RELOCATOR", "dry-run").strip().lower()
+# relocator 펜싱 자동 해제 (GPU-341): on = 해제 (기본), dry-run = 판정·로그만, off = 보지 않음
+RELOCATOR_UNFENCE = os.getenv("AUTO_UNFENCE_RELOCATOR", "on").strip().lower()
 if RELOCATOR_UNFENCE not in ("on", "dry-run", "off"):
     raise SystemExit(f"AUTO_UNFENCE_RELOCATOR={RELOCATOR_UNFENCE!r}: on·dry-run·off 중 하나")
 # 조건이 이 시간 연속 맞아야 푼다. 디스패처가 다시 시작하거나 리더가 바뀌면 처음부터 다시 센다 (기록을 남기지 않음)
