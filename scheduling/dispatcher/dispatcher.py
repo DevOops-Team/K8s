@@ -31,6 +31,7 @@
     dispatcher.nominate = 관리 쿼터를 받은 시각(다시 지명이면 앞 지명 시각)부터 지명까지. 없으면 추적만 생략 (GPU-324).
 """
 import json
+import hashlib
 import os
 import re
 import threading
@@ -49,6 +50,7 @@ import kube
 import leader
 import otlp
 import recovery_render as R
+import submission_ack
 import quota_hold
 from placement import Cluster, choose, reserve
 
@@ -65,8 +67,8 @@ AUTO_UNFENCE = os.getenv("AUTO_UNFENCE_ENABLED", "true").strip().lower() not in 
 # 워커 식별값과 준비 확인에 쓰는 워커 ClusterQueue (eks_gate on-check와 같은 이름)
 UNFENCE_QUEUES = tuple(x.strip() for x in os.getenv("AUTO_UNFENCE_QUEUES", "train-cq,recovery-cq").split(",")
                        if x.strip())
-# relocator 펜싱 자동 해제 (GPU-341): on = 해제, dry-run = 판정·로그만 (기본, 시험 뒤 on), off = 보지 않음
-RELOCATOR_UNFENCE = os.getenv("AUTO_UNFENCE_RELOCATOR", "dry-run").strip().lower()
+# relocator 펜싱 자동 해제 (GPU-341): on = 해제 (기본), dry-run = 판정·로그만, off = 보지 않음
+RELOCATOR_UNFENCE = os.getenv("AUTO_UNFENCE_RELOCATOR", "on").strip().lower()
 if RELOCATOR_UNFENCE not in ("on", "dry-run", "off"):
     raise SystemExit(f"AUTO_UNFENCE_RELOCATOR={RELOCATOR_UNFENCE!r}: on·dry-run·off 중 하나")
 # 조건이 이 시간 연속 맞아야 푼다. 디스패처가 다시 시작하거나 리더가 바뀌면 처음부터 다시 센다 (기록을 남기지 않음)
@@ -673,10 +675,42 @@ def quota_wait(wl) -> int:
     return int(kube.since(c["lastTransitionTime"])) if c.get("lastTransitionTime") else 0
 
 
+def submission_ready(mgr, wl, ann):
+    """Read the manager RR/JobSet and require the controller's identity-bound ACK.
+
+    API errors propagate: no nomination on an unavailable or incomplete read.
+    Already running/admitted Workloads are not stopped by this gate.
+    """
+    rid = ann.get(K.ANN_RECOVERY_ID)
+    if not rid:
+        return False
+    kind, name = kube.workload_owner(wl)
+    if kind != 'JobSet':
+        return False
+    ns = wl['metadata']['namespace']
+    co = kube.kueue(mgr)
+    js = co.get_namespaced_custom_object(K.JOBSET_GROUP, K.JOBSET_VERSION, ns, 'jobsets', name,
+                                        _request_timeout=kube.TIMEOUT)
+    if (js.get('metadata', {}).get('annotations') or {}).get(K.ANN_RECOVERY_ID) != rid:
+        return False
+    request_name = ann.get(K.ANN_RECOVERY_REQUEST) or ('recovery-' + hashlib.sha256(rid.encode()).hexdigest()[:40])
+    rr = co.get_namespaced_custom_object(K.RR_GROUP, K.RR_VERSION, ns, K.RR_PLURAL, request_name,
+                                        _request_timeout=kube.TIMEOUT)
+    owners = [ref for ref in wl['metadata'].get('ownerReferences', [])
+              if ref.get('kind') == 'JobSet' and ref.get('name') == name]
+    if len(owners) != 1 or not owners[0].get('uid'):
+        return False
+    return submission_ack.ready(js, rr, owner_uid=owners[0]['uid'])
+
+
 def dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations=None):
     training_reservations = training_reservations or {}
     name = wl["metadata"]["name"]
     ann = kube.owner_annotations(mgr, wl)   # 조회 실패 = 예외 -> 이 잡은 이번 루프에서 건너뜀 (exclude 없이 보내지 않게)
+    if is_recovery(wl) or ann.get(K.ANN_RECOVERY_ID):
+        if not submission_ready(mgr, wl, ann):
+            warn_unplaced(wl, sum(kube.workload_pods(wl)), 'NEW_RUN_SUBMITTED DB 기록 ACK 대기')
+            return
     if ann.get(K.ANN_MANUAL) == "true":
         return
     meta_ann = wl["metadata"].get("annotations") or {}

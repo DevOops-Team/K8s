@@ -104,3 +104,7 @@ RECOVERY_QUEUE = os.getenv("RECOVERY_QUEUE", "queue-recovery")
 PRIORITY_TRAINING = "training"
 PRIORITY_RECOVERY = "recovery"
 RECOVERY_PRIORITY_VALUE = 1000
+
+# 두 번째 ACK: 펜싱 NEW_RUN_SUBMITTED 기록 성공 후 RR에 남긴 실행 신원 JSON
+ANN_SUBMISSION_RECORDED = 'devoops/recovery-submission-recorded'
+ANN_RECOVERY_REQUEST = 'devoops/recovery-request'
