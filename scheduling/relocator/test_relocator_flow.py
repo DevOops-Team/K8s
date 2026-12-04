@@ -674,3 +674,93 @@ class ObserveCancel(unittest.TestCase):
         self.assertEqual(gone.call_count, 2)   # 옛·새 세대, 관리 클러스터만
         self.assertEqual(co.status["phase"], "Cancelled")
         x.workers.get.assert_not_called()
+
+
+class Store(FakeCO):
+    """이름별 JobSet을 들고 있다가 지우면 사라지는 가짜 API"""
+
+    def __init__(self, *jobsets, **kw):
+        super().__init__(**kw)
+        self.jobsets = {j["metadata"]["name"]: j for j in jobsets}
+
+    def get_namespaced_custom_object(self, g, v, ns, plural, name):
+        if name not in self.jobsets:
+            raise client.ApiException(status=404)
+        return copy.deepcopy(self.jobsets[name])
+
+    def delete_namespaced_custom_object(self, g, v, ns, plural, name, **kw):
+        super().delete_namespaced_custom_object(g, v, ns, plural, name, **kw)
+        self.jobsets.pop(name, None)
+
+
+def jobset(generation, recovery_id=None, job_id="abc"):
+    return {"metadata": {"name": f"job-abc-g{generation:04d}", "uid": f"uid-{generation}",
+                         "labels": {K.LABEL_JOB_ID: job_id, K.LABEL_GENERATION: str(generation)},
+                         "annotations": {K.ANN_RECOVERY_ID: recovery_id} if recovery_id else {}}}
+
+
+class ExplicitCancel(unittest.TestCase):
+    """학습 중단·운영자 취소: 어느 단계에서든 옛·새 JobSet을 모두 정리한다 (GPU-305)"""
+
+    REASONS = (K.CANCEL_USER_STOP, K.CANCEL_OPERATOR)
+
+    def run_step(self, co, reason, action="moveToSpare", spec=None, **status):
+        x = ctx(co, action=action, annotations={K.ANN_CANCEL: reason, **ACK}, spec=spec, **status)
+        with mock.patch.object(relocator, "gone_on_manager",
+                               side_effect=lambda _x, _ns, name: (name not in co.jobsets, "남아 있음")):
+            relocator.step(x, [x.rr])
+        return co
+
+    def test_every_stage_removes_what_exists(self):
+        old, new = jobset(1), jobset(2, "r1")
+        isolated = dict(acceptedAt="t", isolatedAt="t")
+        submitted = dict(isolated, **stopped(resubmittedAt="t", newJob="training/job-abc-g0002"))
+        stages = {
+            "접수 전": ([old], {}),
+            "격리 뒤": ([old], isolated),
+            "종료 확인 중": ([old], dict(isolated, phase="WaitingForStop")),
+            "Held": ([], dict(isolated, phase="Held")),
+            "재제출 전": ([], dict(isolated, **stopped())),
+            "만들고 기록 전에 죽음": ([new], dict(isolated, **stopped())),
+            "재제출 뒤": ([new], submitted),
+            "Done": ([new], dict(submitted, phase="Done")),
+            "Failed": ([old, new], dict(submitted, phase="Failed")),
+        }
+        for reason in self.REASONS:
+            for stage, (existing, status) in stages.items():
+                with self.subTest(reason=reason, stage=stage):
+                    co = self.run_step(Store(*existing), reason, **status)
+                    self.assertEqual([d[2] for d in co.deleted], [j["metadata"]["uid"] for j in existing])
+                    self.assertEqual((co.status["phase"], co.created), ("Cancelled", []))
+
+    def test_all_nodes_or_cluster_down(self):
+        """여러 노드·클러스터 전체 장애 요청도 같다. 격리나 워커 조회 없이 관리 클러스터에서만 정리"""
+        cases = (("moveToSpare", {"excludeNodes": ["gpu-node-1", "gpu-node-2", "gpu-node-3", "gpu-node-4"]}),
+                 ("evacuateCluster", {"excludeNodes": [], "excludeClusters": ["worker1"]}))
+        for action, spec in cases:
+            with self.subTest(action=action):
+                co = self.run_step(Store(jobset(1)), K.CANCEL_USER_STOP, action=action, spec=spec)
+                self.assertEqual((co.status["phase"], co.cluster_patches), ("Cancelled", []))
+
+    def test_lost_authority_keeps_old_generation(self):
+        co = self.run_step(Store(jobset(1), jobset(2, "r1")), "recovery authority changed", **stopped())
+        self.assertEqual([d[2] for d in co.deleted], ["uid-2"])
+        self.assertEqual(co.status["phase"], "Cancelled")
+
+    @mock.patch.object(relocator.time, "sleep")
+    def test_delete_failure_then_next_leader_finishes(self, _sleep):
+        co = Store(jobset(1), jobset(2, "r1"), delete_error=client.ApiException(status=500))
+        self.run_step(co, K.CANCEL_USER_STOP, **stopped())
+        self.assertNotEqual(co.status.get("phase"), "Cancelled")
+        self.assertEqual(len(co.jobsets), 2)
+        co.delete_error = None
+        self.run_step(co, K.CANCEL_USER_STOP, **co.status)   # 새 Ctx = 재시작·리더 교체
+        self.assertEqual((co.status["phase"], co.jobsets), ("Cancelled", {}))
+
+    def test_never_deletes_jobset_of_others(self):
+        for foreign in (jobset(1, job_id="other"), jobset(2, "other-recovery")):
+            with self.subTest(name=foreign["metadata"]["name"]):
+                co = self.run_step(Store(foreign), K.CANCEL_OPERATOR, **stopped())
+                self.assertEqual(co.deleted, [])
+                self.assertNotEqual(co.status.get("phase"), "Cancelled")
+                self.assertIn("소유권", co.status["message"])

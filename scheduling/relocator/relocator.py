@@ -30,6 +30,7 @@ relocator는 Workload·워커 Pod를 보고 대상을 정하지 않는다. 받�
                  -> status.recoveryProgress(NEW_RUN_SUBMITTED + 관리 클러스터 새 JobSet 이름·UID)
   복구 컨트롤러  펜싱 표에 NEW_RUN_SUBMITTED·new_jobset_name/uid 조건부 기록. RESUMING·COMPLETED도 컨트롤러 몫
   권한을 잃었거나 이미 끝난 복구면 컨트롤러가 devoops/recovery-cancel을 붙인다 -> 실행기가 만든 JobSet을 철회하고 Cancelled
+  값이 user_stop(학습 중단)·operator_cancel(운영자 취소)이면 옛·새 JobSet을 모두 정리하고 Cancelled (GPU-305)
 
 단계마다 요청 status에 시각을 남기고, 다음 루프에서 비어 있는 단계부터 이어서 한다.
 JobSet 생성도 같은 이름으로 다시 해도 결과가 같아서(409 -> 같은 복구 확인), 실행기가 중간에 죽었다 살아나도 두 번 하지 않는다.
@@ -732,8 +733,8 @@ def withdraw(x: Ctx, ns, name, uid):
     return False
 
 
-def cancel_for_observe(x: Ctx):
-    """옛·새 세대 JobSet을 철회하고 관리 클러스터에서 사라질 때까지 기다린 뒤 Cancelled.
+def cancel_all_generations(x: Ctx, label):
+    """명시적 취소: 옛·새 세대 JobSet을 철회하고 관리 클러스터에서 사라질 때까지 기다린 뒤 Cancelled.
     워커 사본은 MultiKueue가 지우고, 워커 쪽 종료 확인은 복구 컨트롤러 몫이다 (relocator는 워커를 조회하지 않음, GPU-303)"""
     ns, old_name = x.job()
     new_name = R.jobset_name(x.job_id(), x.to_gen())
@@ -751,23 +752,25 @@ def cancel_for_observe(x: Ctx):
         if name == new_name:
             owned = owned and (meta.get("annotations") or {}).get(K.ANN_RECOVERY_ID) == x.spec["requestId"]
         if not owned or not withdraw(x, ns, name, meta["uid"]):
-            x.save(message=f"Observe 취소: {ns}/{name} 소유권 또는 삭제 확인 대기")
+            x.save(message=f"{label}: {ns}/{name} 소유권 또는 삭제 확인 대기")
             return
     for name in (old_name, new_name):
         gone, why = gone_on_manager(x, ns, name)
         if not gone:
-            x.save(message=f"Observe 취소: {name} 종료 확인 대기 ({why})")
+            x.save(message=f"{label}: {name} 종료 확인 대기 ({why})")
             return
     x.save(phase="Cancelled", cancelledAt=kube.now_rfc3339(),
-           message="Observe 전환: 옛·새 JobSet 철회, 관리 클러스터에서 사라짐 확인 (워커 쪽 확인은 복구 컨트롤러)")
+           message=f"{label}: 옛·새 JobSet 철회, 관리 클러스터에서 사라짐 확인 (워커 쪽 확인은 복구 컨트롤러)")
+    log.warning("%s: 취소 (%s), 옛·새 JobSet 정리", x.name, x.ann(K.ANN_CANCEL))
 
 
 def cancel(x: Ctx):
-    """복구 컨트롤러의 취소 신호: 이 요청이 만든 새 세대 JobSet을 철회하고 Cancelled.
+    """복구 컨트롤러의 취소 신호. 명시적 취소(K.CANCEL_ALL_GENERATIONS)는 옛·새 세대를 모두 정리하고, 그 밖에는 이 요청이 만든 새 세대 JobSet을 철회하고 Cancelled.
     status를 쓰기 전에 죽었을 수 있으니 새 세대 이름으로 찾고, 이 요청의 recovery-id가 붙은 것만 지운다.
     철회에 실패하면 Cancelled로 끝내지 않는다 (다음 루프에서 다시)"""
-    if x.ann(K.ANN_CANCEL) == "observe_mode_cancel":
-        return cancel_for_observe(x)
+    label = K.CANCEL_ALL_GENERATIONS.get(x.ann(K.ANN_CANCEL))
+    if label:
+        return cancel_all_generations(x, label)
     js = None
     try:
         ns, _ = x.job()

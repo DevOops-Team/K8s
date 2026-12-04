@@ -18,7 +18,7 @@ relocator는 EC2·S3·DynamoDB에 가지 않는다. 복구 정보는 복구 컨�
 | 5 | relocator | 원본에서 6절 값만 바꿔 `job-{id}-g{새 세대 4자리}` 제출 → `status.recoveryProgress` = `NEW_RUN_SUBMITTED` + 새 JobSet 이름·UID |
 | 6 | 복구 컨트롤러 | 펜싱 표에 `NEW_RUN_SUBMITTED`·`new_jobset_name`·`new_jobset_uid` 조건부 기록 |
 | 7 | relocator | 새 잡 입장 확인 → `Done` |
-| 언제든 | 복구 컨트롤러 | 권한 잃음·이미 끝난 복구 → RR에 `devoops/recovery-cancel: "<이유>"` → relocator가 만든 JobSet 철회 → `Cancelled` |
+| 언제든 | 복구 컨트롤러 | 권한 잃음·이미 끝난 복구 → RR에 `devoops/recovery-cancel: "<이유>"` → relocator가 만든 JobSet 철회 → `Cancelled`. 학습 중단·운영자 취소면 옛·새 JobSet 모두 정리(3절) |
 
 relocator는 4번의 확인 주석이 붙기 전에는 새 세대를 내지 않는다(종료 기록 → 재제출 순서).
 
@@ -52,7 +52,11 @@ relocator는 원본의 `metadata.namespace`가 요청 네임스페이스와 다�
 | `devoops/recovery-cancel` | 이유 문자열 | 취소. relocator는 새 세대 이름 JobSet 중 `devoops/recovery-id`가 이 요청인 것만 uid 조건으로 지우고 `Cancelled`. 철회 실패 시 다음 루프에서 다시 |
 | `devoops/traceparent` | W3C traceparent (`00-<trace-id 32>-<span-id 16>-<flags 2>`) | 선택. 복구 컨트롤러가 RR을 만들 때 한 번 쓰고 재시도 때 바꾸지 않는다(GPU-325). relocator는 유효하고 sampled면 이 문맥의 자식 span을 보낸다. 없거나 틀리면 추적만 생략하고 처리는 그대로 |
 
-- 취소는 `Done`·`Failed` 요청에도 받는다(재제출·입장 뒤 권한을 잃은 경우).
+- 취소 이유가 아래 값이면 옛 세대와 새 세대 JobSet을 모두 uid 조건으로 지우고, 관리 클러스터에서 JobSet·Workload·Pod가 사라진 뒤 `Cancelled`가 된다(GPU-305). 그 전까지는 phase를 그대로 두고 `message`에 기다리는 이유를 적는다. 이 요청의 것인지 확인되지 않는 JobSet은 지우지 않고 기다린다.
+  - `user_stop`: 사용자가 학습을 중단함
+  - `operator_cancel`: 운영자가 이 복구를 명시적으로 취소함
+  - `observe_mode_cancel`: 복구 컨트롤러가 이 값을 더 보내지 않게 되면 지운다
+- 취소는 `Done`·`Failed` 요청에도 받는다(재제출·입장 뒤 권한을 잃은 경우). `Done` 요청에 위 값을 붙이면 새 세대로 돌고 있는 학습도 멈춘다.
 - RR 수정은 기존 입장 정책 `scheduling-relocation-request-writers`로 복구 컨트롤러 SA(와 관리자)만 할 수 있다.
 - 사람 확인 주석 `devoops/old-execution-stopped`는 그대로 받는다(아래 5. 주의).
 
