@@ -132,19 +132,46 @@ class Reconcile(unittest.TestCase):
     def test_relocation_hold_keeps_freed_seats_for_new_job(self):
         # 옛 잡이 내려가 worker1에 4장이 비었고, 쿼터를 쥔 학습 잡 wait-c가 기다리는 중 (시나리오 11)
         cs = [cl("worker1", 4), cl("worker2", 0), cl("worker3", 0)]
-        self.run_loop(cs, [wl("wait-c", 4, "T1")], holds={"worker1": "job-a-g0002"})
+        self.run_loop(cs, [wl("wait-c", 4, "T1")], holds={"job-a-g0002": ("worker1", 4)})
         self.assertEqual(self.nominated, {})
         # 재제출 잡이 쿼터를 받으면 그 잡만 지켜 둔 클러스터로 들어간다
         cs = [cl("worker1", 4), cl("worker2", 0), cl("worker3", 0)]
         self.run_loop(cs, [wl("wait-c", 4, "T1"), wl("job-a-g0002", 4, "T2", priority=K.RECOVERY_PRIORITY_VALUE)],
-                      holds={"worker1": "job-a-g0002"})
+                      holds={"job-a-g0002": ("worker1", 4)})
         self.assertEqual(self.nominated, {"job-a-g0002": "worker1"})
 
     def test_relocation_hold_blocks_other_recovery_jobs_too(self):
         cs = [cl("worker1", 4), cl("worker2", 1), cl("worker3", 0)]
         self.run_loop(cs, [wl("job-b-g0002", 1, "T1", priority=K.RECOVERY_PRIORITY_VALUE)],
-                      holds={"worker1": "job-a-g0002"})
+                      holds={"job-a-g0002": ("worker1", 4)})
         self.assertEqual(self.nominated, {"job-b-g0002": "worker2"})
+
+    def test_relocation_hold_keeps_only_the_gpus_it_needs(self):
+        # 12/4 eks-a: 빈 GPU 5장(예비 1). 1장 복구가 진행 중이어도 먼저 온 3장 복구는 바로 들어간다 (GPU-354)
+        rec = dict(priority=K.RECOVERY_PRIORITY_VALUE)
+        cs = [cl("worker1", 4, recovery_free=1, spare_free=1)]
+        self.run_loop(cs, [wl("job-b-g0002", 3, "T1", **rec), wl("job-a-g0002", 1, "T2", **rec)],
+                      holds={"job-a-g0002": ("worker1", 1)})
+        self.assertEqual(self.nominated, {"job-b-g0002": "worker1", "job-a-g0002": "worker1"})
+        self.assertEqual((cs[0].free_for(True), cs[0].quota_for(True)), (1, 1))   # 5 - 3 - 1, 두 번 빼지 않음
+
+    def test_relocation_hold_seat_survives_another_jobs_reservation(self):
+        # 자리가 모자란 다른 복구 잡이 worker1을 찜해도, 지켜 둔 자리의 주인은 들어간다
+        rec = dict(priority=K.RECOVERY_PRIORITY_VALUE)
+        self.run_loop([cl("worker1", 3)], [wl("job-b-g0002", 3, "T1", **rec), wl("job-a-g0002", 1, "T2", **rec)],
+                      holds={"job-a-g0002": ("worker1", 1)})
+        self.assertEqual(self.reserved, {"job-b-g0002": "worker1"})
+        self.assertEqual(self.nominated, {"job-a-g0002": "worker1"})
+
+    def test_failed_lookup_keeps_relocation_seat(self):
+        def owner(_api, w):
+            if w["metadata"]["name"] == "job-a-g0002":
+                raise client.ApiException(status=500, reason="boom")
+            return {}
+        with self.assertLogs("dispatcher", level="ERROR"):
+            self.run_loop([cl("worker1", 4)], [wl("job-a-g0002", 4, "T1", priority=K.RECOVERY_PRIORITY_VALUE),
+                                               wl("small", 1, "T2")], owner, holds={"job-a-g0002": ("worker1", 4)})
+        self.assertEqual(self.nominated, {})
 
 
 class RecoveryFallback(unittest.TestCase):
@@ -169,7 +196,7 @@ class RecoveryFallback(unittest.TestCase):
     def test_insufficient_source_falls_back_and_releases_its_hold(self):
         self.run_loop([cl('eks-a', 3), cl('eks-b', 4)],
                       [self.recovery(), wl('small', 1, 'T2')], self.annotations,
-                      holds={'eks-a': 'rec'})
+                      holds={'rec': ('eks-a', 4)})
         self.assertEqual(self.nominated, {'rec': 'eks-b', 'small': 'eks-a'})
 
     def test_no_cluster_fits_reserves_by_normal_rule_without_partial_nomination(self):
@@ -573,11 +600,18 @@ class RelocationHolds(unittest.TestCase):
     def test_submitted_job_releases_insufficient_source_hold(self):
         self.assertEqual(self.holds([rr()], [wl('job-a-g0002', 4, 'T1')], [cl('worker1', 3)]), {})
         self.assertEqual(self.holds([rr()], [wl('job-a-g0002', 4, 'T1')], [cl('worker1', 4)]),
-                         {'worker1': 'job-a-g0002'})
+                         {'job-a-g0002': ('worker1', 4)})
 
     def test_in_place_actions_hold_source(self):
-        self.assertEqual(self.holds([rr()]), {"worker1": "job-a-g0002"})
-        self.assertEqual(self.holds([rr("restartInPlace")]), {"worker1": "job-a-g0002"})
+        self.assertEqual(self.holds([rr(gpus=3)]), {"job-a-g0002": ("worker1", 3)})
+        self.assertEqual(self.holds([rr("restartInPlace")]), {"job-a-g0002": ("worker1", D.MAX_JOB_GPUS)})
+
+    def test_overlapping_relocations_on_one_cluster_are_both_held(self):
+        rrs = [rr(gpus=3, jobId="b", isolatedAt=D.kube.now_rfc3339()), rr(gpus=1, stoppedAt=D.kube.now_rfc3339())]
+        self.assertEqual(self.holds(rrs), {"job-b-g0002": ("worker1", 3), "job-a-g0002": ("worker1", 1)})
+        # 앞 재배치가 지킨 수를 빼고 남은 GPU로 제출본이 들어갈 수 있는지 본다
+        self.assertEqual(self.holds(rrs, [wl("job-a-g0002", 2, "T1")], [cl("worker1", 4)]),
+                         {"job-b-g0002": ("worker1", 3)})
 
     def test_leaving_actions_and_finished_requests_do_not_hold(self):
         self.assertEqual(self.holds([rr("evacuateCluster")]), {})
@@ -589,13 +623,13 @@ class RelocationHolds(unittest.TestCase):
 
     def test_released_when_new_job_is_placed(self):
         self.assertEqual(self.holds([rr()], [wl("job-a-g0002", 4, "T1", nominated=["worker1"])]), {})
-        self.assertEqual(self.holds([rr()], [wl("job-a-g0002", 4, "T1")]), {"worker1": "job-a-g0002"})   # 대기 중
+        self.assertEqual(self.holds([rr()], [wl("job-a-g0002", 4, "T1")]), {"job-a-g0002": ("worker1", 4)})   # 대기 중
 
     def test_expires(self):
         self.assertEqual(self.holds([rr(isolatedAt="2020-01-01T00:00:00Z")]), {})
         # 옛 실행 종료가 늦었으면 종료 시각부터 다시 센다
         self.assertEqual(self.holds([rr(isolatedAt="2020-01-01T00:00:00Z", stoppedAt=D.kube.now_rfc3339())]),
-                         {"worker1": "job-a-g0002"})
+                         {"job-a-g0002": ("worker1", D.MAX_JOB_GPUS)})
 
     def test_lookup_failure_means_no_holds(self):
         co = mock.Mock()
