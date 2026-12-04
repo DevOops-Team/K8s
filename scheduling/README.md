@@ -174,7 +174,7 @@ kubectl get multikueuecluster eks-a -o jsonpath='{.metadata.annotations.devoops/
     디스패처가 다시 시작하거나 리더가 바뀌어도 처음부터 센다 (센 시간은 메모리에만 둔다).
 - 푸는 patch는 읽은 `resourceVersion`을 붙인다. 확인하는 사이 새 요청이 펜싱했으면 409로 다음 루프에 다시 본다.
 - 풀면 `devoops/last-auto-unfence`(시각·붙인 쪽·요청·펜싱 시각·조건 충족 시작 시각 JSON)를 남기고 경고 로그를 낸다.
-- `AUTO_UNFENCE_RELOCATOR`: `dry-run`(기본, 판정·로그만), `on`(해제), `off`(보지 않음). 판정 로그를 확인한 뒤 `on`으로 켠다.
+- `AUTO_UNFENCE_RELOCATOR`: `on`(기본, 해제), `dry-run`(판정·로그만), `off`(보지 않음).
 
 `recovery-stop-recorded`는 그 요청의 옛 실행 종료를 복구 컨트롤러가 검증해 펜싱 표에 기록했다는 뜻이다.
 클러스터 전체 작업 종료나 복구 완료를 뜻하지 않으므로 종료 증거가 이 클러스터를 덮는지도 본다.
@@ -212,7 +212,7 @@ Gitops 담당자 인계: 디스패처 환경변수 3개와 관리 Workload `patc
 | `RELOCATION_HOLD_SECONDS` | 300 | 진행 중인 재배치의 원래 클러스터를 재제출 잡 몫으로 지키는 최대 시간 (격리 시각, 옛 실행 종료 뒤엔 그 시각부터) |
 | `LEASE_SECONDS` / `RENEW_SECONDS` | 15 / 5 | 리더가 이만큼 갱신 안 하면 남이 가져감 / 갱신 주기 |
 | `LEADER_ELECTION` | 1 | 0이면 리더 선출 끔 |
-| `SUBMIT_ACK_REQUIRED` | on | 디스패처. `on`이면 복구 재제출 잡은 재배치 요청에 `devoops/recovery-submit-recorded=<새 JobSet UID>`가 붙은 뒤에만 지명한다 (GPU-350). 복구 컨트롤러가 이 주석을 붙이는 버전을 먼저 배포해야 한다. 아니면 모든 복구가 지명 단계에서 멈추므로 `off`로 끈다 |
+| `STOP_WAIT_SECONDS` | 120 | 관리 클러스터 옛 Workload가 이 시간 안에 안 사라지면 status message로 알림 (계속 기다림). 사라지면 바로 `WaitingForStop` (GPU-318) |
 | `STOP_HOLD_SECONDS` | 900 | RR `spec.stopDeadline` 우선. 없으면 RR 생성부터 이 시간을 넘기면 `Held`. 복구 컨트롤러와 재개 절차가 필요하며 사람 확인 주석만으로 양쪽 HOLD가 풀리지는 않음 |
 | `SELF_FENCE_EVIDENCE` | on | `on`이면 워커 EKS API에 닿지 않을 때 복구 컨트롤러가 RR에 붙인 `devoops/self-fence-verified`(펜싱 표 `self_fence_*` 확인 결과)를 그 워커의 옛 실행 종료로 인정 (ADR-49). 요청·옛 세대·워커가 맞고, 복구 원본 Pod 수 N과 `worldSize`가 같고, 번호 0~N-1 전부와 번호마다 Pod UID 하나가 있어야 함. 복구 원본이 Pod를 다시 만들지 않는 모양(`maxRestarts` 0, replicas 1, Indexed, `backoffLimit` 0, `podReplacementPolicy: Failed`, `restartPolicy: Never`)일 때만. 증거 kind `self_fence`. 주석은 복구 컨트롤러 `self_fence_input`이 켜졌을 때만 붙으므로, relocator 쪽은 기본으로 받아들일 준비만 해 둠 (GPU-279) |
 | `TRACING_ENABLED` / `TRACING_ENDPOINT` | on / `http://172.30.0.35:4318/v1/traces` | relocator·디스패처 공통. 추적 문맥 `devoops/traceparent`가 있는 RR·재제출 JobSet만 span을 보냄. 디스패처는 `dispatcher.nominate`(관리 쿼터를 받은 시각, 다시 지명이면 앞 지명 시각부터 지명까지)·`dispatcher.reserve`를 보냄. 값이 틀리면 추적만 끄고 시작 (GPU-324) |

@@ -12,7 +12,7 @@ NOW = datetime.fromisoformat(STAMP.replace('Z', '+00:00')).timestamp()
 
 
 def request():
-    return dict(metadata=dict(namespace='training', creationTimestamp=STAMP, resourceVersion='7'),
+    return dict(metadata=dict(namespace='training', creationTimestamp=STAMP, resourceVersion='7', uid='rr-uid'),
         spec=dict(requestId='r1', jobRef='training/job-abc-g0001'),
         status=dict(phase='Done', recoveryProgress=dict(schemaVersion=1, requestId='r1',
             jobId='abc', fromGeneration=1, toGeneration=2, phase='NEW_RUN_SUBMITTED',
@@ -67,7 +67,7 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(self.fence.item['new_jobset_uid'], 'manager-uid')
         self.assertEqual([x['ExpressionAttributeValues'][':phase'] for x in self.fence.calls],
                          ['OLD_RUN_STOPPED', 'NEW_RUN_SUBMITTED'])
-        self.assertEqual([x.args[0] for x in transport.call_args_list], ['GET'])
+        self.assertEqual([x.args[0] for x in transport.call_args_list], ['GET', 'PATCH'])
         client.refresh(EVENT, 'rr')
         self.assertEqual(len(self.fence.calls), 2)
         self.assertNotIn('owner', self.fence.item)

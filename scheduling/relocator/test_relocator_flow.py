@@ -511,10 +511,10 @@ class StopOld(unittest.TestCase):
         co = FakeCO()
         co.delete_namespaced_custom_object = mock.Mock()
         x = ctx(co, phase="Executing", sourceCluster="worker1", isolatedAt="2026-11-06T00:00:01Z")
-        with elapsed(1), on_worker("worker1"):   # 이유는 기다리지 않고 바로 남긴다 (GPU-350)
+        with elapsed(relocator.STOP_WAIT_SECONDS + 1), on_worker("worker1"):
             relocator.stop_old(x)
         self.assertEqual(co.status["phase"], "Executing")
-        self.assertIn("옛 Workload가 사라지길 기다림", co.status["message"])
+        self.assertIn("사라지지 않음", co.status["message"])
 
     def test_stop_evidence_is_reported_in_status(self):
         co = self.run_stop(30, gone=True)
@@ -569,7 +569,7 @@ class StopOld(unittest.TestCase):
         self.assertEqual(ev["checks"], [])
 
     def test_not_gone_after_wait_is_waiting(self):
-        co = self.run_stop(121, gone=False)
+        co = self.run_stop(relocator.STOP_WAIT_SECONDS + 1, gone=False)
         self.assertEqual(co.status["phase"], "WaitingForStop")
         self.assertNotIn("recoveryProgress", co.status)
 

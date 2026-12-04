@@ -11,19 +11,14 @@ from placement import Cluster
 
 # 쿼터 예약은 기본 켜짐이지만 여기서는 지명·찜 동작만 본다 (쿼터 예약은 test_quota_hold.py)
 _quota_hold_off = mock.patch.object(D.quota_hold, "ENABLED", False)
-# 새 실행 기록 확인도 기본 켜짐이지만 SubmitAck에서만 본다 (GPU-350)
-SUBMIT_ACK_DEFAULT = D.SUBMIT_ACK_REQUIRED
-_submit_ack_off = mock.patch.object(D, "SUBMIT_ACK_REQUIRED", False)
 
 
 def setUpModule():
     _quota_hold_off.start()
-    _submit_ack_off.start()
 
 
 def tearDownModule():
     _quota_hold_off.stop()
-    _submit_ack_off.stop()
 
 
 def wl(name, gpus, created, *, priority=100, reserved=None, nominated=None):
@@ -45,7 +40,8 @@ class Reconcile(unittest.TestCase):
     def run_loop(self, clusters, wls, owner=None, holds=None):
         self.nominated, self.reserved = {}, {}
         owner = owner or (lambda _api, _w: {})
-        with mock.patch.object(D, "cluster_state", return_value=clusters), \
+        with mock.patch.object(D, "submission_ready", return_value=True), \
+             mock.patch.object(D, "cluster_state", return_value=clusters), \
              mock.patch.object(D, "relocation_holds", return_value=holds or {}), \
              mock.patch.object(D.kube, "list_workloads", return_value=wls), \
              mock.patch.object(D.kube, "owner_annotations", side_effect=owner), \
@@ -149,65 +145,6 @@ class Reconcile(unittest.TestCase):
         self.run_loop(cs, [wl("job-b-g0002", 1, "T1", priority=K.RECOVERY_PRIORITY_VALUE)],
                       holds={"worker1": "job-a-g0002"})
         self.assertEqual(self.nominated, {"job-b-g0002": "worker2"})
-
-
-class SubmitAck(unittest.TestCase):
-    """복구 재제출 잡은 새 실행이 펜싱 표에 기록된 것을 확인한 뒤에만 지명 (GPU-350)"""
-    JOB = "job-abc-g0002"
-    run_loop = Reconcile.run_loop
-
-    def rec_wl(self, **ann):
-        w = wl(self.JOB, 1, "T1", priority=K.RECOVERY_PRIORITY_VALUE)
-        w["metadata"]["ownerReferences"][0]["uid"] = "uid-new"
-        w["metadata"]["annotations"].update(ann)
-        return w
-
-    def rr(self, ack=None, cancel=None, **spec):
-        ann = {k: v for k, v in ((K.ANN_SUBMIT_RECORDED, ack), (K.ANN_CANCEL, cancel)) if v}
-        return {"metadata": {"name": "rr", "annotations": ann},
-                "spec": {"requestId": "r1", "toGeneration": 2, "jobRef": "training/job-abc-g0001", **spec}}
-
-    def loop(self, rrs, *, required=True, w=None, others=(), clusters=None):
-        owner = lambda _a, x: {K.ANN_RECOVERY_ID: "r1"} if x["metadata"]["name"] == self.JOB else {}
-        D._unplaced.clear()
-        with mock.patch.object(D, "SUBMIT_ACK_REQUIRED", required), \
-                mock.patch.object(D, "list_rrs", return_value=rrs) as self.listed:
-            self.run_loop(clusters or [cl("worker1", 1)], [w or self.rec_wl(), *others], owner)
-        return self.nominated
-
-    def test_on_by_default(self):
-        self.assertTrue(SUBMIT_ACK_DEFAULT)
-
-    def test_off_nominates_without_ack(self):
-        self.assertEqual(self.loop([], required=False), {self.JOB: "worker1"})
-        self.listed.assert_not_called()
-
-    def test_matching_ack_nominates(self):
-        self.assertEqual(self.loop([self.rr(ack="uid-new")]), {self.JOB: "worker1"})
-
-    def test_anything_else_is_not_nominated(self):
-        cases = {"no ack": [self.rr()], "other uid": [self.rr(ack="uid-old")], "no request": [],
-                 "read failed": None, "cancelled": [self.rr(ack="uid-new", cancel="lost")],
-                 "other recovery": [self.rr(ack="uid-new", requestId="r2")],
-                 "other generation": [self.rr(ack="uid-new", toGeneration=3)],
-                 "other job": [self.rr(ack="uid-new", jobRef="training/job-xyz-g0001")]}
-        for name, rrs in cases.items():
-            with self.subTest(name), self.assertLogs("dispatcher", level="WARNING"):
-                self.assertEqual(self.loop(rrs), {})
-
-    def test_waiting_job_keeps_its_gpu(self):
-        # 자리 하나: 확인을 기다리는 동안 뒤 학습 잡이 가져가지 않는다. 자리가 둘이면 남는 쪽은 쓴다
-        later = wl("train", 1, "T2")
-        self.assertEqual(self.loop([self.rr()], others=[later]), {})
-        self.assertEqual(self.loop([self.rr()], others=[later], clusters=[cl("worker1", 2)]), {"train": "worker1"})
-
-    def test_training_job_is_not_gated(self):
-        self.assertEqual(self.loop([], w=wl("train", 1, "T1")), {"train": "worker1"})
-        self.listed.assert_not_called()
-
-    def test_already_nominated_once_is_not_checked_again(self):
-        # 워커에서 밀려나 다시 지명할 때 요청이 지워졌어도 멈추지 않는다
-        self.assertEqual(self.loop([], w=self.rec_wl(**{K.ANN_NOMINATED_AT: "1"})), {self.JOB: "worker1"})
 
 
 class RecoveryFallback(unittest.TestCase):

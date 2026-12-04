@@ -170,6 +170,9 @@ def render(orig: dict, job_id: str, gen: int, recovery_id: str, target, exclude,
     labels[K.LABEL_GENERATION] = str(gen)
 
     ann = meta.setdefault("annotations", {})
+    # Never carry an ACK/request reference from an older execution/template.
+    ann.pop(K.ANN_SUBMISSION_RECORDED, None)
+    ann.pop(K.ANN_RECOVERY_REQUEST, None)
     ann[K.ANN_RECOVERY_ID] = recovery_id
     ann.pop(K.ANN_TRACEPARENT, None)
     if traceparent:

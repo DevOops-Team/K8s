@@ -44,8 +44,6 @@ ANN_STOP_CONFIRMED = "devoops/old-execution-stopped"   # "true" = 옛 실행이 
 # 복구 컨트롤러 -> relocator 제어 신호 (ADR-50). spec은 만든 뒤 못 바꾸므로 이 셋만 주석으로 받는다.
 # RR 수정은 입장 정책으로 복구 컨트롤러(와 관리자)만 할 수 있다
 ANN_STOP_RECORDED = "devoops/recovery-stop-recorded"   # "true" = 컨트롤러가 펜싱 표에 OLD_RUN_STOPPED를 기록함 -> 재제출해도 됨
-# 값 = 관리 클러스터 새 JobSet UID. 컨트롤러가 펜싱 표에 NEW_RUN_SUBMITTED와 그 UID를 기록함 -> 디스패처가 워커에 지명해도 됨 (GPU-350)
-ANN_SUBMIT_RECORDED = "devoops/recovery-submit-recorded"
 ANN_CANCEL = "devoops/recovery-cancel"                 # 값 = 이유. 권한 잃음·이미 끝난 복구 -> 만든 JobSet 철회
 # 값 = JSON. 컨트롤러가 펜싱 표 self_fence_*를 읽고 확인한 옛 세대 Pod 전원 종료 기록 (ADR-49, GPU-255).
 # 워커 API에 닿지 않을 때만, SELF_FENCE_EVIDENCE=on일 때만 relocator가 그 워커의 종료 증거로 쓴다
@@ -106,3 +104,7 @@ RECOVERY_QUEUE = os.getenv("RECOVERY_QUEUE", "queue-recovery")
 PRIORITY_TRAINING = "training"
 PRIORITY_RECOVERY = "recovery"
 RECOVERY_PRIORITY_VALUE = 1000
+
+# 두 번째 ACK: 펜싱 NEW_RUN_SUBMITTED 기록 성공 후 RR에 남긴 실행 신원 JSON
+ANN_SUBMISSION_RECORDED = 'devoops/recovery-submission-recorded'
+ANN_RECOVERY_REQUEST = 'devoops/recovery-request'

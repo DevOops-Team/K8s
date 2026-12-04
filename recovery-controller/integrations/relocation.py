@@ -10,6 +10,7 @@ from recovery.policy import native_node_restart
 SERVICE_ACCOUNT = Path('/var/run/secrets/kubernetes.io/serviceaccount')
 # relocator 2.0.0 control annotations (K8s scheduling/common/keys.py, RECOVERY_CONTRACT.md section 3)
 STOP_RECORDED_ANNOTATION = 'devoops/recovery-stop-recorded'
+SUBMISSION_RECORDED_ANNOTATION = 'devoops/recovery-submission-recorded'
 CANCEL_ANNOTATION = 'devoops/recovery-cancel'
 
 
@@ -129,7 +130,7 @@ class RelocationClient:
             return
         path, existing = self._owned(event, name)
         annotations = existing.get('metadata', {}).get('annotations') or {}
-        if (existing.get('status', {}).get('phase') in ('Cancelled', 'Duplicate')
+        if (existing.get('status', {}).get('phase') in ('Cancelled', 'Duplicate', 'Failed')
                 or annotations.get(CANCEL_ANNOTATION)):
             return
         if self.verified_stop_input:
@@ -138,7 +139,7 @@ class RelocationClient:
             if value and self._annotate(path, existing, ANNOTATION, value):
                 _, existing = self._owned(event, name)
                 annotations = existing.get('metadata', {}).get('annotations') or {}
-                if annotations.get(CANCEL_ANNOTATION) or existing.get('status', {}).get('phase') in ('Cancelled', 'Duplicate'):
+                if annotations.get(CANCEL_ANNOTATION) or existing.get('status', {}).get('phase') in ('Cancelled', 'Duplicate', 'Failed'):
                     return
         if self.self_fence_input:
             from integrations.self_fence import ANNOTATION
@@ -147,7 +148,7 @@ class RelocationClient:
                 # Re-read resourceVersion/status after PATCH before any second mutation.
                 _, existing = self._owned(event, name)
                 annotations = existing.get('metadata', {}).get('annotations') or {}
-                if annotations.get(CANCEL_ANNOTATION) or existing.get('status', {}).get('phase') in ('Cancelled', 'Duplicate'):
+                if annotations.get(CANCEL_ANNOTATION) or existing.get('status', {}).get('phase') in ('Cancelled', 'Duplicate', 'Failed'):
                     return
         if self.worker_stop_input:
             from integrations.worker_stop import ANNOTATION
@@ -156,10 +157,32 @@ class RelocationClient:
                 # Relocator will publish the result on its next poll. Do not project older status.
                 return
         if (self.status_input(event, existing)
-                and existing.get('status', {}).get('phase') not in ('Cancelled', 'Duplicate')
+                and existing.get('status', {}).get('phase') not in ('Cancelled', 'Duplicate', 'Failed')
                 and not annotations.get(CANCEL_ANNOTATION)):
             # OLD_RUN_STOPPED is now in fencing: relocator may submit the new generation.
-            self._annotate(path, existing, STOP_RECORDED_ANNOTATION, 'true')
+            changed = self._annotate(path, existing, STOP_RECORDED_ANNOTATION, 'true')
+            if existing.get('status', {}).get('recoveryProgress', {}).get('phase') != 'NEW_RUN_SUBMITTED':
+                return
+            if changed:
+                # The first PATCH changed resourceVersion. Re-read and revalidate the
+                # current progress/authority before publishing a second barrier.
+                _, existing = self._owned(event, name)
+                annotations = existing.get('metadata', {}).get('annotations') or {}
+                if (annotations.get(CANCEL_ANNOTATION)
+                        or existing.get('status', {}).get('phase') in ('Cancelled', 'Duplicate', 'Failed')):
+                    return
+                if not self.status_input(event, existing):
+                    return
+            progress = existing.get('status', {}).get('recoveryProgress') or {}
+            if progress.get('phase') == 'NEW_RUN_SUBMITTED':
+                new = progress.get('newJobSet') or {}
+                rr_uid = existing.get('metadata', {}).get('uid')
+                if not rr_uid or not new.get('uid') or not new.get('name'):
+                    raise ValueError('identified RR/new JobSet required for submission ACK')
+                ack = dict(version=1, recovery_id=event['event_id'], generation=event['generation'] + 1,
+                           jobset_name=new['name'], jobset_uid=new['uid'], rr_uid=rr_uid)
+                self._annotate(path, existing, SUBMISSION_RECORDED_ANNOTATION,
+                               json.dumps(ack, sort_keys=True, separators=(',', ':')))
 
     def cancel(self, event, name, reason):
         """Lost authority: relocator withdraws its new JobSet and ends Cancelled (Done/Failed too)."""
