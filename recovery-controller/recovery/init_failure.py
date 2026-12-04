@@ -29,6 +29,27 @@ def failure_detail(value):
     return {'transient': hint if type(hint) is bool else None}
 
 
+def nontransient(event):
+    detail = event.get('detail')
+    return (event.get('component') == 'ckpt-init' and event.get('exit_code') == 4
+            and isinstance(detail, dict) and detail.get('transient') is False)
+
+
+def verified_identity(event, fence, placement):
+    generation, cluster = event['generation'], event['cluster']
+    if (not fence or fence.get('generation') != generation
+            or fence.get('owner', cluster) != cluster):
+        return False
+    if fence.get('recovery_id'):
+        expected = fence.get('new_jobset_uid')
+        return fence.get('owner') == cluster and expected == event['jobset_uid']
+    if placement.get('placement_generation') == generation:
+        return placement.get('cluster') == cluster and placement.get('jobset_uid') == event['jobset_uid']
+    identity = placement.get('initial_jobset_identity') or {}
+    return (generation == 1 and identity.get('generation') == generation
+            and identity.get('cluster') == cluster and identity.get('jobset_uid') == event['jobset_uid'])
+
+
 def decision(event):
     if event.get('component') != 'ckpt-init':
         return None

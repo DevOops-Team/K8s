@@ -490,3 +490,17 @@ HOLD 상태 전환과 같은 조건부 갱신으로 기록한다. 유지 중인 
 샘플: `examples/hold-diagnostics.example.json`.
 `python tools/inspect_holds.py --records-file examples/hold-diagnostics.example.json --job-id example-job`
 으로 AWS 접근 없이 조회할 수 있다.
+
+### 첫 관리 JobSet 신원과 비일시적 init 실패 (GPU-345, GPU-322)
+
+job-watcher의 세대 1 `job.placed`에서 이름·UID·클러스터를 job 항목의
+`initial_jobset_identity`에 별도로 기록한다. 기존 세대의 실제 배치와 노드 목록은
+`job.placement`로 유지한다. 초기 신원은 현재 펜싱 세대와 클러스터가 일치하고
+실제 배치가 아직 없을 때 대조에 사용한다. 수신된 실패 이벤트에 UID가 없으면
+등록된 UID를 대신 채우지 않는다.
+
+코드 4의 `detail.transient=false`는 분류기 대기를 건너뛰고 HOLD한다. 필요한
+신원이 검증되지 않으면 신원 미확인으로 HOLD하고, 비교값이 늦게 등록되면 같은
+사건을 다시 대조한다. 개별 실패를 위임하거나 재시작하지 않는다. 뒤따르는 같은
+작업·세대·클러스터의 분류기 재시작 제안은 이미 받은 비일시적 보고 때문에 HOLD하며
+관련 사건 ID를 남긴다. 이미 시작한 복구를 이 규칙으로 소급 취소하지 않는다.

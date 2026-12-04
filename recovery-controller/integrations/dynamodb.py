@@ -611,6 +611,22 @@ class Store:
             ExpressionAttributeValues={':event': event_id})
         return False
 
+    def register_initial_jobset(self, job_id, identity):
+        """Record the early manager UID separately from actual worker placement."""
+        try:
+            self.table.update_item(Key={'pk': 'job#' + job_id},
+                UpdateExpression='SET initial_jobset_identity = if_not_exists(initial_jobset_identity, :identity)',
+                ConditionExpression=('attribute_not_exists(initial_jobset_identity) OR '
+                                     '(initial_jobset_identity.jobset_uid = :uid AND initial_jobset_identity.#cluster = :cluster)'),
+                ExpressionAttributeNames={'#cluster': 'cluster'},
+                ExpressionAttributeValues={':identity': identity, ':uid': identity['jobset_uid'],
+                                           ':cluster': identity['cluster']})
+        except Exception as exc:
+            if not self._conditional_failed(exc):
+                raise
+            return False
+        return True
+
     def register_placement(self, job_id, generation, cluster, active_nodes, jobset_uid,
                            observed_at, event_id, recovery_id=None):
         """job.placement of a non-recovery generation: where faults are matched (context())."""
