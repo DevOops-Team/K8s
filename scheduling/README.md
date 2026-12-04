@@ -174,7 +174,7 @@ kubectl get multikueuecluster eks-a -o jsonpath='{.metadata.annotations.devoops/
     디스패처가 다시 시작하거나 리더가 바뀌어도 처음부터 센다 (센 시간은 메모리에만 둔다).
 - 푸는 patch는 읽은 `resourceVersion`을 붙인다. 확인하는 사이 새 요청이 펜싱했으면 409로 다음 루프에 다시 본다.
 - 풀면 `devoops/last-auto-unfence`(시각·붙인 쪽·요청·펜싱 시각·조건 충족 시작 시각 JSON)를 남기고 경고 로그를 낸다.
-- `AUTO_UNFENCE_RELOCATOR`: `on`(기본, 해제), `dry-run`(판정·로그만), `off`(보지 않음).
+- `AUTO_UNFENCE_RELOCATOR`: `dry-run`(기본, 판정·로그만), `on`(해제), `off`(보지 않음). 판정 로그를 확인한 뒤 `on`으로 켠다.
 
 `recovery-stop-recorded`는 그 요청의 옛 실행 종료를 복구 컨트롤러가 검증해 펜싱 표에 기록했다는 뜻이다.
 클러스터 전체 작업 종료나 복구 완료를 뜻하지 않으므로 종료 증거가 이 클러스터를 덮는지도 본다.
