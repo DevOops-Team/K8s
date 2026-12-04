@@ -39,7 +39,7 @@ def lifecycle_failure(envelope):
     return event
 
 
-REGISTRATION_TYPES = ('job.submitted', 'job.placement')  # GPU-276: integrations/job_registration.py
+REGISTRATION_TYPES = ('job.submitted', 'job.placed', 'job.placement')  # GPU-276: integrations/job_registration.py
 
 
 def accept_message(consumer, workflow, msg, registry=None):

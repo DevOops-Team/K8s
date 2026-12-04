@@ -88,11 +88,10 @@ def inspect(workflow, record, now):
         workflow.store.require_restart_policy(job, fence.get('approved_gen'))
         workflow.store.require_usable_checkpoint(event['job_id'], fence.get('approved_gen'), fence.get('approved_step', 0))
     if reason == 'verified current init JobSet identity required':
+        from recovery.init_failure import verified_identity
         placement = workflow.store.placement(event['job_id'])
         if (not event.get('pod_uid') or not event.get('jobset_uid')
-                or placement.get('placement_generation') != old
-                or placement.get('jobset_uid') != event['jobset_uid']
-                or placement.get('cluster') != event['cluster']):
+                or not verified_identity(event, fence, placement)):
             return None
     if reason.startswith('straggler_'):
         # A capacity recovery alone does not prove that an old slowdown persists.

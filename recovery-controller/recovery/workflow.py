@@ -236,6 +236,14 @@ class Workflow:
             placement = self.store.placement(e['job_id'])
             if placement.get('user_stop_generation') == e.get('generation'):
                 return self.store.save(rid,state='IGNORED',action='NONE',reason='user_stopped_execution')
+        if state == 'RECEIVED':
+            from recovery.init_wait import block_classifier_restart
+            blocked = block_classifier_restart(self.store, e, action)
+            if blocked:
+                return self.store.save(rid, state='HOLD', action='HOLD',
+                                       failure_class='INIT_NON_TRANSIENT_FAILURE',
+                                       reason='restart blocked by non-transient init failure',
+                                       related_event_id=blocked['event']['event_id'])
         from recovery.reclassification import reconcile
         revised = reconcile(self.store, record, action)
         if revised is not None:
@@ -260,12 +268,8 @@ class Workflow:
                 return self.store.save(rid, state='HOLD', action='HOLD', reason=init['reason'])
             if (e['exit_code'] in (4, 7) or record.get('hold_configuration_retry') is True) and not own_replay:
                 placement = self.store.placement(e['job_id'])
-                expected_uid = fence.get('new_jobset_uid') if fence.get('recovery_id') else placement.get('jobset_uid')
-                expected_cluster = fence.get('owner') or placement.get('cluster')
-                placement_current = fence.get('recovery_id') or (
-                    placement.get('placement_generation') == e['generation']
-                    and placement.get('cluster') == e['cluster'])
-                if (not fence or not placement_current or expected_uid != e['jobset_uid'] or expected_cluster != e['cluster']):
+                from recovery.init_failure import verified_identity
+                if not verified_identity(e, fence, placement):
                     return self.store.save(rid, state='HOLD', action='HOLD',
                                            failure_class='INIT_IDENTITY_UNVERIFIED',
                                            reason='verified current init JobSet identity required')
