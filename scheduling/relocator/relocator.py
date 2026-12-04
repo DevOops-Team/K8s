@@ -676,6 +676,7 @@ def build_new(x: Ctx):
     new = R.render(orig, x.job_id(), x.to_gen(), x.spec["requestId"], target, exclude, preferred=preferred,
                    pin_nodes=pin, traceparent=x.traceparent)
     new["metadata"]["namespace"] = x.ns
+    new["metadata"]["annotations"][K.ANN_RECOVERY_REQUEST] = x.name
     return new
 
 

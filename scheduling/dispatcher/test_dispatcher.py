@@ -40,7 +40,8 @@ class Reconcile(unittest.TestCase):
     def run_loop(self, clusters, wls, owner=None, holds=None):
         self.nominated, self.reserved = {}, {}
         owner = owner or (lambda _api, _w: {})
-        with mock.patch.object(D, "cluster_state", return_value=clusters), \
+        with mock.patch.object(D, "submission_ready", return_value=True), \
+             mock.patch.object(D, "cluster_state", return_value=clusters), \
              mock.patch.object(D, "relocation_holds", return_value=holds or {}), \
              mock.patch.object(D.kube, "list_workloads", return_value=wls), \
              mock.patch.object(D.kube, "owner_annotations", side_effect=owner), \

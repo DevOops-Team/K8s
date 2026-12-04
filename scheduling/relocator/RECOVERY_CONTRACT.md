@@ -316,3 +316,31 @@ relocator가 `moveToSpare`로 격리한 노드를 원인에 따라 검사하고,
 | IAM | relocator 역할·Roles Anywhere profile·인증서를 다시 만든다. 권한은 `ec2:TerminateInstances` 하나, 조건 `aws:ResourceTag/eks:nodegroup-name`이 학습·예비 노드그룹일 때만. `ec2:DescribeInstances`·`eks:DescribeCluster`는 필요 없다 | 인프라 |
 | 워커 RBAC | relocator SA에 `monitoring` 네임스페이스 `batch/jobs` create·get, `pods` list, `configmaps` get(`gpu-check-job-template`) 추가. `relocator-nodes`(nodes get/list/patch)는 그대로 | 인프라 |
 | 검사 Job 틀 | ConfigMap `monitoring/gpu-check-job-template` 배포 | 모니터링 |
+
+## NEW_RUN_SUBMITTED 두 번째 ACK (GPU-351)
+
+첫 ACK `devoops/recovery-stop-recorded=true`는 그대로 옛 실행 종료 기록 이후 새 관리 JobSet 생성을 허용한다. 생성된 JobSet에는 `devoops/recovery-request=<RR 이름>`을 남긴다. relocator는 실제 생성 응답의 UID를 `status.recoveryProgress.newJobSet`에 기록한다.
+
+복구 컨트롤러는 RR 신원·종료 증거를 검증하고 펜싱 표의 `NEW_RUN_SUBMITTED`, `new_jobset_name`, `new_jobset_uid` 기록이 성공한 뒤 RR에 두 번째 ACK `devoops/recovery-submission-recorded`를 JSON으로 쓴다:
+
+```json
+{"version":1,"recovery_id":"r1","generation":2,"jobset_name":"job-abc-g0002","jobset_uid":"실제 관리 JobSet UID","rr_uid":"실제 RR UID"}
+```
+
+DB 쓰기가 실패하면 ACK를 쓰지 않는다. DB 성공 후 PATCH가 실패하면 같은 기록을 검증해 다시 PATCH한다. ACK PATCH는 RR resourceVersion 조건으로 수행한다. 첫 ACK PATCH 후에는 RR을 다시 읽고 취소 여부·최신 진행/DB 권한을 다시 검증한다. 별도 AWS/DB 자격 증명을 relocator나 dispatcher에 추가하지 않는다.
+
+디스패처는 복구 우선순위 Workload 또는 recovery-id가 있는 JobSet을 배정하기 전에 현재 관리 JobSet과 RR을 조회한다. 다음이 모두 맞아야 지명/재지명/자리 예약을 허용한다:
+
+- Workload owner UID = 현재 JobSet UID = ACK JobSet UID.
+- 복구 ID, 새 세대, JobSet 이름, RR UID, RR spec의 이전 JobSet과 status의 새 JobSet이 일치.
+- 첫 ACK가 있고 RR progress가 NEW_RUN_SUBMITTED이며 취소/실패/중복 RR이 아님.
+
+ACK 누락·형식 오류·다른 UID는 대기 이유를 즉시 남긴다. API 조회 실패도 배정하지 않고 다음 루프에 재확인한다. 일반 학습 제출은 이 ACK를 요구하지 않는다. recovery-id가 누락된 복구 우선순위 작업은 우회하지 않고 대기한다. 옛 템플릿에서 ACK/request 주석은 재제출본으로 상속하지 않는다. 예전 relocator가 만든 JobSet에 request 이름 주석이 없으면 기존 결정적 RR 이름(`recovery-` + requestId SHA256 앞 40자리)으로 조회한다.
+
+### 적용과 제한
+
+- 변경 이미지: recovery-controller·dispatcher·relocator(common 렌더 코드 포함). 운영 매니페스트/CI workflow는 변경하지 않는다. dispatcher의 기존 JobSet get·RR get/list 권한과 recovery-controller의 RR patch 권한을 사용한다.
+- 복구 컨트롤러를 먼저 갱신해 ACK 생산을 확인한 뒤 dispatcher를 갱신한다. 새 relocator의 RR 이름 주석은 명시적 연결용이며 기존 결정적 이름 fallback도 지원한다. 혼합 버전 중 옛 dispatcher 리더가 남아 있으면 게이트 보장을 주장하지 않는다.
+- 새 배정을 막는 게이트이며 이미 지명되거나 워커에서 실행 중인 기존 작업을 소급 중단하지 않는다. 기존 리더의 오래된 조회와 취소의 경합은 기존 fencing·Cancel 계약으로 처리한다. ACK는 지속적인 실행 권한 lease가 아니다.
+- 컨트롤러/DB 장애 시 새 복구 JobSet은 큐에서 기다린다. 별도 고정 120/200초 대기는 추가하지 않는다. 기존 5초 재조회와 종료·입장 마감, HOLD 정책은 유지한다.
+- 재생성 UID·DB 장애·ACK PATCH 장애·취소 경합·리더 교체와 배포 순서의 실환경 E2E는 별도 수행한다. 이 변경이 STALE/IGNORED 처리나 종료 증거 검사를 대체하지 않는다.
