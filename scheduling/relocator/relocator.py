@@ -68,7 +68,6 @@ import recovery_render as R
 import relocator_tracing as T
 
 INTERVAL = int(os.getenv("INTERVAL_SECONDS", "5"))
-STOP_WAIT_SECONDS = int(os.getenv("STOP_WAIT_SECONDS", "120"))    # 관리 클러스터 옛 Workload가 이 시간 안에 안 사라지면 message로 알림
 # 복구 컨트롤러는 옛 실행 종료를 15분 기다린 뒤 HOLD한다 (장애 복구 규약 2절). 그 뒤에 실행기가 혼자 재제출하지 않게
 # spec.stopDeadline(없으면 RR 생성 + 이 시간)이 지나면 Held. 확인 어노테이션(수동 재개)만 받는다
 STOP_HOLD_SECONDS = int(os.getenv("STOP_HOLD_SECONDS", "900"))
@@ -548,10 +547,10 @@ def stop_old(x: Ctx):
                "종료 증거 전달이 필요함 (별도 EC2·저장소 조회 안 함)")
         log.info("%s: %s", x.name, msg)
         x.save(phase="WaitingForStop", message=msg)
-    elif not mgr_gone and kube.since(x.st["isolatedAt"]) > STOP_WAIT_SECONDS:
-        msg = f"관리 클러스터 옛 Workload가 {STOP_WAIT_SECONDS}s 안에 사라지지 않음 -> 재제출 보류"
+    elif not mgr_gone:
+        msg = "관리 클러스터 옛 Workload가 사라지길 기다림 -> 재제출 보류"
         if x.st.get("message") != msg:
-            log.warning("%s: %s", x.name, msg)
+            log.info("%s: %s", x.name, msg)
             x.save(message=msg)
 
 

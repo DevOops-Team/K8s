@@ -14,7 +14,7 @@ from harness.verdict import precondition
 
 pytestmark = [pytest.mark.recovery, pytest.mark.doc("R8 evacuateCluster · R9 · I6·I7")]
 SRC = "worker2"
-STOP_WAIT = 60      # relocator STOP_WAIT_SECONDS 기본값
+STOP_WAIT = 60      # 옛 Workload가 사라져 WaitingForStop이 될 때까지의 여유
 SLACK = 45
 
 
