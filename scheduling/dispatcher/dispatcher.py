@@ -14,7 +14,7 @@
     찜이 없으면 작은 잡이 빈 칸을 계속 메워 큰 잡이 쿼터만 쥐고 기다린다 (11/10 compare: 쿼터 뒤 142s, 상한 없음).
     11/09에 뺀 비워 두기(STARVE_SECONDS)와 달리 기다리는 시간이 없고, 찜한 워커를 Workload에 적어 고정한다.
   - 재배치 자리 지키기: 같은 클러스터로 다시 띄우는 재배치(restartInPlace·moveToSpare)가 진행 중이면
-    그 클러스터를 재제출 잡 몫으로 찜한 것처럼 다룬다 (다른 잡은 그 클러스터로 안 보냄).
+    그 클러스터의 빈 GPU에서 재제출 잡이 쓸 수만큼만 빼 둔다 (남는 GPU에는 다른 잡을 보냄, GPU-354).
     재배치 실행기는 옛 잡을 먼저 내리고 새 잡을 넣는데, 그 사이 풀린 자리를 쿼터를 쥐고 기다리던 학습 잡이
     가져가면 복구 잡이 들어갈 곳이 없어진다. 새 잡이 지명되거나 RELOCATION_HOLD_SECONDS가 지나면 푼다.
   - 잡 하나의 실패(조회·patch 오류)는 그 잡만 건너뛴다. 뒤 잡은 계속 본다.
@@ -61,6 +61,7 @@ RENOMINATE_SECONDS = int(os.getenv("RENOMINATE_SECONDS", "60"))
 RELOCATION_HOLD_SECONDS = int(os.getenv("RELOCATION_HOLD_SECONDS", "300"))
 # 지명도 찜도 못 하는 잡의 경고를 같은 이유로 다시 남기는 간격 (매 루프 반복 방지, GPU-237)
 UNPLACED_LOG_SECONDS = int(os.getenv("UNPLACED_LOG_SECONDS", "300"))
+MAX_JOB_GPUS = 4   # 요청에 GPU 수가 없을 때 지킬 수
 IN_PLACE = {"restartInPlace", "moveToSpare"}   # 재제출 잡이 원래 클러스터로 돌아오는 action
 # EKS OFF 펜싱 자동 해제 (GPU-277). 끄면 표시만 남고 사람이 on-check --unfence로 지운다
 AUTO_UNFENCE = os.getenv("AUTO_UNFENCE_ENABLED", "true").strip().lower() not in ("0", "false", "off", "no")
@@ -330,7 +331,7 @@ def csv(s):
 
 
 def relocation_holds(mgr, all_wls, clusters=None) -> dict:
-    """진행 중인 재배치가 지켜야 할 자리: {원래 클러스터: 재제출 JobSet 이름}.
+    """진행 중인 재배치가 지켜야 할 자리: {재제출 JobSet 이름: (원래 클러스터, GPU 수)}. 먼저 격리한 순.
     요청 status는 재배치 실행기만 쓴다 (admission-policy.yaml). 조회가 안 되면 지키기 없이 계속한다"""
     try:
         rrs = kube.kueue(mgr).list_namespaced_custom_object(K.RR_GROUP, K.RR_VERSION, K.NAMESPACE, K.RR_PLURAL)["items"]
@@ -339,10 +340,10 @@ def relocation_holds(mgr, all_wls, clusters=None) -> dict:
         return {}
     placed = {kube.workload_owner(w)[1] for w in all_wls
               if (w.get("status") or {}).get("clusterName") or (w.get("status") or {}).get("nominatedClusterNames")}
-    out = {}
+    out, held = {}, {}   # held: 클러스터 -> 앞 재배치들이 지킨 GPU 합
     by_name = {c.name: c for c in clusters or []}
     new_sizes = {kube.workload_owner(w)[1]: sum(kube.workload_pods(w)) for w in all_wls}
-    for rr in rrs:
+    for rr in sorted(rrs, key=lambda r: (r.get("status") or {}).get("isolatedAt") or ""):
         st, spec = rr.get("status") or {}, rr.get("spec") or {}
         if st.get("phase") in RR_FINAL or spec.get("action") not in IN_PLACE:
             continue
@@ -351,11 +352,14 @@ def relocation_holds(mgr, all_wls, clusters=None) -> dict:
         if not (src and job_id and gen and since_at) or kube.since(since_at) > RELOCATION_HOLD_SECONDS:
             continue
         new = R.jobset_name(job_id, int(gen))
-        # 제출본이 생긴 뒤에는 부족한 원래 워커를 막지 않는다. 옛 실행 종료 전의 자리 보호는 유지한다.
-        if new in new_sizes and src in by_name and by_name[src].free_for(True) < new_sizes[new]:
+        if new in placed:   # 새 잡이 지명·입장했으면 그 자리는 이미 계산에 들어가 있음
             continue
-        if new not in placed:   # 새 잡이 지명·입장했으면 그 자리는 이미 계산에 들어가 있음
-            out[src] = new
+        gpus = new_sizes.get(new) or st.get("gpus") or MAX_JOB_GPUS
+        # 제출본이 생긴 뒤에는 부족한 원래 워커를 막지 않는다. 옛 실행 종료 전의 자리 보호는 유지한다.
+        if new in new_sizes and src in by_name and by_name[src].free_for(True) - held.get(src, 0) < gpus:
+            continue
+        out[new] = (src, gpus)
+        held[src] = held.get(src, 0) + gpus
     return out
 
 
@@ -641,24 +645,30 @@ def reconcile(mgr, workers):
     wls.sort(key=lambda w: (-(w["spec"].get("priority") or 0), w["metadata"]["creationTimestamp"]))
 
     # 찜한 워커 -> (찜한 잡이 복구 잡인지, 그 잡의 JobSet 이름). 앞 순서 잡의 찜만 뒤 잡을 막는다
-    # 진행 중인 재배치의 원래 클러스터는 재제출 잡(복구) 몫으로 미리 찜해 둔다
-    reserved = {c: (True, new) for c, new in relocation_holds(mgr, all_wls, clusters).items() if c in by_name}
+    reserved = {}
+    # 진행 중인 재배치의 원래 클러스터에서 재제출 잡이 쓸 GPU를 미리 빼 둔다: JobSet 이름 -> (클러스터, 뺀 내역)
+    seats = {new: (c, by_name[c].place(gpus, True))
+             for new, (c, gpus) in relocation_holds(mgr, all_wls, clusters).items() if c in by_name}
     training_reservations = {(w['metadata'].get('annotations') or {}).get(K.ANN_RESERVED): kube.workload_owner(w)[1]
                              for w in wls if not is_recovery(w)
                              and (w['metadata'].get('annotations') or {}).get(K.ANN_RESERVED)}
     for wl in wls:
         name = wl["metadata"]["name"]
+        owner = kube.workload_owner(wl)[1]
+        seat = seats.get(owner)
         try:
-            dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations)
+            dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations, seats)
         except Exception as e:  # noqa: BLE001  이 잡만 건너뛰고 뒤 잡은 계속 (한 잡이 계속 실패해도 전체가 안 멈춤)
             if isinstance(e, client.ApiException) and e.status == 404:
                 log.info("%s: 보는 사이 사라짐 (404), 건너뜀", name)
             else:
                 log.exception("%s: 이번 루프에서 건너뜀", name)
+            if seat and owner not in seats:   # 지명하다 실패 -> 풀었던 자리를 다시 뺀다
+                by_name[seat[0]].place(sum(seat[1][k] for k in ("recovery_free", "quota_free")), True)
             # 실패한 잡이 찜해 둔 워커는 이번 루프에도 지킨다
             pinned = (wl["metadata"].get("annotations") or {}).get(K.ANN_RESERVED)
             if pinned in by_name:
-                reserved.setdefault(pinned, (is_recovery(wl), kube.workload_owner(wl)[1]))
+                reserved.setdefault(pinned, (is_recovery(wl), owner))
     return clusters
 
 
@@ -703,7 +713,7 @@ def submission_ready(mgr, wl, ann):
     return submission_ack.ready(js, rr, owner_uid=owners[0]['uid'])
 
 
-def dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations=None):
+def dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations=None, seats=None):
     training_reservations = training_reservations or {}
     name = wl["metadata"]["name"]
     ann = kube.owner_annotations(mgr, wl)   # 조회 실패 = 예외 -> 이 잡은 이번 루프에서 건너뜀 (exclude 없이 보내지 않게)
@@ -732,9 +742,13 @@ def dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations=Non
     gpus = sum(kube.workload_pods(wl))
     rec = is_recovery(wl)
     # 앞 순서 잡이 찜한 워커는 뺀다. 복구 잡은 학습 잡의 찜은 무시하고, 다른 복구 잡의 찜만 지킨다.
-    # 재배치가 지켜 둔 클러스터는 그 재제출 잡 자신에게는 열려 있다
     owner = kube.workload_owner(wl)[1]
-    blocked = {c for c, (by_recovery, holder) in reserved.items() if (by_recovery or not rec) and holder != owner}
+    # 재배치가 지켜 둔 자리는 그 재제출 잡 자신에게는 빈 자리다. 다른 잡이 그 클러스터를 찜했어도 들어간다
+    home, used = (seats or {}).pop(owner, (None, None))
+    if home:
+        by_name[home].unplace(used)
+    blocked = {c for c, (by_recovery, holder) in reserved.items()
+               if (by_recovery or not rec) and holder != owner and c != home}
     exclude = csv(ann.get(K.ANN_EXCLUDE)) | blocked
     opts = dict(recovery=rec, target=ann.get(K.ANN_TARGET))
     preferred = ann.get(K.ANN_PREFERRED) if rec and ann.get(K.ANN_RECOVERY_ID) and not opts['target'] else None
