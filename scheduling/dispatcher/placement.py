@@ -56,17 +56,22 @@ class Cluster:
 
     def place(self, gpus: int, recovery: bool):
         """잡 하나가 이 클러스터에 들어갔다고 기록 (쿼터 + 노드). 같은 루프 안 이중 배정 방지.
-        복구 잡은 복구 몫·예비 노드부터 쓰고 모자라면 학습 몫·일반 노드에서. 학습 잡은 예비를 건드리지 않는다."""
+        복구 잡은 복구 몫·예비 노드부터 쓰고 모자라면 학습 몫·일반 노드에서. 학습 잡은 예비를 건드리지 않는다.
+        어디서 몇 장 뺐는지 돌려준다 (unplace로 되돌릴 때 씀)."""
         if recovery:
             own = min(gpus, max(self.recovery_free, 0))
-            self.recovery_free -= own
-            self.quota_free -= gpus - own
             spare = min(gpus, max(self.spare_free, 0))
-            self.spare_free -= spare
-            self.node_free -= gpus - spare
         else:
-            self.quota_free -= gpus
-            self.node_free -= gpus
+            own = spare = 0
+        used = {"recovery_free": own, "quota_free": gpus - own, "spare_free": spare, "node_free": gpus - spare}
+        for k, n in used.items():
+            setattr(self, k, getattr(self, k) - n)
+        return used
+
+    def unplace(self, used: dict):
+        """place가 뺀 만큼 되돌린다"""
+        for k, n in used.items():
+            setattr(self, k, getattr(self, k) + n)
 
 
 def eligible(c: Cluster, target=None, exclude=frozenset()) -> bool:
