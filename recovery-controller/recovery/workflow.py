@@ -231,7 +231,8 @@ class Workflow:
             if decision.get('reason'):
                 details['reason'] = decision['reason']
             return self.store.save(rid, state='OBSERVED', action=action, **details)
-        if state == 'RECEIVED' and e.get('job_id'):
+        if (state == 'RECEIVED' and e.get('job_id')
+                and (action in RELOCATION_ACTIONS or (is_straggler(e) and e.get('node') and e.get('generation')))):
             placement = self.store.placement(e['job_id'])
             if placement.get('user_stop_generation') == e.get('generation'):
                 return self.store.save(rid,state='IGNORED',action='NONE',reason='user_stopped_execution')
