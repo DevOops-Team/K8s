@@ -78,7 +78,7 @@ class FencingProgressInput:
         return self.writer.write(message, authenticated_producer='training')
 
     def reconcile(self, record, now):
-        if (not self.config['enabled'] or record.get('state') not in ('REQUESTED','SUBMITTED','RESUMING')
+        if (not self.config['enabled'] or record.get('state') not in ('REQUESTED','SUBMITTED','RESUMING','HOLD')
                 or not record['event'].get('job_id') or not whole(record.get('generation'))
                 or now < int(record.get('evidence_input_next_at',0))):
             return record

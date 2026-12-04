@@ -170,7 +170,7 @@ class JobRegistry:
     def reconcile(self, record):
         """Retry a deferred recovery placement for this active recovery (worker loop)."""
         event = record.get('event', {})
-        if (self.writer is None or record.get('state') not in ('REQUESTED', 'SUBMITTED', 'RESUMING')
+        if (self.writer is None or record.get('state') not in ('REQUESTED', 'SUBMITTED', 'RESUMING', 'HOLD')
                 or not event.get('job_id')):
             return False
         from integrations.fencing_input import normalise
