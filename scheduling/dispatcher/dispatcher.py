@@ -27,6 +27,9 @@
     relocator = 이번 회차에 펜싱한 요청 전부 옛 실행 종료 기록(devoops/recovery-stop-recorded)과 이 클러스터를 덮는
     종료 증거가 있고, 워커에 옛 JobSet Pod가 없고, 연결·ClusterQueue·학습/예비 GPU가 AUTO_UNFENCE_STABLE_SECONDS
     연속 정상 (GPU-341). 표시가 없거나 모르는 쪽이면 사람이 푼다. relocator 쪽은 AUTO_UNFENCE_RELOCATOR=dry-run이면 판정만 남긴다.
+  - 새 실행 기록 확인 (SUBMIT_ACK_REQUIRED=on): 복구 재제출 잡은 복구 컨트롤러가 펜싱 표에 NEW_RUN_SUBMITTED를 기록하고
+    재배치 요청에 devoops/recovery-submit-recorded=<새 JobSet UID>를 붙인 뒤에만 지명한다. 기다리는 동안 들어갈 자리는
+    지명한 것처럼 빼 둔다 (GPU-350).
   - 추적: 잡 JobSet에 devoops/traceparent(relocator가 재제출본에 남김)가 있으면 지명·찜을 그 trace의 span으로 보낸다.
     dispatcher.nominate = 관리 쿼터를 받은 시각(다시 지명이면 앞 지명 시각)부터 지명까지. 없으면 추적만 생략 (GPU-324).
 """
@@ -73,6 +76,9 @@ if RELOCATOR_UNFENCE not in ("on", "dry-run", "off"):
 UNFENCE_STABLE_SECONDS = int(os.getenv("AUTO_UNFENCE_STABLE_SECONDS", "300"))
 # 확인 사이가 이보다 벌어지면(루프 실패·멈춤) 연속으로 보지 않는다
 UNFENCE_STABLE_GAP = max(30, 6 * INTERVAL)
+# 복구 재제출 잡은 새 실행이 펜싱 표에 기록된 것을 확인한 뒤에만 지명 (GPU-350).
+# 복구 컨트롤러가 확인 주석을 붙이는 버전보다 먼저 켜면 모든 복구가 지명 단계에서 멈춘다 -> 기본 off
+SUBMIT_ACK_REQUIRED = os.getenv("SUBMIT_ACK_REQUIRED", "off").strip().lower() in ("1", "true", "on", "yes")
 RR_FINAL = {"Done", "Failed", "Duplicate"}
 RR_ENDED = RR_FINAL | {"Cancelled"}
 
@@ -439,13 +445,13 @@ def eks_off_ready(mgr, c, ann):
     return (False, "EKS 다시 만들어짐, " + ", ".join(blockers)) if blockers else (True, None)
 
 
-def list_rrs(mgr):
-    """재배치 요청 목록. 못 읽으면 None (relocator 펜싱은 풀지 않는다)"""
+def list_rrs(mgr, blocked="relocator 펜싱 자동 해제"):
+    """재배치 요청 목록. 못 읽으면 None (blocked = 못 읽어서 보류하는 일, 로그용)"""
     try:
         return kube.kueue(mgr).list_namespaced_custom_object(
             K.RR_GROUP, K.RR_VERSION, K.NAMESPACE, K.RR_PLURAL, _request_timeout=kube.TIMEOUT)["items"]
     except Exception as e:  # noqa: BLE001
-        log.warning("재배치 요청 조회 실패 -> relocator 펜싱 자동 해제 보류: %s", e)
+        log.warning("재배치 요청 조회 실패 -> %s 보류: %s", blocked, e)
         return None
 
 
@@ -673,6 +679,34 @@ def quota_wait(wl) -> int:
     return int(kube.since(c["lastTransitionTime"])) if c.get("lastTransitionTime") else 0
 
 
+def submit_ack_missing(mgr, wl, ann):
+    """복구 재제출 잡을 아직 지명하면 안 되는 이유. 지명해도 되면 None (GPU-350).
+    복구 ID·세대·작업이 같은 재배치 요청에 이 JobSet UID가 적힌 확인이 있어야 한다. 요청을 못 읽으면 막는다.
+    한 번 지명한 잡은 다시 보지 않는다: 나중에 워커에서 밀려나 다시 지명할 때 요청이 지워졌어도 멈추지 않게"""
+    recovery_id = ann.get(K.ANN_RECOVERY_ID)
+    if not SUBMIT_ACK_REQUIRED or not recovery_id or (wl["metadata"].get("annotations") or {}).get(K.ANN_NOMINATED_AT):
+        return None
+    owner = next((o for o in wl["metadata"].get("ownerReferences") or [] if o["kind"] == "JobSet"), {})
+    job_id, generation = R.parse_name(owner.get("name") or "")
+    if not owner.get("uid") or generation is None:
+        return "JobSet 이름·UID를 알 수 없음"
+    rrs = list_rrs(mgr, "복구 잡 지명")
+    if rrs is None:
+        return "재배치 요청 조회 실패"
+    old = f"{wl['metadata']['namespace']}/{R.jobset_name(job_id, generation - 1)}"
+    why = "재배치 요청 없음"
+    for rr in rrs:
+        spec, rr_ann = rr.get("spec") or {}, rr["metadata"].get("annotations") or {}
+        if (spec.get("requestId"), spec.get("toGeneration"), spec.get("jobRef")) != (recovery_id, generation, old):
+            continue
+        if rr_ann.get(K.ANN_CANCEL):
+            return "취소된 복구"
+        if rr_ann.get(K.ANN_SUBMIT_RECORDED) == owner["uid"]:
+            return None
+        why = "확인 주석의 JobSet UID가 다름" if rr_ann.get(K.ANN_SUBMIT_RECORDED) else "펜싱 표 NEW_RUN_SUBMITTED 기록 확인 대기"
+    return why
+
+
 def dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations=None):
     training_reservations = training_reservations or {}
     name = wl["metadata"]["name"]
@@ -746,6 +780,11 @@ def dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations=Non
         elif hold is not None:
             _unplaced.pop(name, None)
         return
+    missing = submit_ack_missing(mgr, wl, ann)
+    if missing:
+        by_name[pick].place(gpus, rec)   # 지명은 안 하고 자리만 빼 둔다: 기다리는 동안 뒤 잡이 가져가지 않게
+        wait_log(wl, missing)
+        return
     patch_nomination(mgr, wl, pick, tried)
     _unplaced.pop(name, None)
     renominate = bool(current)
@@ -788,6 +827,16 @@ def unplaced_reason(clusters, gpus, rec, exclude, target):
     if target and not parts:
         parts.append(f"target {target} 없음")
     return ", ".join(parts) or "워커 없음"
+
+
+def wait_log(wl, reason):
+    """새 실행 기록 확인을 기다리는 잡. 이유가 바뀌었거나 UNPLACED_LOG_SECONDS가 지났을 때만 남긴다"""
+    name, now = wl["metadata"]["name"], time.time()
+    last = _unplaced.get(name)
+    if last and last[0] == reason and now - last[1] < UNPLACED_LOG_SECONDS:
+        return
+    _unplaced[name] = (reason, now)
+    log.warning("%s (쿼터 뒤 %ds): 새 실행 기록 확인 전이라 지명 안 함 [%s]", name, quota_wait(wl), reason)
 
 
 def warn_unplaced(wl, gpus, reason):
@@ -910,6 +959,7 @@ def main():
              "on" if _tracer and _tracer.config["enabled"] else "off")
     log.info("펜싱 자동 해제: eks-off=%s relocator=%s stable=%ss queues=%s", AUTO_UNFENCE, RELOCATOR_UNFENCE,
              UNFENCE_STABLE_SECONDS, ",".join(UNFENCE_QUEUES))
+    log.info("복구 잡 지명 전 새 실행 기록 확인: %s", "on" if SUBMIT_ACK_REQUIRED else "off")
     log.info("쿼터 예약: enabled=%s bypass_light=%d bypass_recovery=%d", quota_hold.ENABLED,
              quota_hold.LIGHT_N, quota_hold.RECOVERY_N)
     while True:

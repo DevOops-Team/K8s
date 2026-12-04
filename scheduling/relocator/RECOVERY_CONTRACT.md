@@ -17,6 +17,8 @@ relocator는 EC2·S3·DynamoDB에 가지 않는다. 복구 정보는 복구 컨�
 | 4 | 복구 컨트롤러 | 펜싱 표에 `OLD_RUN_STOPPED` 조건부 기록 → RR에 `devoops/recovery-stop-recorded: "true"` |
 | 5 | relocator | 원본에서 6절 값만 바꿔 `job-{id}-g{새 세대 4자리}` 제출 → `status.recoveryProgress` = `NEW_RUN_SUBMITTED` + 새 JobSet 이름·UID |
 | 6 | 복구 컨트롤러 | 펜싱 표에 `NEW_RUN_SUBMITTED`·`new_jobset_name`·`new_jobset_uid` 조건부 기록 |
+| 6-1 | 복구 컨트롤러 | 6번 기록 성공 뒤 RR에 `devoops/recovery-submit-recorded: "<새 JobSet UID>"` (GPU-350, 컨트롤러 미구현) |
+| 6-2 | 디스패처 | `SUBMIT_ACK_REQUIRED=on`이면 6-1의 UID가 맞을 때만 새 잡을 워커에 지명 (기본 off) |
 | 7 | relocator | 새 잡 입장 확인 → `Done` |
 | 언제든 | 복구 컨트롤러 | 권한 잃음·이미 끝난 복구 → RR에 `devoops/recovery-cancel: "<이유>"` → relocator가 만든 JobSet 철회 → `Cancelled` |
 
@@ -49,6 +51,7 @@ relocator는 원본의 `metadata.namespace`가 요청 네임스페이스와 다�
 | 주석 | 값 | 의미 |
 | --- | --- | --- |
 | `devoops/recovery-stop-recorded` | `"true"` | 펜싱 표에 `OLD_RUN_STOPPED`를 기록함. 재제출해도 됨 |
+| `devoops/recovery-submit-recorded` | 관리 클러스터 새 JobSet UID | 펜싱 표에 `NEW_RUN_SUBMITTED`와 이 UID를 기록함. 디스패처가 새 잡을 워커에 지명해도 됨. 복구 ID·세대·작업은 RR spec으로 대조한다. 이름과 값은 복구 컨트롤러 담당과 합의 전 (GPU-350) |
 | `devoops/recovery-cancel` | 이유 문자열 | 취소. relocator는 새 세대 이름 JobSet 중 `devoops/recovery-id`가 이 요청인 것만 uid 조건으로 지우고 `Cancelled`. 철회 실패 시 다음 루프에서 다시 |
 | `devoops/traceparent` | W3C traceparent (`00-<trace-id 32>-<span-id 16>-<flags 2>`) | 선택. 복구 컨트롤러가 RR을 만들 때 한 번 쓰고 재시도 때 바꾸지 않는다(GPU-325). relocator는 유효하고 sampled면 이 문맥의 자식 span을 보낸다. 없거나 틀리면 추적만 생략하고 처리는 그대로 |
 
@@ -127,7 +130,7 @@ relocator 확인 (하나라도 어긋나면 쓰지 않고 지금처럼 `WaitingF
 코드는 `integrations/worker_stop.py`다. 컨트롤러는 `worker_stop_input` 설정이 켜져야 붙인다(기본 off).
 
 1. relocator는 관리 클러스터 옛 Workload가 사라지면(다시 지명될 일이 없으면) 바로 `status.phase=WaitingForStop`을 쓴다.
-   관리 Workload가 남아 있으면 `STOP_WAIT_SECONDS`가 지나도 `WaitingForStop`으로 두지 않고 `message`만 남긴다.
+   관리 Workload가 남아 있으면 `WaitingForStop`으로 두지 않고 기다리는 이유만 바로 `message`에 남긴다.
 2. 컨트롤러가 `status.sourceCluster`·`status.seenClusters` 합집합의 워커 전부에서 옛 JobSet 404, Workload·Pod 없음을 확인하고 주석을 붙인다.
 3. relocator 확인 (하나라도 어긋나면 쓰지 않고 기다림, 이유는 status `message`):
 
