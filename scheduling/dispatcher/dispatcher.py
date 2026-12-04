@@ -707,9 +707,11 @@ def dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations=Non
     training_reservations = training_reservations or {}
     name = wl["metadata"]["name"]
     ann = kube.owner_annotations(mgr, wl)   # 조회 실패 = 예외 -> 이 잡은 이번 루프에서 건너뜀 (exclude 없이 보내지 않게)
-    if is_recovery(wl) or ann.get(K.ANN_RECOVERY_ID):
-        if not submission_ready(mgr, wl, ann):
-            warn_unplaced(wl, sum(kube.workload_pods(wl)), 'NEW_RUN_SUBMITTED DB 기록 ACK 대기')
+    unrecorded = (is_recovery(wl) or ann.get(K.ANN_RECOVERY_ID)) and not submission_ready(mgr, wl, ann)
+    if unrecorded:
+        warn_unplaced(wl, sum(kube.workload_pods(wl)), 'NEW_RUN_SUBMITTED DB 기록 ACK 대기', "지명 안 함")
+        # 자리를 지킬 필요가 없으면 여기서 끝: 이미 지명한 몫은 계산에 들어가 있고, 오래 안 오는 ACK가 GPU를 묶지 않게 한다
+        if wl["status"].get("nominatedClusterNames") or quota_wait(wl) > RELOCATION_HOLD_SECONDS:
             return
     if ann.get(K.ANN_MANUAL) == "true":
         return
@@ -752,6 +754,14 @@ def dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations=Non
     pick = pick_from(exclude | tried)
     if pick is None and tried:
         pick = pick_from(exclude | set(current))
+    if unrecorded:
+        # 지명·찜은 적지 않고 이번 루프 계산에서만 자리를 뺀다: ACK를 기다리는 동안 뒤 학습 잡이 가져가지 않게 (GPU-350)
+        hold = None if pick else reserve(gpus, clusters, exclude=exclude, pinned=meta_ann.get(K.ANN_RESERVED), **opts)
+        if pick:
+            by_name[pick].place(gpus, rec)
+        elif hold:
+            reserved[hold] = (rec, owner)
+        return
     if pick is None or current == [pick]:
         if current:   # 다시 지명할 곳이 없음 -> 지금 지명 유지, 시각만 갱신 (매 루프 반복 방지)
             log.info("%s: 다른 워커도 자리 없음 -> %s 지명 유지", name, current)
@@ -824,7 +834,7 @@ def unplaced_reason(clusters, gpus, rec, exclude, target):
     return ", ".join(parts) or "워커 없음"
 
 
-def warn_unplaced(wl, gpus, reason):
+def warn_unplaced(wl, gpus, reason, what="보낼 워커도 찜할 워커도 없음"):
     """지명도 찜도 못 한 잡 경고. 이유가 바뀌었거나 UNPLACED_LOG_SECONDS가 지났을 때만 남긴다.
     예전에는 이 경우 로그가 없어서 펜싱이 남은 워커 때문에 잡이 68분 멈춘 걸 알 수 없었다 (2026-11-20)"""
     name = wl["metadata"]["name"]
@@ -833,8 +843,7 @@ def warn_unplaced(wl, gpus, reason):
     if last and last[0] == reason and now - last[1] < UNPLACED_LOG_SECONDS:
         return
     _unplaced[name] = (reason, now)
-    log.warning("%s (GPU %d, 쿼터 뒤 %ds): 보낼 워커도 찜할 워커도 없음 -> 대기 [%s]",
-                name, gpus, quota_wait(wl), reason)
+    log.warning("%s (GPU %d, 쿼터 뒤 %ds): " + what + " -> 대기 [%s]", name, gpus, quota_wait(wl), reason)
 
 
 def recovery_capacity(mgr, workers, payload):
