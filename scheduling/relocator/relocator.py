@@ -163,15 +163,16 @@ def accept(x: Ctx, all_rrs):
         x.save(phase="Failed", message=f"잡 {ns}/{name}의 Workload를 못 찾음", acceptedAt=kube.now_rfc3339())
         return False
     source = x.spec.get("sourceCluster") or ""   # 기록용 (디스패처 자리 지키기·EKS 끄기 검사가 읽음). 대상은 spec
-    old_exclude = ""
+    old_exclude, old_uid = "", ""   # old_uid "" = 접수 때 이미 없음. 나중에 같은 이름이 보이면 다시 만든 것
     try:
         old = x.co.get_namespaced_custom_object(K.JOBSET_GROUP, K.JOBSET_VERSION, ns, "jobsets", name)
         old_exclude = (old["metadata"].get("annotations") or {}).get(K.ANN_EXCLUDE, "")
+        old_uid = old["metadata"].get("uid") or ""
     except client.ApiException as e:
         if e.status != 404:
             raise
     x.save(phase="Accepted", sourceCluster=source, jobId=job_id, fromGeneration=old_gen, toGeneration=to_gen,
-           oldExclude=old_exclude, acceptedAt=kube.now_rfc3339(), message="접수",
+           oldExclude=old_exclude, oldJobUid=old_uid, acceptedAt=kube.now_rfc3339(), message="접수",
            seenClusters=sorted(set(x.st.get("seenClusters") or []) | copy_clusters(wl)),
            **({"gpus": sum(kube.workload_pods(wl))} if wl.get("spec", {}).get("podSets") else {}))
     log.info("%s: 접수 %s %s/%s (원래 클러스터 %s, 세대 %s -> %s)", x.name, x.spec["action"], ns, name,
@@ -735,10 +736,12 @@ def withdraw(x: Ctx, ns, name, uid):
 
 def cancel_all_generations(x: Ctx, label):
     """명시적 취소: 옛·새 세대 JobSet을 철회하고 관리 클러스터에서 사라질 때까지 기다린 뒤 Cancelled.
-    워커 사본은 MultiKueue가 지우고, 워커 쪽 종료 확인은 복구 컨트롤러 몫이다 (relocator는 워커를 조회하지 않음, GPU-303)"""
+    워커 사본은 MultiKueue가 지우고, 워커 쪽 종료 확인은 복구 컨트롤러 몫이다 (relocator는 워커를 조회하지 않음, GPU-303).
+    기록해 둔 UID와 다르면 같은 이름으로 다시 만든 실행이므로 지우지 않는다 (GPU-305)"""
     ns, old_name = x.job()
     new_name = R.jobset_name(x.job_id(), x.to_gen())
-    for name, generation in ((old_name, x.old_gen()), (new_name, x.to_gen())):
+    waiting = []
+    for name, generation, key in ((old_name, x.old_gen(), "oldJobUid"), (new_name, x.to_gen(), "newJobUid")):
         try:
             job = x.co.get_namespaced_custom_object(K.JOBSET_GROUP, K.JOBSET_VERSION, ns, "jobsets", name)
         except client.ApiException as exc:
@@ -751,9 +754,17 @@ def cancel_all_generations(x: Ctx, label):
                  and str(labels.get(K.LABEL_GENERATION)) == str(generation))
         if name == new_name:
             owned = owned and (meta.get("annotations") or {}).get(K.ANN_RECOVERY_ID) == x.spec["requestId"]
+        if key in x.st:
+            owned = owned and meta["uid"] == x.st[key]
+        elif name == old_name and x.st.get("stoppedAt"):   # UID 기록 전 버전이 접수한 요청: 옛 실행은 이미 종료 확인됨
+            owned = False
+        elif owned:
+            x.save(**{key: meta["uid"]})   # 지우기 전에 남겨야 다음 루프에서 다시 만든 것과 구분된다
         if not owned or not withdraw(x, ns, name, meta["uid"]):
-            x.save(message=f"{label}: {ns}/{name} 소유권 또는 삭제 확인 대기")
-            return
+            waiting.append(f"{ns}/{name}")   # 하나가 막혀도 나머지는 정리한다
+    if waiting:
+        x.save(message=f"{label}: {', '.join(waiting)} 소유권 또는 삭제 확인 대기")
+        return
     for name in (old_name, new_name):
         gone, why = gone_on_manager(x, ns, name)
         if not gone:

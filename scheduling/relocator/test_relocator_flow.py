@@ -713,8 +713,8 @@ class ExplicitCancel(unittest.TestCase):
 
     def test_every_stage_removes_what_exists(self):
         old, new = jobset(1), jobset(2, "r1")
-        isolated = dict(acceptedAt="t", isolatedAt="t")
-        submitted = dict(isolated, **stopped(resubmittedAt="t", newJob="training/job-abc-g0002"))
+        isolated = dict(acceptedAt="t", isolatedAt="t", oldJobUid="uid-1")
+        submitted = dict(isolated, **stopped(resubmittedAt="t", newJob="training/job-abc-g0002", newJobUid="uid-2"))
         stages = {
             "접수 전": ([old], {}),
             "격리 뒤": ([old], isolated),
@@ -750,12 +750,43 @@ class ExplicitCancel(unittest.TestCase):
     @mock.patch.object(relocator.time, "sleep")
     def test_delete_failure_then_next_leader_finishes(self, _sleep):
         co = Store(jobset(1), jobset(2, "r1"), delete_error=client.ApiException(status=500))
-        self.run_step(co, K.CANCEL_USER_STOP, **stopped())
+        self.run_step(co, K.CANCEL_USER_STOP, **stopped(oldJobUid="uid-1"))
         self.assertNotEqual(co.status.get("phase"), "Cancelled")
         self.assertEqual(len(co.jobsets), 2)
         co.delete_error = None
         self.run_step(co, K.CANCEL_USER_STOP, **co.status)   # 새 Ctx = 재시작·리더 교체
         self.assertEqual((co.status["phase"], co.jobsets), ("Cancelled", {}))
+
+    def test_recreated_jobset_is_kept(self):
+        """기록한 UID와 다르면 이름·라벨·복구 ID가 같아도 지우지 않고, 나머지 하나는 정리한다"""
+        uids = dict(oldJobUid="uid-1", newJobUid="uid-2")
+        cases = {
+            "옛 세대 재생성": (1, dict(stopped(), **uids), ["uid-2"]),
+            "새 세대 재생성": (2, dict(stopped(), **uids), ["uid-1"]),
+            "접수 때 옛 잡 없음": (1, dict(stopped(), **dict(uids, oldJobUid="")), ["uid-2"]),
+            "UID 기록 전 버전이 접수": (1, stopped(newJobUid="uid-2"), ["uid-2"]),
+        }
+        for label, (generation, status, deleted) in cases.items():
+            with self.subTest(label):
+                old, new = jobset(1), jobset(2, "r1")
+                (old if generation == 1 else new)["metadata"]["uid"] = "recreated"
+                co = self.run_step(Store(old, new), K.CANCEL_USER_STOP, **status)
+                self.assertEqual([d[2] for d in co.deleted], deleted)
+                self.assertNotEqual(co.status.get("phase"), "Cancelled")
+
+    def test_cancel_before_accept_then_recreated(self):
+        """접수 전 취소도 지우기 전에 UID를 남겨, 다음 루프에서 다시 만든 잡을 지우지 않는다"""
+        co = Store(jobset(1))
+        with mock.patch.object(relocator, "gone_on_manager", return_value=(False, "남아 있음")):
+            x = ctx(co, annotations={K.ANN_CANCEL: K.CANCEL_USER_STOP})
+            relocator.step(x, [x.rr])
+        self.assertEqual(co.status["oldJobUid"], "uid-1")
+        again = jobset(1)
+        again["metadata"]["uid"] = "recreated"
+        co.jobsets[again["metadata"]["name"]] = again
+        self.run_step(co, K.CANCEL_USER_STOP, **co.status)
+        self.assertEqual([d[2] for d in co.deleted], ["uid-1"])
+        self.assertNotEqual(co.status.get("phase"), "Cancelled")
 
     def test_never_deletes_jobset_of_others(self):
         for foreign in (jobset(1, job_id="other"), jobset(2, "other-recovery")):

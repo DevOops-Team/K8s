@@ -52,7 +52,7 @@ relocator는 원본의 `metadata.namespace`가 요청 네임스페이스와 다�
 | `devoops/recovery-cancel` | 이유 문자열 | 취소. relocator는 새 세대 이름 JobSet 중 `devoops/recovery-id`가 이 요청인 것만 uid 조건으로 지우고 `Cancelled`. 철회 실패 시 다음 루프에서 다시 |
 | `devoops/traceparent` | W3C traceparent (`00-<trace-id 32>-<span-id 16>-<flags 2>`) | 선택. 복구 컨트롤러가 RR을 만들 때 한 번 쓰고 재시도 때 바꾸지 않는다(GPU-325). relocator는 유효하고 sampled면 이 문맥의 자식 span을 보낸다. 없거나 틀리면 추적만 생략하고 처리는 그대로 |
 
-- 취소 이유가 아래 값이면 옛 세대와 새 세대 JobSet을 모두 uid 조건으로 지우고, 관리 클러스터에서 JobSet·Workload·Pod가 사라진 뒤 `Cancelled`가 된다(GPU-305). 그 전까지는 phase를 그대로 두고 `message`에 기다리는 이유를 적는다. 이 요청의 것인지 확인되지 않는 JobSet은 지우지 않고 기다린다.
+- 취소 이유가 아래 값이면 옛 세대와 새 세대 JobSet을 모두 uid 조건으로 지우고, 관리 클러스터에서 JobSet·Workload·Pod가 사라진 뒤 `Cancelled`가 된다(GPU-305). 그 전까지는 phase를 그대로 두고 `message`에 기다리는 이유를 적는다. 이 요청의 것인지 확인되지 않거나, status에 기록한 UID(`oldJobUid`·`newJobUid`)와 달라 같은 이름으로 다시 만든 것으로 보이는 JobSet은 지우지 않고 기다린다.
   - `user_stop`: 사용자가 학습을 중단함
   - `operator_cancel`: 운영자가 이 복구를 명시적으로 취소함
   - `observe_mode_cancel`: 복구 컨트롤러가 이 값을 더 보내지 않게 되면 지운다
@@ -178,7 +178,7 @@ relocator 확인 (하나라도 어긋나면 쓰지 않고 지금처럼 `WaitingF
 
 - `OLD_RUN_STOPPED`일 때는 `newJobSet`이 없다. `NEW_RUN_SUBMITTED`에서도 `oldRunStopEvidence`는 처음 값 그대로다.
 - `newJobSet.uid`는 관리 클러스터 JobSet UID다(MultiKueue 워커 사본 UID 아님).
-- 기록용 status 필드(`newJobUid`, `cancelledAt` 등)는 판단에 쓰지 않는다.
+- 기록용 status 필드(`newJobUid`, `cancelledAt` 등)는 판단에 쓰지 않는다. 예외: 명시적 취소 때 `oldJobUid`·`newJobUid`를 삭제를 막는 데만 쓴다.
 - status `phase`에 `Cancelled`가 추가됐다.
 
 ## 5. 알려진 차이 (복구 컨트롤러 담당과 확인할 것)
