@@ -61,12 +61,34 @@ class Store:
         self.max_recovery_attempts = max_recovery_attempts
         self.table = table  # Our durable event inbox and placement/template metadata.
         self.fencing = fencing_table  # Hyunsu's table: PK job_id, sole generation/owner authority.
+    def attach_straggler_recheck(self, record, source):
+        """CAS fresh classifier facts onto an unstarted capacity HOLD; preserve event/digest."""
+        names = {'#s':'state', '#r':'reason', '#e':'event', '#g':'generation'}
+        values = {':held':'HOLD', ':reason':record['reason'], ':gen':record['event']['generation'],
+                  ':source':dynamo_value(source), ':zero':0}
+        condition = '#s=:held AND #r=:reason AND #e.#g=:gen AND attribute_not_exists(relocation_request)'
+        if 'straggler_recheck_source' in record:
+            condition += ' AND straggler_recheck_source=:previous'
+            values[':previous'] = record['straggler_recheck_source']
+        else:
+            condition += ' AND attribute_not_exists(straggler_recheck_source)'
+        try:
+            result = self.table.update_item(Key={'pk':'event#'+record['event']['event_id']},
+                UpdateExpression='SET straggler_recheck_source=:source, hold_poll_next_at=:zero',
+                ConditionExpression=condition, ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values, ReturnValues='ALL_NEW')
+        except Exception as exc:
+            if getattr(exc, 'response', {}).get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
+                return self.get(record['event']['event_id'])
+            raise
+        return inbox_record(result['Attributes'])
+
     def resume_hold(self, record, **values):
         """CAS a recheck result against the exact HOLD/approval inspected by the leader."""
         names = {'#state': 'state', '#reason': 'reason'}
         args = {':held': 'HOLD', ':reason': record.get('reason')}
         condition = '#state=:held AND #reason=:reason'
-        for field in ('hold_recheck_request', 'hold_recheck_consumed'):
+        for field in ('hold_recheck_request', 'hold_recheck_consumed', 'straggler_recheck_source', 'straggler_recheck_consumed'):
             if field in record:
                 name, value = '#' + field, ':' + field
                 names[name] = field

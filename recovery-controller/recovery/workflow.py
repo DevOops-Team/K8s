@@ -179,7 +179,8 @@ class Workflow:
         return None if available else 'straggler_capacity_insufficient'
 
     def tick(self, record, monitoring_hold=False):
-        e = record['event']
+        from recovery.straggler_recheck import effective_event
+        e = effective_event(record)
         rid = e['event_id']
         decision = plan(e)
         action = decision['suggested_action']

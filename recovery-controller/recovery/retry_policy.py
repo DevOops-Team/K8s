@@ -69,12 +69,14 @@ class Runner:
                           prior_reason=record.get('reason'), observed_phase=phase,
                           observed_at=now, checked_by='recovery-controller',
                           basis=progress.get('basis', 'relocator-owned fencing phase'),
+                          source_event_id=progress.get('straggler_source_id'),
                           approval=record.get('hold_recheck_request') if progress.get('basis', '').startswith('operator') else None))
         resume = getattr(self.store, 'resume_hold', None)
         save = (lambda **values: resume(record, **values)) if resume else (lambda **values: self.store.save(rid, **values))
         return save(state=progress.get('state', 'REQUESTED'), action=progress['action'],
                                hold_recheck_consumed=(record.get('hold_recheck_request') or {}).get('id'),
                                hold_configuration_retry=progress.get('configuration_retry', False),
+                               straggler_recheck_consumed=progress.get('straggler_source_id', record.get('straggler_recheck_consumed')),
                                reason='continuing same recovery after verified HOLD resolution',
                                stage=phase, waiting_phase=phase, stopped_stage=None,
                                budget_stage=budget, stage_started_at=now, api_attempts=0,
@@ -119,6 +121,20 @@ class Runner:
                                          relocation_cancelled=False, relocation_cancel_reason=reason,
                                          relocation_cancel_next_at=0)
             return self.workflow.retry_cancel(record, now)
+        if getattr(self.workflow, 'execute', False) and not monitoring_hold and record['state'] == 'RECEIVED':
+            from recovery.straggler_recheck import reconcile as straggler_reconcile
+            # Link reads never grant authority. Retry an unavailable scan with durable
+            # backoff instead of treating an incomplete lookup as no existing HOLD.
+            if now < int(record.get('straggler_link_next_at', 0)):
+                return record
+            try:
+                linked = straggler_reconcile(self, record, now)
+            except Exception as exc:
+                errors = int(record.get('straggler_link_errors', 0)) + 1
+                return self.store.save(rid, straggler_link_errors=errors, straggler_link_error=type(exc).__name__,
+                                       straggler_link_next_at=now + min(300, 5 * 2 ** min(errors - 1, 6)))
+            if linked is not None:
+                return linked
         if record['state'] == 'HOLD':
             record = self.poll_held(record, now, monitoring_hold)
         finish = record['state'] == 'RECOVERED'

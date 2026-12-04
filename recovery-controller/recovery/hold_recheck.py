@@ -24,7 +24,8 @@ def approval(record, now):
 def inspect(workflow, record, now):
     if not workflow.execute or record.get('relocation_cancelled') is not None:
         return None
-    event = record['event']
+    from recovery.straggler_recheck import effective_event, fresh_source, CAPACITY_HOLDS
+    event = effective_event(record)
     if not event.get('job_id') or type(event.get('generation')) is not int:
         return None  # Never guess the job or execution identity.
     fence = workflow.store.fencing_record(event['job_id'])
@@ -36,6 +37,7 @@ def inspect(workflow, record, now):
         return None
     reason = record.get('reason', '')
     approved = approval(record, now)
+    refreshed = reason in CAPACITY_HOLDS and fresh_source(record, now)
     if record.get('relocation_request'):
         # Existing stop-barrier handling remains authoritative. A timeout is not proof.
         if not own or fence.get('recovery_phase') not in ('NEW_RUN_SUBMITTED', 'RESUMING'):
@@ -71,7 +73,7 @@ def inspect(workflow, record, now):
                     generation=old + 1, basis='verified current placement and training progress')
     # Before claim: retry only after actual dependencies validate, or a one-shot
     # operator request. All normal policy/identity/retry-limit checks run again.
-    if reason not in METADATA and not approved:
+    if reason not in METADATA and not approved and not refreshed:
         return None
     if own and fence.get('recovery_phase') not in ('CLAIMED', 'GENERATION_ADVANCED'):
         return None
@@ -95,9 +97,11 @@ def inspect(workflow, record, now):
     if reason.startswith('straggler_'):
         # A capacity recovery alone does not prove that an old slowdown persists.
         # An operator can attest the current condition without a new Kafka event.
-        if not approved or workflow.straggler_hold_reason(event):
+        if not (approved or refreshed) or workflow.straggler_hold_reason(event):
             return None
     return dict(state='CLAIMED' if own else 'RECEIVED', phase='CLAIMED' if own else 'RECEIVED',
                 action=workflow.recovery_action(record), generation=fence['generation'],
-                basis='operator requested policy recheck' if approved else 'registered dependencies now valid',
+                basis=('fresh classifier straggler recheck' if refreshed else
+                       'operator requested policy recheck' if approved else 'registered dependencies now valid'),
+                straggler_source_id=record['straggler_recheck_source']['event_id'] if refreshed else None,
                 configuration_retry=bool(approved and record.get('failure_class') in ('INIT_NON_TRANSIENT_FAILURE', 'CONFIG_MISMATCH', 'REGISTRATION_MISSING')))
