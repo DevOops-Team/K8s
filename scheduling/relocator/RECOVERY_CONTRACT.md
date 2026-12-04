@@ -127,7 +127,7 @@ relocator 확인 (하나라도 어긋나면 쓰지 않고 지금처럼 `WaitingF
 코드는 `integrations/worker_stop.py`다. 컨트롤러는 `worker_stop_input` 설정이 켜져야 붙인다(기본 off).
 
 1. relocator는 관리 클러스터 옛 Workload가 사라지면(다시 지명될 일이 없으면) 바로 `status.phase=WaitingForStop`을 쓴다.
-   관리 Workload가 남아 있으면 `STOP_WAIT_SECONDS`가 지나도 `WaitingForStop`으로 두지 않고 `message`만 남긴다.
+   관리 Workload가 남아 있으면 `WaitingForStop`으로 두지 않고 기다리는 이유만 바로 `message`에 남긴다.
 2. 컨트롤러가 `status.sourceCluster`·`status.seenClusters` 합집합의 워커 전부에서 옛 JobSet 404, Workload·Pod 없음을 확인하고 주석을 붙인다.
 3. relocator 확인 (하나라도 어긋나면 쓰지 않고 기다림, 이유는 status `message`):
 
@@ -334,6 +334,8 @@ DB 쓰기가 실패하면 ACK를 쓰지 않는다. DB 성공 후 PATCH가 실패
 - Workload owner UID = 현재 JobSet UID = ACK JobSet UID.
 - 복구 ID, 새 세대, JobSet 이름, RR UID, RR spec의 이전 JobSet과 status의 새 JobSet이 일치.
 - 첫 ACK가 있고 RR progress가 NEW_RUN_SUBMITTED이며 취소/실패/중복 RR이 아님.
+
+ACK를 기다리는 동안 들어갈 자리는 쿼터를 받은 뒤 `RELOCATION_HOLD_SECONDS`(300초)까지 지명 없이 계산에서만 빼 둔다. 뒤 학습 잡이 가져가지 않게 한다(GPU-350).
 
 ACK 누락·형식 오류·다른 UID는 대기 이유를 즉시 남긴다. API 조회 실패도 배정하지 않고 다음 루프에 재확인한다. 일반 학습 제출은 이 ACK를 요구하지 않는다. recovery-id가 누락된 복구 우선순위 작업은 우회하지 않고 대기한다. 옛 템플릿에서 ACK/request 주석은 재제출본으로 상속하지 않는다. 예전 relocator가 만든 JobSet에 request 이름 주석이 없으면 기존 결정적 RR 이름(`recovery-` + requestId SHA256 앞 40자리)으로 조회한다.
 

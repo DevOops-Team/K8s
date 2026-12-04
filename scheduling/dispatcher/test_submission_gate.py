@@ -49,5 +49,24 @@ class GateTests(unittest.TestCase):
     def test_cancelled_rr_is_not_authorized(self):
         self.rr['metadata']['annotations'][K.ANN_CANCEL]='authority lost'
         self.assertEqual(self.dispatch(),(0,0))
+    def loop(self, free, waited=10, gpus=1):
+        """복구 잡은 ACK 대기, 뒤에 온 학습 잡(1장)이 어디로 가는지"""
+        rec=wl('job-abc-g0002',gpus,'T1',priority=K.RECOVERY_PRIORITY_VALUE);train=wl('train',1,'T2');got={}
+        D._unplaced.clear()
+        with patch.object(D,'submission_ready',return_value=False),patch.object(D,'quota_wait',return_value=waited), \
+             patch.object(D,'cluster_state',return_value=[cl('eks-a',free)]),patch.object(D,'relocation_holds',return_value={}), \
+             patch.object(D.kube,'list_workloads',return_value=[rec,train]),patch.object(D.quota_hold,'ENABLED',False), \
+             patch.object(D.kube,'owner_annotations',side_effect=lambda _a,w:self.ann if w is rec else {}), \
+             patch.object(D,'set_reserved') as reserve, \
+             patch.object(D,'patch_nomination',side_effect=lambda _m,w,c,_t:got.__setitem__(w['metadata']['name'],c)):
+            D.reconcile(None,None)
+        self.assertNotIn('job-abc-g0002',[c.args[1]['metadata']['name'] for c in reserve.call_args_list])
+        return got
+    def test_waiting_recovery_keeps_its_seat(self):
+        self.assertEqual(self.loop(1),{})
+        self.assertEqual(self.loop(2),{'train':'eks-a'})       # 남는 자리는 쓴다
+        self.assertEqual(self.loop(1,gpus=2),{})               # 아직 자리가 모자라도 뒤 잡이 메우지 않는다
+    def test_seat_is_released_after_hold_limit(self):
+        self.assertEqual(self.loop(1,waited=D.RELOCATION_HOLD_SECONDS+1),{'train':'eks-a'})
     def test_no_recovery_identity_cannot_bypass_gate(self):
         self.ann={};self.assertEqual(self.dispatch(),(0,0))
