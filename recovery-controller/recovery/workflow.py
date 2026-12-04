@@ -207,7 +207,7 @@ class Workflow:
         # Explicit, scoped operator recheck after correcting non-transient S3/config
         # failures. Original event/detail remain immutable. Identity checks still run.
         if (init and record.get('hold_configuration_retry') is True
-                and init['failure_class'] == 'INIT_NON_TRANSIENT_FAILURE'):
+                and init['failure_class'] in ('INIT_NON_TRANSIENT_FAILURE', 'CONFIG_MISMATCH', 'REGISTRATION_MISSING')):
             init = dict(init, action='RETRY_GROUP', reason='operator verified configuration correction')
             action = 'RETRY_GROUP'
         if init and state == 'RECEIVED':
@@ -221,7 +221,7 @@ class Workflow:
                 return self.store.save(rid, state='STALE', action='NONE', reason='stale init generation')
             if init['action'] == 'HOLD':
                 return self.store.save(rid, state='HOLD', action='HOLD', reason=init['reason'])
-            if e['exit_code'] in (4, 7) and not own_replay:
+            if (e['exit_code'] in (4, 7) or record.get('hold_configuration_retry') is True) and not own_replay:
                 placement = self.store.placement(e['job_id'])
                 expected_uid = fence.get('new_jobset_uid') if fence.get('recovery_id') else placement.get('jobset_uid')
                 expected_cluster = fence.get('owner') or placement.get('cluster')

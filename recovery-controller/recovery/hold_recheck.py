@@ -49,7 +49,8 @@ def inspect(workflow, record, now):
             return None
         fence = workflow.store.fencing_record(event['job_id'])
         if (fence.get('recovery_id') != rid or fence.get('generation') != old + 1
-                or fence.get('recovery_from_gen') != old or fence.get('recovery_to_gen') != old + 1):
+                or fence.get('recovery_from_gen') != old or fence.get('recovery_to_gen') != old + 1
+                or fence.get('recovery_phase') not in ('NEW_RUN_SUBMITTED', 'RESUMING')):
             return None
         job = workflow.store.context(event, recovering=True)
         if not job:
@@ -99,4 +100,4 @@ def inspect(workflow, record, now):
     return dict(state='CLAIMED' if own else 'RECEIVED', phase='CLAIMED' if own else 'RECEIVED',
                 action=workflow.recovery_action(record), generation=fence['generation'],
                 basis='operator requested policy recheck' if approved else 'registered dependencies now valid',
-                configuration_retry=bool(approved and record.get('failure_class') == 'INIT_NON_TRANSIENT_FAILURE'))
+                configuration_retry=bool(approved and record.get('failure_class') in ('INIT_NON_TRANSIENT_FAILURE', 'CONFIG_MISMATCH', 'REGISTRATION_MISSING')))
