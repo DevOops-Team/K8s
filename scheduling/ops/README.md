@@ -51,14 +51,14 @@ patch에는 읽을 때의 `resourceVersion`을 붙이므로, 디스패처가 읽
 
 relocator 펜싱(장애복구 `evacuateCluster`)의 조건은 `scheduling/README.md` "펜싱 자동 해제"에 있다.
 요약: 이번 회차에 펜싱한 요청 전부 옛 실행 종료가 기록되고 이 클러스터를 덮는 종료 증거가 있음, 워커에 옛 JobSet Pod 없음,
-연결·ClusterQueue·학습/예비 GPU 정상이 300초 연속. `AUTO_UNFENCE_RELOCATOR=dry-run`이면 판정·로그만 남긴다.
+연결·ClusterQueue·학습/예비 GPU 정상이 300초 연속. 기본은 `AUTO_UNFENCE_RELOCATOR=dry-run`(판정·로그만)이다.
 
 디스패처가 보는 준비 항목은 MultiKueueCluster Active, 워커 접속, ClusterQueue 두 개, 예비 GPU다.
 Deployment·LocalQueue·클러스터 이름 ConfigMap·relocator ServiceAccount는 디스패처 워커 권한 밖이라 보지 않는다.
 이 항목까지 확인하려면 아래 `on-check`를 실행한다. `--unfence` 수동 경로는 그대로 쓸 수 있다.
 
 디스패처 환경변수: `AUTO_UNFENCE_ENABLED`(기본 `true`, EKS OFF 표시. 끄면 표시만 남고 사람이 지운다),
-`AUTO_UNFENCE_RELOCATOR`(기본 `on`, relocator 표시. `on`·`dry-run`·`off`),
+`AUTO_UNFENCE_RELOCATOR`(기본 `dry-run`, relocator 표시. `on`·`dry-run`·`off`),
 `AUTO_UNFENCE_STABLE_SECONDS`(기본 `300`, relocator 조건 연속 시간), `AUTO_UNFENCE_QUEUES`(기본 `train-cq,recovery-cq`).
 
 ```sh
