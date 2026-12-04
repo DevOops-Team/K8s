@@ -5,7 +5,8 @@
   relocator (진짜 컨트롤러)    격리 -> 옛 실행 종료 확인 -> status.recoveryProgress(OLD_RUN_STOPPED)
   복구 컨트롤러 (여기서 흉내)  펜싱 기록에 OLD_RUN_STOPPED -> RR에 devoops/recovery-stop-recorded=true
   relocator                    재제출 -> status.recoveryProgress(NEW_RUN_SUBMITTED + 새 JobSet 이름·UID)
-  복구 컨트롤러 (여기서 흉내)  펜싱 기록에 NEW_RUN_SUBMITTED·new_jobset_name/uid
+  복구 컨트롤러 (여기서 흉내)  펜싱 기록에 NEW_RUN_SUBMITTED·new_jobset_name/uid -> RR에 devoops/recovery-submit-recorded=<uid>
+  디스패처 (진짜 컨트롤러)     그 확인을 보고 새 잡을 워커에 지명 (GPU-350)
 흉내는 RR을 읽을 때마다(rr()) 한 번씩 돈다. relocator는 펜싱 기록·원본 저장소를 보지 않는다.
 kind에서 펜싱 기록·원본은 scheduling-local-store의 ConfigMap recovery-fencing-<작업ID>·recovery-code-<작업ID>.
 """
@@ -132,6 +133,17 @@ def project(kube, obj):
     ann = obj["metadata"].get("annotations") or {}
     if obj["metadata"]["name"] not in HOLD_ACK and ann.get(K.ANN_STOP_RECORDED) != "true":
         ack_stop(kube, obj["metadata"]["name"])
+    recorded = data.get("new_jobset_uid") or rec.get("new_jobset_uid")
+    if new.get("uid") and recorded == new["uid"] and ann.get(K.ANN_SUBMIT_RECORDED) != recorded:
+        ack_submit(kube, obj["metadata"]["name"], recorded)
+
+
+def ack_submit(kube, name, uid):
+    """복구 컨트롤러 흉내: 펜싱 기록에 NEW_RUN_SUBMITTED를 남겼다는 확인 -> 디스패처가 새 잡을 지명해도 됨 (GPU-350)"""
+    kube.co.patch_namespaced_custom_object(K.RR_GROUP, K.RR_VERSION, NS, K.RR_PLURAL, name,
+                                           {"metadata": {"annotations": {K.ANN_SUBMIT_RECORDED: uid}}},
+                                           _request_timeout=T)
+    log.info("  (복구 컨트롤러 흉내) RR %s에 %s=%s", name, K.ANN_SUBMIT_RECORDED, uid)
 
 
 def ack_stop(kube, name):

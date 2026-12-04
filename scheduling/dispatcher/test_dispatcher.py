@@ -11,14 +11,19 @@ from placement import Cluster
 
 # 쿼터 예약은 기본 켜짐이지만 여기서는 지명·찜 동작만 본다 (쿼터 예약은 test_quota_hold.py)
 _quota_hold_off = mock.patch.object(D.quota_hold, "ENABLED", False)
+# 새 실행 기록 확인도 기본 켜짐이지만 SubmitAck에서만 본다 (GPU-350)
+SUBMIT_ACK_DEFAULT = D.SUBMIT_ACK_REQUIRED
+_submit_ack_off = mock.patch.object(D, "SUBMIT_ACK_REQUIRED", False)
 
 
 def setUpModule():
     _quota_hold_off.start()
+    _submit_ack_off.start()
 
 
 def tearDownModule():
     _quota_hold_off.stop()
+    _submit_ack_off.stop()
 
 
 def wl(name, gpus, created, *, priority=100, reserved=None, nominated=None):
@@ -170,8 +175,10 @@ class SubmitAck(unittest.TestCase):
             self.run_loop(clusters or [cl("worker1", 1)], [w or self.rec_wl(), *others], owner)
         return self.nominated
 
-    def test_off_by_default_nominates_without_ack(self):
-        self.assertFalse(D.SUBMIT_ACK_REQUIRED)
+    def test_on_by_default(self):
+        self.assertTrue(SUBMIT_ACK_DEFAULT)
+
+    def test_off_nominates_without_ack(self):
         self.assertEqual(self.loop([], required=False), {self.JOB: "worker1"})
         self.listed.assert_not_called()
 

@@ -27,7 +27,7 @@
     relocator = 이번 회차에 펜싱한 요청 전부 옛 실행 종료 기록(devoops/recovery-stop-recorded)과 이 클러스터를 덮는
     종료 증거가 있고, 워커에 옛 JobSet Pod가 없고, 연결·ClusterQueue·학습/예비 GPU가 AUTO_UNFENCE_STABLE_SECONDS
     연속 정상 (GPU-341). 표시가 없거나 모르는 쪽이면 사람이 푼다. relocator 쪽은 AUTO_UNFENCE_RELOCATOR=dry-run이면 판정만 남긴다.
-  - 새 실행 기록 확인 (SUBMIT_ACK_REQUIRED=on): 복구 재제출 잡은 복구 컨트롤러가 펜싱 표에 NEW_RUN_SUBMITTED를 기록하고
+  - 새 실행 기록 확인 (SUBMIT_ACK_REQUIRED, 기본 on): 복구 재제출 잡은 복구 컨트롤러가 펜싱 표에 NEW_RUN_SUBMITTED를 기록하고
     재배치 요청에 devoops/recovery-submit-recorded=<새 JobSet UID>를 붙인 뒤에만 지명한다. 기다리는 동안 들어갈 자리는
     지명한 것처럼 빼 둔다 (GPU-350).
   - 추적: 잡 JobSet에 devoops/traceparent(relocator가 재제출본에 남김)가 있으면 지명·찜을 그 trace의 span으로 보낸다.
@@ -77,8 +77,8 @@ UNFENCE_STABLE_SECONDS = int(os.getenv("AUTO_UNFENCE_STABLE_SECONDS", "300"))
 # 확인 사이가 이보다 벌어지면(루프 실패·멈춤) 연속으로 보지 않는다
 UNFENCE_STABLE_GAP = max(30, 6 * INTERVAL)
 # 복구 재제출 잡은 새 실행이 펜싱 표에 기록된 것을 확인한 뒤에만 지명 (GPU-350).
-# 복구 컨트롤러가 확인 주석을 붙이는 버전보다 먼저 켜면 모든 복구가 지명 단계에서 멈춘다 -> 기본 off
-SUBMIT_ACK_REQUIRED = os.getenv("SUBMIT_ACK_REQUIRED", "off").strip().lower() in ("1", "true", "on", "yes")
+# 복구 컨트롤러가 확인 주석을 붙이는 버전이 먼저 배포돼 있어야 한다. 아니면 모든 복구가 지명 단계에서 멈춘다 (끄기: off)
+SUBMIT_ACK_REQUIRED = os.getenv("SUBMIT_ACK_REQUIRED", "on").strip().lower() not in ("0", "false", "off", "no")
 RR_FINAL = {"Done", "Failed", "Duplicate"}
 RR_ENDED = RR_FINAL | {"Cancelled"}
 

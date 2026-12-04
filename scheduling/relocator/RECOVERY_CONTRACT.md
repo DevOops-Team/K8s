@@ -18,7 +18,7 @@ relocator는 EC2·S3·DynamoDB에 가지 않는다. 복구 정보는 복구 컨�
 | 5 | relocator | 원본에서 6절 값만 바꿔 `job-{id}-g{새 세대 4자리}` 제출 → `status.recoveryProgress` = `NEW_RUN_SUBMITTED` + 새 JobSet 이름·UID |
 | 6 | 복구 컨트롤러 | 펜싱 표에 `NEW_RUN_SUBMITTED`·`new_jobset_name`·`new_jobset_uid` 조건부 기록 |
 | 6-1 | 복구 컨트롤러 | 6번 기록 성공 뒤 RR에 `devoops/recovery-submit-recorded: "<새 JobSet UID>"` (GPU-350, 컨트롤러 미구현) |
-| 6-2 | 디스패처 | `SUBMIT_ACK_REQUIRED=on`이면 6-1의 UID가 맞을 때만 새 잡을 워커에 지명 (기본 off) |
+| 6-2 | 디스패처 | `SUBMIT_ACK_REQUIRED=on`이면 6-1의 UID가 맞을 때만 새 잡을 워커에 지명 (기본 on, 복구 컨트롤러 먼저 배포) |
 | 7 | relocator | 새 잡 입장 확인 → `Done` |
 | 언제든 | 복구 컨트롤러 | 권한 잃음·이미 끝난 복구 → RR에 `devoops/recovery-cancel: "<이유>"` → relocator가 만든 JobSet 철회 → `Cancelled` |
 
