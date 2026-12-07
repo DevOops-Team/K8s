@@ -9,9 +9,9 @@ def policy_config(value=None):
     value = {} if value is None else value
     if not isinstance(value, dict) or set(value) - {'heartbeat_timeout_seconds'}:
         raise ValueError('unknown site_guard field')
-    timeout = value.get('heartbeat_timeout_seconds', 300)
-    if type(timeout) is not int or not 300 <= timeout <= 3600:
-        raise ValueError('site_guard.heartbeat_timeout_seconds must be 300..3600')
+    timeout = value.get('heartbeat_timeout_seconds', 20)
+    if type(timeout) is not int or not 20 <= timeout <= 3600:
+        raise ValueError('site_guard.heartbeat_timeout_seconds must be 20..3600')
     return {'heartbeat_timeout_seconds': timeout}
 
 
@@ -38,7 +38,7 @@ def reason(event, fence, now, policy):
             raise ValueError('future timestamp')
     except (ValueError, TypeError, OverflowError):
         return 'site_heartbeat_unknown'
-    return 'site_heartbeat_alive' if age <= policy['heartbeat_timeout_seconds'] else None
+    return 'site_heartbeat_alive' if age < policy['heartbeat_timeout_seconds'] else None
 
 
 def snapshot_condition(event, fence, values):
