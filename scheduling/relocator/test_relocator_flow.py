@@ -650,7 +650,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class ObserveCancel(unittest.TestCase):
+class ExplicitCancelManagerOnly(unittest.TestCase):
     def test_cancels_both_generations_and_waits_on_manager_only(self):
         from types import SimpleNamespace
 
@@ -661,7 +661,7 @@ class ObserveCancel(unittest.TestCase):
             {"metadata": {"uid": "new", "labels": {K.LABEL_JOB_ID: "abc", K.LABEL_GENERATION: "2"},
                           "annotations": {K.ANN_RECOVERY_ID: "r1"}}},
         ])
-        x = ctx(co, annotations={K.ANN_CANCEL: "observe_mode_cancel"})
+        x = ctx(co, annotations={K.ANN_CANCEL: K.CANCEL_OPERATOR})
         x.mgr = object()
         x.workers = mock.Mock()
         with mock.patch.object(relocator, "gone_on_manager", side_effect=[(True, ""), (False, "남아 있음")]):

@@ -55,7 +55,6 @@ relocator는 원본의 `metadata.namespace`가 요청 네임스페이스와 다�
 - 취소 이유가 아래 값이면 옛 세대와 새 세대 JobSet을 모두 uid 조건으로 지우고, 관리 클러스터에서 JobSet·Workload·Pod가 사라진 뒤 `Cancelled`가 된다(GPU-305). 그 전까지는 phase를 그대로 두고 `message`에 기다리는 이유를 적는다. 이 요청의 것인지 확인되지 않거나, status에 기록한 UID(`oldJobUid`·`newJobUid`)와 달라 같은 이름으로 다시 만든 것으로 보이는 JobSet은 지우지 않고 기다린다.
   - `user_stop`: 사용자가 학습을 중단함
   - `operator_cancel`: 운영자가 이 복구를 명시적으로 취소함
-  - `observe_mode_cancel`: 복구 컨트롤러가 이 값을 더 보내지 않게 되면 지운다
 - 취소는 `Done`·`Failed` 요청에도 받는다(재제출·입장 뒤 권한을 잃은 경우). `Done` 요청에 위 값을 붙이면 새 세대로 돌고 있는 학습도 멈춘다.
 - RR 수정은 기존 입장 정책 `scheduling-relocation-request-writers`로 복구 컨트롤러 SA(와 관리자)만 할 수 있다.
 - 사람 확인 주석 `devoops/old-execution-stopped`는 그대로 받는다(아래 5. 주의).
