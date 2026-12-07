@@ -83,6 +83,8 @@ def accept_message(consumer, workflow, msg, registry=None):
             event = lifecycle_failure(envelope)
     else:
         event = envelope.get('payload', envelope)
+        if isinstance(event, dict) and event.get('component') == 'job-stop':
+            raise ValueError('stop events require the job.lifecycle topic')
         if isinstance(envelope.get('payload'), dict) and envelope.get('type') in (
                 'fault.detected', 'fault.held', 'fault.reclassified'):
             # The classifier decision time is not payload.ts (original signal time).
