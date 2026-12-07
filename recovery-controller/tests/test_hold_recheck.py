@@ -122,3 +122,84 @@ class RecheckTests(unittest.TestCase):
         self.assertIn('#reason=:reason',args['ConditionExpression'])
         self.assertIn('#hold_recheck_request=:hold_recheck_request',args['ConditionExpression'])
         self.assertEqual(args['ExpressionAttributeValues'][':hold_recheck_request']['id'],'approval1')
+
+class PlacementRecheckTests(unittest.TestCase):
+    def setUp(self):
+        from integrations.relocation_inputs import RelocationInputs
+        self.store = MemoryStore()
+        self.store.fence = dict(generation=1, owner='eks-a')
+        self.store.nodes = {}
+        self.store.context = Mock(return_value=self.store.job)
+        self.store.require_restart_policy = Mock()
+        self.store.require_usable_checkpoint = Mock()
+        self.requests = Requests()
+        self.requests.inputs = RelocationInputs(self.store, Mock())
+        self.event = dict(EVENT, source='node', node='failed-node', category='infra',
+                          suggested_action='isolate_migrate', fault_type='node_hardware')
+        self.flow = Workflow(self.store, self.requests, True, clock=lambda:1000)
+        self.flow.accept(self.event)
+        self.runner = Runner(self.store, self.flow, Producer(), 'recovery.action')
+
+    def tick(self, event_id='e1', now=1000):
+        return self.runner.operation(self.store.get(event_id), now, False)
+
+    def publish_placement(self, node='failed-node'):
+        self.store.nodes.update(cluster='eks-a', placement_generation=1, gpu_count=1,
+                                active_nodes=[node])
+
+    def test_late_matching_placement_reopens_same_inbox_record_once(self):
+        from integrations.relocation_inputs import PLACEMENT_WAIT
+        from runtime.scheduling import recheckable
+        first = self.tick()
+        self.assertEqual(first['reason'], PLACEMENT_WAIT)
+        self.assertTrue(recheckable(first, 1001))
+        self.assertEqual(self.tick(now=1001)['state'], 'HOLD')
+        self.assertEqual(self.store.fence['generation'], 1)
+        self.assertEqual(self.requests.calls, [])
+        self.publish_placement()
+        resumed = self.tick(now=1031)
+        self.assertEqual(resumed['state'], 'REQUESTED')
+        self.assertEqual(resumed['event'], self.event)
+        self.assertEqual(len(resumed['pending_results']), 1)
+        self.assertEqual(self.store.fence['recovery_id'], 'e1')
+        self.assertEqual(len(self.requests.calls), 1)
+
+    def test_late_conflicting_placement_changes_reason_and_does_not_reopen(self):
+        from integrations.relocation_inputs import PLACEMENT_MISMATCH
+        self.tick()
+        self.publish_placement('different-node')
+        result = self.tick(now=1031)
+        self.assertEqual((result['state'], result['reason']), ('HOLD', PLACEMENT_MISMATCH))
+        self.assertEqual(result['hold_reason_code'], 'old_placement_mismatch')
+        self.publish_placement()
+        self.assertEqual(self.tick(now=1061)['state'], 'HOLD')
+        self.assertEqual(self.requests.calls, [])
+
+    def test_new_fault_uses_current_placement_and_links_original_hold(self):
+        from integrations.relocation_inputs import PLACEMENT_MISMATCH
+        self.publish_placement('actual-node')
+        self.assertEqual(self.tick()['reason'], PLACEMENT_MISMATCH)
+        self.flow.accept(dict(self.event, node='another-wrong-node', event_id='bad-correction'))
+        self.assertEqual(self.tick('bad-correction', 1001)['reason'], PLACEMENT_MISMATCH)
+        self.assertEqual(self.requests.calls, [])
+
+        corrected = dict(self.event, node='actual-node', event_id='corrected')
+        self.flow.accept(corrected)
+        self.assertEqual(self.tick('corrected', 1002)['state'], 'REQUESTED')
+        self.store.fence.update(recovery_from_gen=1, recovery_to_gen=2)
+        prior = self.tick(now=1032)
+        self.assertEqual(prior['state'], 'IGNORED')
+        self.assertEqual(prior['related_event_id'], 'corrected')
+        self.assertEqual(prior['event'], self.event)
+        self.assertEqual(prior['pending_results'][0]['state'], 'HOLD')
+        self.assertEqual(len(self.requests.calls), 1)
+
+    def test_placement_arrival_does_not_override_cancellation_or_a_different_recovery(self):
+        self.assertEqual(self.tick()['state'], 'HOLD')
+        self.publish_placement()
+        self.store.nodes['user_stop_generation'] = 1
+        self.assertEqual(self.tick(now=1031)['state'], 'HOLD')
+        self.store.nodes.pop('user_stop_generation')
+        self.store.fence.update(recovery_id='another-recovery')
+        self.assertEqual(self.tick(now=1061)['state'], 'HOLD')
+        self.assertEqual(self.requests.calls, [])

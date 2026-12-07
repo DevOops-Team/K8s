@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from urllib.error import HTTPError
 from integrations.dynamodb import RecoveryBlocked
 from integrations.relocation import CANCEL_ANNOTATION, RelocationClient
-from integrations.relocation_inputs import RelocationInputs
+from integrations.relocation_inputs import PLACEMENT_MISMATCH, PLACEMENT_WAIT, RelocationInputs
 
 EVENT = dict(event_id='r1', job_id='abc', generation=1, cluster='eks-a', node='bad', category='hw')
 
@@ -121,9 +121,18 @@ class InputTests(unittest.TestCase):
         self.assertEqual(saved['spec']['excludeNodes'], ['bad'])
         self.assertEqual(self.snapshots['r1'], ['bad'])
 
+    def test_gpu_exclusion_waits_until_all_old_nodes_are_registered(self):
+        placement = self.store.placement.return_value
+        placement['active_nodes'] = ['bad']
+        with self.assertRaisesRegex(RecoveryBlocked, PLACEMENT_WAIT):
+            self.provider.prepare_failed_nodes(EVENT)
+        self.store.snapshot_excluded_nodes.assert_not_called()
+        placement['active_nodes'] = ['bad', 'other']
+        self.assertEqual(self.provider.prepare_failed_nodes(EVENT), ['bad'])
+
     def test_primary_node_outside_placement_fails_before_snapshot(self):
         self.store.placement.return_value['active_nodes'] = ['other', 'healthy']
-        with self.assertRaisesRegex(RecoveryBlocked, 'fault node outside matching old placement'):
+        with self.assertRaisesRegex(RecoveryBlocked, PLACEMENT_MISMATCH):
             self.provider.prepare_failed_nodes(EVENT)
         self.store.snapshot_excluded_nodes.assert_not_called()
 

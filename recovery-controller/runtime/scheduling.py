@@ -1,7 +1,7 @@
 """Keep historical HOLD I/O behind fresh faults, active recoveries and explicit stops."""
 from recovery.evidence import whole
 from recovery.workflow import TERMINAL
-from recovery.hold_recheck import METADATA, approval
+from recovery.hold_recheck import METADATA, PLACEMENT_HOLDS, approval
 from recovery.straggler_recheck import CAPACITY_HOLDS, fresh_source
 from recovery.site_guard import HOLDS as SITE_HOLDS
 
@@ -35,7 +35,7 @@ def recheckable(record, now):
         return True
     if approval(record, now) or (reason in CAPACITY_HOLDS and fresh_source(record, now)):
         return True
-    if reason in METADATA and not record.get('relocation_request'):
+    if reason in (METADATA | PLACEMENT_HOLDS) and not record.get('relocation_request'):
         return True
     if record.get('relocation_request'):
         if reason.startswith('trusted restore/training failure:'):

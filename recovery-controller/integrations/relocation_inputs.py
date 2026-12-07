@@ -13,6 +13,31 @@ from integrations.dynamodb import RecoveryBlocked
 from recovery.evidence import whole
 
 MAX_BYTES = 180_000  # Keeps the RR well under the API server's request/etcd object limits.
+PLACEMENT_WAIT = 'waiting for complete placement for the old generation'
+PLACEMENT_MISMATCH = 'placement does not match the old generation, cluster or fault node'
+PLACEMENT_MISMATCH_REASONS = frozenset({
+    PLACEMENT_MISMATCH, 'native node fault outside matching old placement',
+    'fault node outside matching old placement', 'primary fault node outside old placement',
+})
+
+
+def placement_problem(event, metadata, *, require_node=False):
+    """A stale or incomplete observation is not proof that a fault conflicts with placement."""
+    generation = metadata.get('placement_generation')
+    expected = event['generation']
+    if not whole(generation) or generation < expected:
+        return PLACEMENT_WAIT
+    if generation > expected:
+        return PLACEMENT_MISMATCH
+    cluster, nodes, count = (metadata.get(key) for key in ('cluster', 'active_nodes', 'gpu_count'))
+    if (cluster not in ('eks-a', 'eks-b', 'eks-c') or not whole(count) or not 1 <= count <= 4
+            or not isinstance(nodes, list) or len(nodes) != count
+            or any(not isinstance(node, str) or not node.strip() for node in nodes)
+            or len(set(nodes)) != len(nodes)):
+        return PLACEMENT_WAIT
+    if cluster != event['cluster'] or (require_node and event.get('node') not in nodes):
+        return PLACEMENT_MISMATCH
+    return None
 
 
 class RelocationInputs:
@@ -37,17 +62,10 @@ class RelocationInputs:
                 or uri.path != f"/code/{event['job_id']}/jobset.json"
                 or not re.fullmatch('[0-9a-f]{64}', digest)):
             raise RecoveryBlocked('verified original JobSet URI/digest missing')
-        cluster = metadata.get('cluster')
-        nodes = metadata.get('active_nodes')
-        gpu_count = metadata.get('gpu_count')
-        if (cluster not in ('eks-a', 'eks-b', 'eks-c') or cluster != event['cluster']
-                or not whole(metadata.get('placement_generation'))
-                or metadata['placement_generation'] != event['generation']
-                or not whole(gpu_count) or not 1 <= gpu_count <= 4
-                or not isinstance(nodes, list) or len(nodes) != gpu_count
-                or any(not isinstance(node, str) or not node.strip() for node in nodes)
-                or len(set(nodes)) != len(nodes)):
-            raise RecoveryBlocked('complete placement for the old generation required for relocation')
+        problem = placement_problem(event, metadata)
+        if problem:
+            raise RecoveryBlocked(problem)
+        cluster, nodes = metadata['cluster'], metadata['active_nodes']
         body = self.s3.get_object(Bucket=uri.netloc, Key=uri.path[1:])['Body']
         try:
             raw = body.read(MAX_BYTES + 1)
@@ -67,27 +85,17 @@ class RelocationInputs:
     def prepare_native_restart(self, event):
         """Node loss is a restart, but must belong to the old registered placement."""
         metadata = self.store.placement(event['job_id'])
-        nodes, count = metadata.get('active_nodes'), metadata.get('gpu_count')
-        if (metadata.get('cluster') != event['cluster']
-                or metadata.get('placement_generation') != event['generation']
-                or not whole(count) or not 1 <= count <= 4
-                or not isinstance(nodes, list) or len(nodes) != count
-                or any(not isinstance(n, str) or not n.strip() for n in nodes)
-                or len(set(nodes)) != len(nodes) or event.get('node') not in nodes):
-            raise RecoveryBlocked('native node fault outside matching old placement')
+        problem = placement_problem(event, metadata, require_node=True)
+        if problem:
+            raise RecoveryBlocked(problem)
 
     def prepare_failed_nodes(self, event):
         """Validate the old node placement and persist exclusions before fencing."""
         metadata = self.store.placement(event['job_id'])
-        nodes = metadata.get('active_nodes')
-        if (metadata.get('cluster') != event['cluster']
-                or metadata.get('placement_generation') != event['generation']
-                or not isinstance(nodes, list) or not nodes
-                or any(not isinstance(node, str) or not node.strip() for node in nodes)
-                or len(set(nodes)) != len(nodes)
-                or event.get('node') not in nodes):
-            raise RecoveryBlocked('fault node outside matching old placement')
-        placed = [{'name': node} for node in nodes]
+        problem = placement_problem(event, metadata, require_node=True)
+        if problem:
+            raise RecoveryBlocked(problem)
+        placed = [{'name': node} for node in metadata['active_nodes']]
         return self.store.snapshot_excluded_nodes(
             event, lambda: self._collect_failed_nodes(event, placed))
 
@@ -102,7 +110,7 @@ class RelocationInputs:
         known = {item['name'] for item in placed_nodes}
         primary = event.get('node')
         if primary not in known:
-            raise RecoveryBlocked('fault node outside old placement')
+            raise RecoveryBlocked(PLACEMENT_MISMATCH)
         faults = {primary}
         for record in self.store.records():
             other = record.get('event', {})

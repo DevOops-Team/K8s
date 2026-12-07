@@ -54,11 +54,23 @@ class Runner:
                                    hold_poll_next_at=now + delay)
         if not progress:
             return record  # Scheduler owns noop cooldown; persist only errors or real transitions.
+        resume = getattr(self.store, 'resume_hold', None)
+        save = (lambda **values: resume(record, **values)) if resume else (lambda **values: self.store.save(rid, **values))
         pending = copy.deepcopy(record.get('pending_results', []))
         if not record.get('published'):
             snapshot = copy.deepcopy(record)
             snapshot.pop('pending_results', None)
             pending.append(snapshot)
+        replacement = progress.get('replacement_recovery_id')
+        if progress.get('placement_conflict') or replacement:
+            # Preserve an unpublished HOLD result before recording the new decision.
+            common = dict(pending_results=pending, published=False, publish_attempts=0, publish_next_at=0,
+                          result_occurred_at=None, result_sequence=int(record.get('result_sequence', 0)) + 1)
+            if replacement:
+                return save(state='IGNORED', action='NONE', reason='placement_recovery_superseded',
+                            related_event_id=replacement, **common)
+            from integrations.relocation_inputs import PLACEMENT_MISMATCH
+            return save(reason=PLACEMENT_MISMATCH, hold_reason_code='old_placement_mismatch', **common)
         phase = progress['phase']
         budget = ('OLD_RUN_STOPPED' if phase == 'OLD_RUN_STOPPED' else
                   phase if phase in ('RECEIVED', 'CLAIMED') else 'RESUME')
@@ -69,8 +81,6 @@ class Runner:
                           basis=progress.get('basis', 'relocator-owned fencing phase'),
                           source_event_id=progress.get('straggler_source_id'),
                           approval=record.get('hold_recheck_request') if progress.get('basis', '').startswith('operator') else None))
-        resume = getattr(self.store, 'resume_hold', None)
-        save = (lambda **values: resume(record, **values)) if resume else (lambda **values: self.store.save(rid, **values))
         return save(state=progress.get('state', 'REQUESTED'), action=progress['action'],
                                hold_recheck_consumed=(record.get('hold_recheck_request') or {}).get('id'),
                                hold_configuration_retry=progress.get('configuration_retry', False),

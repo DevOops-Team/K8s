@@ -1,5 +1,27 @@
 """Reason-scoped HOLD rechecks. No claims, submissions or authority writes here."""
+from integrations.relocation_inputs import PLACEMENT_MISMATCH, PLACEMENT_MISMATCH_REASONS, PLACEMENT_WAIT, placement_problem
 from recovery.evidence import assess, whole
+from recovery.policy import native_node_restart
+
+PLACEMENT_WAITS = frozenset({PLACEMENT_WAIT, 'complete placement for the old generation required for relocation'})
+PLACEMENT_HOLDS = PLACEMENT_WAITS | PLACEMENT_MISMATCH_REASONS
+
+
+def replacement_recovery(store, record, event, fence):
+    """A fresh fault is evaluated normally. Link only the recovery that actually won and submitted an RR."""
+    active = fence.get('recovery_id')
+    generation = event['generation']
+    if (not active or active == event['event_id'] or fence.get('generation') != generation + 1
+            or fence.get('recovery_from_gen') != generation or fence.get('recovery_to_gen') != generation + 1):
+        return None
+    replacement = store.get(active)
+    incoming = replacement.get('event', {})
+    if (incoming.get('event_id') == active and incoming.get('job_id') == event['job_id']
+            and incoming.get('generation') == generation
+            and replacement.get('created_at', 0) >= record.get('created_at', 0)
+            and replacement.get('relocation_request') and replacement.get('relocation_cancelled') is None):
+        return active
+    return None
 
 METADATA = {'registered recovery job metadata missing',
             'submitted jobset.json URI and sha256 are required',
@@ -31,11 +53,16 @@ def inspect(workflow, record, now):
     fence = workflow.store.fencing_record(event['job_id'])
     rid, old = event['event_id'], event['generation']
     own = fence.get('recovery_id') == rid
+    reason = record.get('reason', '')
+    placement_hold = reason in PLACEMENT_HOLDS
+    if placement_hold and not record.get('relocation_request'):
+        active = replacement_recovery(workflow.store, record, event, fence)
+        if active:
+            return dict(replacement_recovery_id=active)
     if fence.get('generation') != (old + 1 if own and fence.get('recovery_phase') != 'CLAIMED' else old):
         return None
     if fence.get('recovery_id') not in (None, '', rid):
         return None
-    reason = record.get('reason', '')
     from recovery.site_guard import HOLDS as SITE_HOLDS, applies, reason as site_reason
     if reason in SITE_HOLDS and not record.get('relocation_request'):
         if (not applies(event) or fence.get('generation') != old
@@ -84,10 +111,20 @@ def inspect(workflow, record, now):
                     generation=old + 1, basis='verified current placement and training progress')
     # Before claim: retry only after actual dependencies validate, or a one-shot
     # operator request. All normal policy/identity/retry-limit checks run again.
-    if reason not in METADATA and not approved and not refreshed:
+    waiting_for_placement = reason in PLACEMENT_WAITS
+    if reason not in METADATA and not approved and not refreshed and not waiting_for_placement:
         return None
     if own and fence.get('recovery_phase') not in ('CLAIMED', 'GENERATION_ADVANCED'):
         return None
+    if placement_hold:
+        action = workflow.recovery_action(record)
+        placement = workflow.store.placement(event['job_id'])
+        if placement.get('user_stop_generation') == old or (placement.get('terminal_execution') or {}).get('generation') == old:
+            return None
+        problem = placement_problem(event, placement, require_node=(
+            action == 'QUARANTINE_AND_RETRY' or (action == 'RETRY_GROUP' and native_node_restart(event))))
+        if problem:
+            return dict(placement_conflict=True) if waiting_for_placement and problem == PLACEMENT_MISMATCH else None
     job = workflow.store.context(event, recovering=own)
     if job is None:
         return None
