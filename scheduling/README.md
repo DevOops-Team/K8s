@@ -168,7 +168,8 @@ kubectl get multikueuecluster eks-a -o jsonpath='{.metadata.annotations.devoops/
     `status.recoveryProgress.oldRunStopEvidence`의 `clusters`와 `checks`에 이 클러스터가 있음.
     요청이 지워졌거나 목록·조회가 틀리면 남은 요청이 없다고 보지 않고 막는다.
   - 목록에 없어도 이 클러스터를 비우는(`evacuateCluster`) 끝나지 않은 요청이 종료 기록 없이 있으면 막는다.
-  - 워커 연결, `train-cq`·`recovery-cq` Active, 학습 GPU 1장 이상, 예비 GPU 1장 이상, 워커에 옛 JobSet Pod 없음.
+  - 워커 연결, `train-cq`·`recovery-cq` Active, 학습·예비를 합쳐 GPU 1장 이상, 워커에 옛 JobSet Pod 없음.
+    예비나 학습 노드 한쪽이 아직 없어도 푼다. 몇 장을 보낼지는 배치할 때 빈 GPU로 정한다.
     Pod 확인은 막는 데만 쓰고 종료 증거로 쓰지 않는다. Pod 목록을 못 읽으면 막는다.
   - 중간에 한 번이라도 어긋나거나 확인 사이가 벌어지거나 요청 목록이 바뀌면 처음부터 다시 센다.
     디스패처가 다시 시작하거나 리더가 바뀌어도 처음부터 센다 (센 시간은 메모리에만 둔다).

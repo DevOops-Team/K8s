@@ -25,7 +25,7 @@
   - 펜싱 자동 해제 (auto_unfence): 붙인 쪽 표시(devoops/fenced-by)에 적힌 쪽 모두의 조건이 맞을 때만 라벨을 지운다.
     eks-off = 워커가 다시 만들어지고(ClusterQueue UID가 바뀜) 예비가 있음 (GPU-277).
     relocator = 이번 회차에 펜싱한 요청 전부 옛 실행 종료 기록(devoops/recovery-stop-recorded)과 이 클러스터를 덮는
-    종료 증거가 있고, 워커에 옛 JobSet Pod가 없고, 연결·ClusterQueue·학습/예비 GPU가 AUTO_UNFENCE_STABLE_SECONDS
+    종료 증거가 있고, 워커에 옛 JobSet Pod가 없고, 연결·ClusterQueue·GPU(학습이든 예비든 1장)가 AUTO_UNFENCE_STABLE_SECONDS
     연속 정상 (GPU-341). 표시가 없거나 모르는 쪽이면 사람이 푼다. relocator 쪽은 AUTO_UNFENCE_RELOCATOR=dry-run이면 판정만 남긴다.
   - 추적: 잡 JobSet에 devoops/traceparent(relocator가 재제출본에 남김)가 있으면 지명·찜을 그 trace의 span으로 보낸다.
     dispatcher.nominate = 관리 쿼터를 받은 시각(다시 지명이면 앞 지명 시각)부터 지명까지. 없으면 추적만 생략 (GPU-324).
@@ -480,7 +480,9 @@ def relocator_blockers(c, ann, rrs):
     - 이번 회차 요청 목록(relocator가 펜싱할 때 남김)의 요청이 전부 있고(같은 UID) 옛 실행 종료가 확인됨.
       요청이 지워졌거나 목록·조회가 틀리면 남은 요청이 없다고 보지 않고 막는다.
     - 목록에 없어도 이 클러스터를 비우는 끝나지 않은 요청이 있으면 막는다 (회차와 무관).
-    - 워커: 연결, ClusterQueue 준비, 학습 GPU 1장 이상, 예비 GPU 1장 이상, 옛 JobSet Pod 없음.
+    - 워커: 연결, ClusterQueue 준비, 학습·예비를 합쳐 GPU 1장 이상, 옛 JobSet Pod 없음.
+      GPU 대수는 워커가 잡을 받을 수 있는지만 본다. 스팟 용량이 모자라 예비나 학습 노드 한쪽이 늦게 떠도 풀고,
+      몇 장을 보낼지는 배치할 때 빈 GPU로 정한다 (GPU-354).
       Pod 확인은 막는 데만 쓴다 (종료 증거로 쓰지 않음). Pod 목록을 못 읽었으면 막는다"""
     reqs = fence.parse_requests(ann.get(K.ANN_FENCED_REQUESTS))
     if not reqs:
@@ -513,10 +515,8 @@ def relocator_blockers(c, ann, rrs):
     not_ready = [q for q in UNFENCE_QUEUES if not c.queues.get(q) or not c.queues_active.get(q)]
     if not_ready:
         out.append(f"ClusterQueue 준비 안 됨 {','.join(not_ready)}")
-    if (c.node_total or 0) < 1:
-        out.append("학습 GPU 없음")
-    if c.spare_total < 1:
-        out.append("예비 GPU 없음")
+    if (c.node_total or 0) + c.spare_total < 1:
+        out.append("GPU 없음 (학습·예비 모두 0장)")
     if c.pod_jobsets is None:
         out.append("워커 Pod 조회 안 됨")
     else:
