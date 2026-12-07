@@ -66,6 +66,31 @@ class Choose(unittest.TestCase):
         cs = [c("worker1", 4, 4), c("worker2", 4, 4, spare_free=1)]
         self.assertEqual(choose(3, cs), "worker1")
 
+    def test_rank_uses_smaller_of_quota_and_nodes(self):
+        # GPU-372: worker2는 노드 1대가 격리돼 쿼터 3이어도 실제 자리는 2 -> 2장 잡을 넣으면 딱 찬다.
+        # 쿼터만 보면 둘 다 1 남아서 이름순으로 worker1에 가고, 빈자리가 1장과 2장으로 쪼개진다
+        cs = [c("worker1", 3, 3), c("worker2", 3, 2)]
+        self.assertEqual(choose(2, cs), "worker2")
+        cs = [c("worker1", 2, 2), c("worker2", 2, 1)]
+        self.assertEqual(choose(1, cs), "worker2")
+
+    def test_rank_recovery_counts_spare_and_recovery_quota(self):
+        # 복구 잡: worker1은 예비 노드가 빠져 실제 자리 4 (쿼터 5), worker2는 5/5 -> 4장 잡은 worker1을 딱 채운다
+        cs = [c("worker1", 4, 4, recovery_free=1), c("worker2", 4, 4, recovery_free=1, spare_free=1)]
+        self.assertEqual(choose(4, cs, recovery=True), "worker1")
+
+    def test_rank_counts_leaving_pods_as_free(self):
+        # 방금 중단된 잡의 Pod 2개가 지워지는 중인 worker1: 쿼터는 4장 다 풀렸고 노드만 잠깐 2대로 보인다.
+        # 그대로 세면 worker1이 딱 차는 곳으로 보여 2장 잡이 간다. 곧 비는 자리까지 세면 worker2가 더 꽉 찬다
+        cs = [c("worker1", 4, 2, node_leaving=2), c("worker2", 3, 3)]
+        self.assertEqual(choose(2, cs), "worker2")
+        # 들어갈 수 있는지는 지금 빈 노드로 본다: 지워지는 중인 자리에는 아직 못 넣는다
+        self.assertIsNone(choose(4, [c("worker1", 4, 2, node_leaving=2)]))
+
+    def test_rank_leaving_spare_only_for_recovery(self):
+        x = c("worker1", 4, 2, recovery_free=1, spare_leaving=1)
+        self.assertEqual((x.packing_free(False), x.packing_free(True)), (2, 3))
+
 
 class Place(unittest.TestCase):
     def test_recovery_takes_own_quota_and_spare_first(self):
@@ -87,6 +112,14 @@ class Place(unittest.TestCase):
         x = c("worker1", 4, 2, spare_free=1)
         x.place(2, recovery=False)
         self.assertEqual((x.node_free, x.spare_free, x.quota_free), (0, 1, 2))
+
+    def test_place_nodes_leaves_quota_alone(self):
+        # GPU-372: 워커가 이미 쿼터를 예약한 잡은 노드 자리만 뺀다. 복구 잡은 예비부터
+        x = c("worker1", 1, 4, recovery_free=1, spare_free=1)
+        x.place_nodes(3, recovery=False)
+        self.assertEqual((x.quota_free, x.recovery_free, x.node_free, x.spare_free), (1, 1, 1, 1))
+        x.place_nodes(2, recovery=True)
+        self.assertEqual((x.quota_free, x.recovery_free, x.node_free, x.spare_free), (1, 1, 0, 0))
 
     def test_same_loop_double_booking(self):
         # 같은 루프에서 두 잡이 같은 빈자리를 보지 않게

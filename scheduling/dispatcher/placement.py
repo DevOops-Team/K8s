@@ -33,6 +33,14 @@ class Cluster:
     # pod_jobsets None = 이번 루프에 워커 Pod 목록을 못 읽음
     queues_active: dict = field(default_factory=dict, repr=False)
     pod_jobsets: set | None = field(default=None, repr=False)
+    # 빈 패킹 계산용 (GPU-372)
+    # reserved: 워커 Kueue가 이미 쿼터를 예약한 Workload (namespace, 이름) -> (워커 ClusterQueue, GPU 수). None = 못 읽음
+    # jobset_gpus: (namespace, JobSet 이름) -> 워커에 보이는 GPU Pod 수 (노드를 아직 못 잡은 Pod 포함)
+    # node_leaving·spare_leaving: 지워지는 중인 Pod가 잡고 있는 일반·예비 노드의 GPU. 곧 빈다
+    reserved: dict | None = field(default=None, repr=False)
+    jobset_gpus: dict = field(default_factory=dict, repr=False)
+    node_leaving: int = 0
+    spare_leaving: int = 0
 
     def nodes_for(self, recovery: bool) -> int:
         return self.node_free + (self.spare_free if recovery else 0)
@@ -43,6 +51,14 @@ class Cluster:
 
     def free_for(self, recovery: bool) -> int:
         return min(self.quota_for(recovery), self.nodes_for(recovery))
+
+    def packing_free(self, recovery: bool) -> int:
+        """빈 패킹 순위에 쓰는 남은 자리: 쿼터와 노드 중 작은 쪽 (GPU-372).
+        쿼터만 보면 격리·회수로 노드가 빠진 워커가 실제보다 비어 보인다.
+        지워지는 중인 Pod의 자리는 빈 것으로 센다: 방금 중단된 잡의 쿼터는 바로 풀리는데 Pod는 몇 초 남아서,
+        그대로 세면 그동안만 그 워커가 실제보다 차 보인다. 들어갈 수 있는지는 지금 빈 노드(nodes_for)로 따로 본다."""
+        nodes = self.nodes_for(recovery) + self.node_leaving + (self.spare_leaving if recovery else 0)
+        return min(self.quota_for(recovery), nodes)
 
     def can_ever_fit(self, gpus: int, recovery: bool) -> bool:
         """다른 잡이 다 빠지면 들어갈 수 있나. cordon으로 노드가 줄어 영영 못 들어가는 워커를 찜하지 않게"""
@@ -68,6 +84,12 @@ class Cluster:
             setattr(self, k, getattr(self, k) - n)
         return used
 
+    def place_nodes(self, gpus: int, recovery: bool):
+        """노드 자리만 뺀다. 쿼터가 이미 워커 예약량에 잡힌 잡의, 아직 Pod가 안 보이는 몫 (GPU-372)"""
+        spare = min(gpus, max(self.spare_free, 0)) if recovery else 0
+        self.spare_free -= spare
+        self.node_free -= gpus - spare
+
     def unplace(self, used: dict):
         """place가 뺀 만큼 되돌린다"""
         for k, n in used.items():
@@ -82,17 +104,17 @@ def eligible(c: Cluster, target=None, exclude=frozenset()) -> bool:
 
 def choose(gpus: int, clusters: list, *, recovery=False, target=None, exclude=frozenset()):
     """빈 패킹: 들어가는 클러스터 중 넣고 나서 남는 GPU가 가장 적은 곳. 없으면 None.
+    남는 GPU는 쿼터와 노드 중 작은 쪽으로 센다 (packing_free).
     남는 GPU가 같으면 복구 잡은 예비 GPU가 빈 곳을 먼저 고른다 (학습 노드를 덜 쓴다). 그래도 같으면 이름순.
     예비를 1순위로 두지 않는 이유: 빈 패킹을 깨면 빈자리가 클러스터마다 쪼개져 4장 학습 잡이 못 들어갈 수 있다."""
     best = None
     for c in clusters:
         if not eligible(c, target, exclude):
             continue
-        quota = c.quota_for(recovery)
-        if quota < gpus or c.nodes_for(recovery) < gpus:
+        if c.quota_for(recovery) < gpus or c.nodes_for(recovery) < gpus:
             continue
         no_spare = recovery and c.spare_free <= 0
-        key = (quota - gpus, no_spare, c.name)
+        key = (c.packing_free(recovery) - gpus, no_spare, c.name)
         if best is None or key < best[0]:
             best = (key, c)
     return best[1].name if best else None

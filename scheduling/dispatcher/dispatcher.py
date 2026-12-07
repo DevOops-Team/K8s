@@ -84,6 +84,7 @@ log = kube.logging.getLogger("dispatcher")
 _unplaced = {}   # Workload 이름 -> (이유, 마지막으로 남긴 시각). 갈 곳 없는 잡 경고의 반복 방지
 _unfence_wait = {}   # 클러스터 이름 -> (못 푸는 이유, 마지막으로 남긴 시각). 자동 해제 대기 경고의 반복 방지
 _unfence_stable = {}   # 클러스터 이름 -> {since, last, key}. relocator 펜싱 해제 조건이 연속으로 맞은 구간 (메모리에만)
+_reserved_warn = {}   # 클러스터 이름 -> (이유, 마지막으로 남긴 시각). 워커 Workload 조회 실패 경고의 반복 방지
 
 
 def cluster_state(mgr, workers) -> list:
@@ -113,8 +114,37 @@ def cluster_state(mgr, workers) -> list:
     return out
 
 
+def worker_reserved(c: Cluster, api):
+    """워커 Kueue가 이미 쿼터를 예약한 Workload: (namespace, 이름) -> (워커 ClusterQueue, GPU 수). 못 읽으면 None (GPU-372).
+    MultiKueue는 워커에 관리 클러스터와 같은 namespace·이름으로 Workload를 만든다.
+    권한 등으로 이 조회만 안 되면 워커는 그대로 쓴다: 지명한 잡의 몫을 전부 미리 빼므로 남은 자리를 적게 볼 뿐이다.
+    연결 문제는 그대로 올려서 용량 조회 실패와 같게 다룬다 (끊긴 워커에서 timeout을 두 번 기다리지 않게)."""
+    try:
+        items = kube.kueue(api).list_cluster_custom_object(
+            K.KUEUE_GROUP, K.KUEUE_VERSION, "workloads", _request_timeout=kube.TIMEOUT)["items"]
+    except client.ApiException as e:
+        reason = f"{e.status} {e.reason}"
+        last = _reserved_warn.get(c.name)
+        if not last or last[0] != reason or time.time() - last[1] >= UNPLACED_LOG_SECONDS:
+            _reserved_warn[c.name] = (reason, time.time())
+            log.warning("%s 워커 Workload 조회 실패 (%s) -> 지명한 잡의 몫을 전부 미리 뺀다", c.name, reason)
+        return None
+    _reserved_warn.pop(c.name, None)
+    out = {}
+    for wl in items:
+        meta = wl.get("metadata") or {}
+        cq = ((wl.get("status") or {}).get("admission") or {}).get("clusterQueue")
+        if not cq or not kube.is_true(wl, "QuotaReserved") or kube.is_true(wl, "Finished"):
+            continue
+        out[(meta.get("namespace"), meta.get("name"))] = (cq, sum(kube.workload_pods(wl)))
+    return out
+
+
 def fill_capacity(c: Cluster, api):
     c.quota_total, c.recovery_total, c.node_total = 0, 0, 0
+    # 0) 워커가 이미 쿼터를 예약한 Workload. ClusterQueue보다 먼저 읽는다: 그 사이에 예약된 잡은 여기 없어서
+    #    미리 빼는 몫에 남고(reconcile), 남은 자리를 적게 보는 쪽으로만 어긋난다
+    c.reserved = worker_reserved(c, api)
     # 1) 쿼터: 워커 ClusterQueue마다 nominalQuota - 예약량
     #    lendingLimit 0인 CQ(복구 전용)는 복구 잡만 쓸 수 있는 몫으로 따로 셈.
     #    복구 CQ가 학습 몫을 빌려 쓰고 있으면(예약 > nominal) 그만큼 학습 몫에서 뺌
@@ -137,6 +167,10 @@ def fill_capacity(c: Cluster, api):
             for r in fl["resources"]:
                 if r["name"] == K.GPU:
                     reserved += int(r["total"])
+        # ClusterQueue status는 Workload 예약보다 늦게 바뀔 수 있다. 위에서 읽은 Workload 합이 더 크면 그 값을 쓴다:
+        # 예약된 잡을 미리 빼는 몫에서 뺐는데 여기에도 아직 없으면 그 자리를 두 번 내주게 된다
+        if c.reserved and meta.get("name"):
+            reserved = max(reserved, sum(g for q, g in c.reserved.values() if q == meta["name"]))
         if private:
             c.recovery_total += nominal
             c.recovery_free += max(nominal - reserved, 0)
@@ -154,8 +188,9 @@ def fill_node_capacity(c, api, excluded_node=None, released_job=None, running=No
     #    노드를 아직 못 잡은 GPU Pod(입장했지만 nodeName 없음)도 곧 노드 하나를 쓰므로 미리 뺀다 (GPU-260).
     #    blockAdmission을 끄면 워커가 앞 잡 Pod Ready 전에 다음 잡을 받으므로, 빼지 않으면 같은 자리를 두 번 내줄 수 있다.
     #    예비 taint를 견디는 Pod(복구 잡)는 예비 자리부터, 나머지는 일반 노드 자리에서 뺀다. 자리 표시 Pod는 세지 않는다.
+    #    지워지는 중인 Pod의 자리는 곧 비므로 따로 센다 (빈 패킹 순위에만 씀, GPU-372).
     core = client.CoreV1Api(api)
-    used, held = {}, {}
+    used, held, leaving = {}, {}, {}
     pending_normal, pending_spare = 0, 0
     pods = core.list_pod_for_all_namespaces(
         field_selector="status.phase!=Succeeded,status.phase!=Failed", _request_timeout=kube.TIMEOUT).items
@@ -167,6 +202,7 @@ def fill_node_capacity(c, api, excluded_node=None, released_job=None, running=No
         c.pod_jobsets = {(p.metadata.namespace, (p.metadata.labels or {}).get("jobset.sigs.k8s.io/jobset-name"))
                          for p in pods if getattr(p, "metadata", None)
                          and (p.metadata.labels or {}).get("jobset.sigs.k8s.io/jobset-name")}
+        c.jobset_gpus = {}
     for p in pods:
         if released_job and getattr(p, 'metadata', None):
             namespace, jobset = released_job
@@ -174,6 +210,14 @@ def fill_node_capacity(c, api, excluded_node=None, released_job=None, running=No
                     and (p.metadata.labels or {}).get('jobset.sigs.k8s.io/jobset-name') == jobset):
                 continue
         g = sum(int(((ct.resources.requests or {}) if ct.resources else {}).get(K.GPU, 0)) for ct in p.spec.containers)
+        meta = getattr(p, "metadata", None)
+        if g and meta is not None and p.spec.priority_class_name != K.PLACEHOLDER_PRIORITY_CLASS:
+            jobset = (getattr(meta, "labels", None) or {}).get("jobset.sigs.k8s.io/jobset-name")
+            if running is not None and jobset:   # 미리 뺀 몫에서 이미 보이는 Pod를 빼는 데 쓴다 (GPU-372)
+                key = (meta.namespace, jobset)
+                c.jobset_gpus[key] = c.jobset_gpus.get(key, 0) + g
+            if p.spec.node_name and getattr(meta, "deletion_timestamp", None):
+                leaving[p.spec.node_name] = leaving.get(p.spec.node_name, 0) + g
         if not p.spec.node_name:
             if g and p.spec.priority_class_name != K.PLACEHOLDER_PRIORITY_CLASS:
                 if any(getattr(t, "key", None) == K.TAINT_SPARE for t in getattr(p.spec, "tolerations", None) or []):
@@ -192,10 +236,13 @@ def fill_node_capacity(c, api, excluded_node=None, released_job=None, running=No
                 or any(t.key == K.TAINT_FAULTY for t in taints)):
             continue
         alloc = int((n.status.allocatable or {}).get(K.GPU, 0))
+        gone = min(leaving.get(n.metadata.name, 0), alloc)
         if any(t.key == K.TAINT_SPARE for t in (n.spec.taints or [])):
             c.spare_free += max(alloc - used.get(n.metadata.name, 0), 0)
             c.spare_total += alloc
+            c.spare_leaving += gone
             continue
+        c.node_leaving += gone
         c.spare_total += held.get(n.metadata.name, 0)
         free = alloc - used.get(n.metadata.name, 0) - held.get(n.metadata.name, 0)
         c.node_total = (c.node_total or 0) + max(alloc - held.get(n.metadata.name, 0), 0)
@@ -635,11 +682,11 @@ def reconcile(mgr, workers):
     for gone in set(_unplaced) - {w["metadata"]["name"] for w in wls}:   # 더 안 기다리는 잡은 잊는다
         del _unplaced[gone]
 
-    # 이미 지명했지만 아직 워커 쿼터에 안 잡힌 것 = 곧 들어갈 몫. 미리 빼 둔다
+    # 이미 지명했지만 관리 클러스터에서 입장이 확정되지 않은 것 = 곧 들어갈 몫. 미리 빼 둔다
     for wl in wls:
         for n in (wl["status"].get("nominatedClusterNames") or []):
             if n in by_name:
-                by_name[n].place(sum(kube.workload_pods(wl)), is_recovery(wl))
+                deduct_nominated(by_name[n], wl)
 
     # 우선순위 높은 순, 같으면 먼저 온 순
     wls.sort(key=lambda w: (-(w["spec"].get("priority") or 0), w["metadata"]["creationTimestamp"]))
@@ -670,6 +717,27 @@ def reconcile(mgr, workers):
             if pinned in by_name:
                 reserved.setdefault(pinned, (is_recovery(wl), owner))
     return clusters
+
+
+def deduct_nominated(c: Cluster, wl):
+    """지명했지만 관리 클러스터에서 입장이 확정되지 않은 잡의 몫을 c에서 뺀다.
+    워커가 먼저 쿼터를 예약하고, 몇 초 뒤에 관리 쪽 확정이 찍힌다. 그 사이에는 이 잡이 워커 예약량에도 들어 있어서
+    전부 빼면 두 번 뺀다 (GPU-372: 3장 잡을 받은 워커가 -2장으로 보여, 다음 1장 잡이 빈 워커로 갔다).
+    워커가 이미 예약한 잡은 쿼터를 다시 빼지 않고, 워커에 아직 안 보이는 Pod 수만큼 노드에서만 뺀다."""
+    gpus, rec = sum(kube.workload_pods(wl)), is_recovery(wl)
+    meta = wl["metadata"]
+    if c.reserved is None or (meta["namespace"], meta["name"]) not in c.reserved:
+        c.place(gpus, rec)
+        return
+    seen = c.jobset_gpus.get((meta["namespace"], kube.workload_owner(wl)[1]), 0)
+    c.place_nodes(max(gpus - seen, 0), rec)
+
+
+def capacity_note(clusters, rec) -> str:
+    """워커별 남은 쿼터/노드. 지명 로그에 남겨서 왜 그 워커를 골랐는지 나중에 숫자로 확인한다 (GPU-372)"""
+    return ", ".join(
+        f"{c.name} " + ("끊김" if not c.active else "펜싱" if c.fenced else f"{c.quota_for(rec)}/{c.nodes_for(rec)}")
+        for c in sorted(clusters, key=lambda c: c.name))
 
 
 def set_reserved(mgr, wl, cluster):
@@ -821,9 +889,10 @@ def dispatch_one(mgr, wl, clusters, by_name, reserved, training_reservations=Non
     if rec and displaced:
         log.warning("%s: 복구 잡 %s가 학습 잡 %s의 %s 찜 사용", name, owner, displaced, pick)
     c = by_name[pick]
+    seen = capacity_note(clusters, rec)   # 이 잡을 넣기 전 값
     c.place(gpus, rec)
-    log.info("%s (GPU %d%s) -> %s  [남은 쿼터 학습 %d / 복구 %d, 쿼터 뒤 %ds]", name, gpus, ", 복구" if rec else "",
-             pick, c.quota_free, c.recovery_free, quota_wait(wl))
+    log.info("%s (GPU %d%s) -> %s  [남은 쿼터 학습 %d / 복구 %d, 쿼터 뒤 %ds, 고를 때 쿼터/노드: %s]", name, gpus,
+             ", 복구" if rec else "", pick, c.quota_free, c.recovery_free, quota_wait(wl), seen)
 
 
 def unplaced_reason(clusters, gpus, rec, exclude, target):
