@@ -137,7 +137,7 @@ class JobRegistry:
         self.store, self.writer, self.clock = store, evidence_writer, clock
         self.policy = policy_config(evidence_policy)
 
-    def ingest(self, envelope):
+    def ingest(self, envelope, *, unplaced_only=False):
         """Return what happened. Never raises for bad content (logged, then committed)."""
         kind = envelope.get('type')
         parse = {'job.submitted': submitted_original, 'job.placement': actual_placement, 'job.placed': initial_jobset,
@@ -153,6 +153,8 @@ class JobRegistry:
             return 'ignored'
         try:
             if kind in ('job.completed','job.cancelled'):
+                if unplaced_only:
+                    fields['unplaced_only'] = True
                 return 'terminal' if self.store.record_terminal_execution(**fields) else 'stale'
             if kind == 'job.submitted':
                 return 'registered' if self.store.register_original(**fields) else 'conflict'

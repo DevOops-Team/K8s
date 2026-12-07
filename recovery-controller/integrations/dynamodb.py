@@ -140,13 +140,15 @@ class Store:
             ConditionExpression='attribute_exists(pk) AND placement_generation=:gen AND jobset_uid=:uid',
             ExpressionAttributeValues={':gen':event['generation'],':uid':event['jobset_uid'],':id':event['event_id']})
 
-    def record_terminal_execution(self, job_id, generation, jobset_uid, event_id, kind):
+    def record_terminal_execution(self, job_id, generation, jobset_uid, event_id, kind, *, unplaced_only=False):
         """Only an already registered matching execution can become terminal."""
+        initial = '(initial_jobset_identity.#generation=:gen AND initial_jobset_identity.jobset_uid=:uid)'
+        condition = (f'{initial} AND (attribute_not_exists(placement_generation) OR placement_generation<:gen)'
+                     if unplaced_only else f'((placement_generation=:gen AND jobset_uid=:uid) OR {initial})')
         try:
             self.table.update_item(Key={'pk':'job#'+job_id},
                 UpdateExpression='SET terminal_execution=:terminal',
-                ConditionExpression='attribute_exists(pk) AND ((placement_generation=:gen AND jobset_uid=:uid) OR '
-                                    '(initial_jobset_identity.#generation=:gen AND initial_jobset_identity.jobset_uid=:uid))',
+                ConditionExpression='attribute_exists(pk) AND ' + condition,
                 ExpressionAttributeNames={'#generation':'generation'},
                 ExpressionAttributeValues={':gen':generation,':uid':jobset_uid,
                     ':terminal':dict(generation=generation,jobset_uid=jobset_uid,event_id=event_id,type=kind)})

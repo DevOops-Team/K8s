@@ -46,8 +46,6 @@ def accept_message(consumer, workflow, msg, registry=None):
     envelope=json.loads(msg.value())
     lifecycle = msg.topic() == JOB_LIFECYCLE_TOPIC if hasattr(msg, 'topic') else False
     if lifecycle:
-        if envelope.get('type') == 'job.cancelled' and registry is not None:
-            registry.ingest(envelope)
         if envelope.get('type') in REGISTRATION_TYPES and registry is not None:
             # Infrastructure errors (DynamoDB) propagate: the offset stays uncommitted.
             registry.ingest(envelope)
@@ -58,7 +56,20 @@ def accept_message(consumer, workflow, msg, registry=None):
             return False
         if envelope['type'] in ('job.cancelled', 'job.stopped'):
             from recovery.cancellation import lifecycle_stop
+            from recovery.workflow import validate_event
             event = lifecycle_stop(envelope)
+            try:
+                validate_event(event)
+            except ValueError as exc:
+                print(json.dumps(dict(component='kafka-intake', result='rejected',
+                                      type=envelope['type'], reason=str(exc))), flush=True)
+                consumer.commit(message=msg, asynchronous=False)
+                return False
+            if envelope['type'] == 'job.cancelled' and registry is not None:
+                if event['cluster'] is None:
+                    registry.ingest(envelope, unplaced_only=True)
+                else:
+                    registry.ingest(envelope)
         elif envelope['type'] == 'job.failed':
             if type(envelope.get('schema_version')) is not int or envelope['schema_version'] != 1:
                 raise ValueError('job.failed requires schema_version 1')
@@ -72,6 +83,8 @@ def accept_message(consumer, workflow, msg, registry=None):
             event = lifecycle_failure(envelope)
     else:
         event = envelope.get('payload', envelope)
+        if isinstance(event, dict) and event.get('component') == 'job-stop':
+            raise ValueError('stop events require the job.lifecycle topic')
         if isinstance(envelope.get('payload'), dict) and envelope.get('type') in (
                 'fault.detected', 'fault.held', 'fault.reclassified'):
             # The classifier decision time is not payload.ts (original signal time).

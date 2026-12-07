@@ -15,7 +15,13 @@ RELOCATION_ACTIONS = {'RETRY_GROUP': 'restartInPlace',
 
 
 def validate_event(event):
-    decision = plan(event)
+    if (isinstance(event, dict) and event.get('component') == 'job-stop'
+            and event.get('lifecycle_type') in ('job.cancelled', 'job.stopped')):
+        from recovery.cancellation import validate_stop_input
+        validate_stop_input(event)
+        action = 'NONE'
+    else:
+        action = plan(event)['suggested_action']
     if not event.get('job_id') or event.get('generation') is None:
         return event  # Unresolved signals are retained but never change execution authority.
     if (not re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?', event['job_id'])
@@ -23,7 +29,7 @@ def validate_event(event):
         raise ValueError('job_id must fit the JobSet DNS name')
     if type(event['generation']) is not int or event['generation'] < 1:
         raise ValueError('generation must be a positive integer')
-    if decision['suggested_action'] == 'QUARANTINE_AND_RETRY':
+    if action == 'QUARANTINE_AND_RETRY':
         if not isinstance(event.get('node'), str) or not event['node'].strip():
             raise ValueError('node is required for a node-scoped recovery')
     return event
