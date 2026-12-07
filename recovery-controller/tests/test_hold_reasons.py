@@ -91,6 +91,27 @@ class HoldReasonTests(unittest.TestCase):
         self.assertEqual(producer.payload['reason_code'], 'init_identity_missing')
         self.assertEqual(producer.payload['payload']['reason_code'], 'init_identity_missing')
 
+    def test_hold_outbox_serializes_latest_and_ordered_dynamo_history(self):
+        from decimal import Decimal
+        first = dict(schema_version=Decimal(1), recorded_at=Decimal(100), stage='REQUESTED',
+                     blocking_evidence='old_execution_stop', private_key='DO-NOT-PUBLISH')
+        latest = dict(schema_version=Decimal(1), recorded_at=Decimal(200), stage='RESUME',
+                      blocking_evidence='training_progress', target_generation=Decimal(2))
+        store = Mock()
+        record = dict(event={'event_id': 'e1', 'job_id': 'j1', 'generation': 1},
+                      state='HOLD', stopped_stage='RESUME', reason='stage deadline exceeded: RESUME',
+                      hold_diagnostic=latest, hold_history=[first, latest])
+        store.save.side_effect = lambda rid, **v: record.update(v) or copy.deepcopy(record)
+        producer = WarningProducer()
+        Runner(store, Mock(), producer, 'recovery.action').deliver(record, 0)
+        payload = producer.payload['payload']
+        self.assertEqual((payload['reason'], payload['reason_code'], payload['stage']),
+                         ('stage deadline exceeded: RESUME', 'stage_timeout', 'RESUME'))
+        self.assertEqual(payload['hold_diagnostic']['target_generation'], 2)
+        self.assertEqual([entry['recorded_at'] for entry in payload['hold_history']], [100, 200])
+        self.assertNotIn('DO-NOT-PUBLISH', json.dumps(producer.payload))
+        self.assertEqual(producer.payload['hold_history'], payload['hold_history'])
+
 
 class DiagnosticTests(unittest.TestCase):
     @classmethod
