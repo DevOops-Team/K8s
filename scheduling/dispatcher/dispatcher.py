@@ -73,7 +73,7 @@ RELOCATOR_UNFENCE = os.getenv("AUTO_UNFENCE_RELOCATOR", "on").strip().lower()
 if RELOCATOR_UNFENCE not in ("on", "dry-run", "off"):
     raise SystemExit(f"AUTO_UNFENCE_RELOCATOR={RELOCATOR_UNFENCE!r}: on·dry-run·off 중 하나")
 # 조건이 이 시간 연속 맞아야 푼다. 디스패처가 다시 시작하거나 리더가 바뀌면 처음부터 다시 센다 (기록을 남기지 않음)
-UNFENCE_STABLE_SECONDS = int(os.getenv("AUTO_UNFENCE_STABLE_SECONDS", "300"))
+UNFENCE_STABLE_SECONDS = int(os.getenv("AUTO_UNFENCE_STABLE_SECONDS", "100"))
 # 확인 사이가 이보다 벌어지면(루프 실패·멈춤) 연속으로 보지 않는다
 UNFENCE_STABLE_GAP = max(30, 6 * INTERVAL)
 RR_FINAL = {"Done", "Failed", "Duplicate"}

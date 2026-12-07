@@ -579,7 +579,7 @@ class RelocatorAutoUnfence(unittest.TestCase):
         both = "eks-off,relocator"
         # EKS가 그대로(식별값 같음)면 relocator 조건이 맞아도 남는다
         self.assertEqual(self.steady(1600, c_fn=lambda: reloc_cluster(by=both, seen=NEW_ID)), (None, []))
-        # 다시 만들어졌으면 relocator 조건이 300초 연속 맞을 때 푼다
+        # 다시 만들어졌으면 relocator 조건이 정한 시간 연속 맞을 때 푼다
         t, patches = self.steady(2000, c_fn=lambda: reloc_cluster(by=both, seen=OLD_ID), start=1610)
         self.assertEqual(t, 1910)
         self.assertEqual(json.loads(patches[0]["annotations"][K.ANN_AUTO_UNFENCED])["owners"],

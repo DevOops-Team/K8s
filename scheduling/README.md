@@ -163,7 +163,7 @@ kubectl get multikueuecluster eks-a -o jsonpath='{.metadata.annotations.devoops/
   예비 GPU가 보이면 충족. 같은 워커가 잠깐 끊겼다 돌아온 경우는 충족이 아니다.
 - `relocator`: relocator는 펜싱할 때 이번 회차 기록을 남긴다. `devoops/fenced-at`(처음 붙인 시각),
   `devoops/fenced-requests`(이 클러스터를 펜싱한 재배치 요청 `<ns>/<이름>:<UID>` 목록). 라벨을 지울 때 같이 지우므로
-  남은 목록은 지금 회차 요청뿐이다. 아래가 모두 맞는 상태가 `AUTO_UNFENCE_STABLE_SECONDS`(기본 300초) 연속이면 충족.
+  남은 목록은 지금 회차 요청뿐이다. 아래가 모두 맞는 상태가 `AUTO_UNFENCE_STABLE_SECONDS`(기본 100초) 연속이면 충족.
   - 목록의 요청이 전부 있고(같은 UID) 각각 `devoops/recovery-stop-recorded=true`, `Held`·`WaitingForStop` 아님,
     `status.recoveryProgress.oldRunStopEvidence`의 `clusters`와 `checks`에 이 클러스터가 있음.
     요청이 지워졌거나 목록·조회가 틀리면 남은 요청이 없다고 보지 않고 막는다.
