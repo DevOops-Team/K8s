@@ -174,6 +174,73 @@ class Reconcile(unittest.TestCase):
         self.assertEqual(self.nominated, {})
 
 
+class NominatedShare(unittest.TestCase):
+    """GPU-372: 지명했지만 관리 쪽 입장 확정 전인 잡의 몫. 워커가 이미 쿼터를 예약했으면 두 번 빼지 않는다"""
+    run_loop = Reconcile.run_loop
+
+    @staticmethod
+    def just_nominated(name, gpus, cluster="eks-b", **kw):
+        w = wl(name, gpus, "T1", nominated=[cluster], **kw)
+        w["metadata"]["annotations"][K.ANN_NOMINATED_AT] = str(int(D.time.time()))   # 방금 지명: 다시 지명할 때가 아님
+        return w
+
+    def r5(self, b):
+        # 12/7 R5: eks-a는 꽉 참, q1(3장)은 방금 eks-b로 지명, q2(1장)가 다음 차례, eks-c는 비어 있음
+        cs = [cl("eks-a", 0), b, cl("eks-c", 4)]
+        self.run_loop(cs, [self.just_nominated("q1", 3), wl("q2", 1, "T2")])
+        return cs
+
+    def test_worker_already_reserved_is_not_deducted_twice(self):
+        # 워커 예약량에 q1의 3장이 이미 들어 있고(남은 1), Pod도 떠 있다 -> q2는 eks-b의 남은 1장으로
+        b = cl("eks-b", 1, reserved={("training", "q1"): ("train-cq", 3)}, jobset_gpus={("training", "q1"): 3})
+        cs = self.r5(b)
+        self.assertEqual(self.nominated, {"q2": "eks-b"})
+        self.assertEqual((cs[1].quota_free, cs[1].node_free), (0, 0))
+
+    def test_before_worker_reserves_whole_share_is_deducted(self):
+        # 워커가 아직 예약하지 않았다: 워커 숫자에 q1이 없으므로 3장을 미리 뺀다 (같은 자리 이중 배정 방지)
+        cs = self.r5(cl("eks-b", 4, reserved={}))
+        self.assertEqual(self.nominated, {"q2": "eks-b"})
+        self.assertEqual((cs[1].quota_free, cs[1].node_free), (0, 0))
+
+    def test_unread_worker_workloads_keep_old_behaviour(self):
+        # 워커 Workload를 못 읽었으면 예전처럼 전부 뺀다: eks-b가 1 - 3 = -2로 보여 q2는 eks-c로 (적게 보는 쪽)
+        self.r5(cl("eks-b", 1))
+        self.assertEqual(self.nominated, {"q2": "eks-c"})
+
+    def test_reserved_job_without_pods_still_takes_nodes(self):
+        # 워커가 q1(2장)의 쿼터는 예약했지만 Pod는 아직 없다. eks-b는 노드 1대가 격리돼 3대뿐.
+        # 노드에서 2장을 빼지 않으면 쿼터 2·노드 3으로 보여 q2(2장)를 또 보내고, Pod 하나가 갈 노드가 없다
+        b = Cluster(name="eks-b", quota_free=2, node_free=3, quota_total=4, node_total=3,
+                    reserved={("training", "q1"): ("train-cq", 2)})
+        cs = [cl("eks-a", 0), b, cl("eks-c", 4)]
+        self.run_loop(cs, [self.just_nominated("q1", 2), wl("q2", 2, "T2")])
+        self.assertEqual(self.nominated, {"q2": "eks-c"})
+        self.assertEqual((b.quota_free, b.node_free), (2, 1))
+
+    def test_only_unseen_pods_take_nodes(self):
+        # q1(3장) Pod 3개 중 1개만 보인다(이미 node_free에서 빠짐) -> 나머지 2장만 노드에서 뺀다
+        b = Cluster(name="eks-b", quota_free=1, node_free=3, quota_total=4, node_total=4,
+                    reserved={("training", "q1"): ("train-cq", 3)}, jobset_gpus={("training", "q1"): 1})
+        self.r5(b)
+        self.assertEqual(self.nominated, {"q2": "eks-b"})
+        self.assertEqual((b.quota_free, b.node_free), (0, 0))
+
+    def test_recovery_job_takes_spare_node_first(self):
+        b = Cluster(name="eks-b", quota_free=4, recovery_free=0, node_free=4, spare_free=1,
+                    reserved={("training", "rec"): ("recovery-cq", 1)})
+        D.deduct_nominated(b, self.just_nominated("rec", 1, priority=K.RECOVERY_PRIORITY_VALUE))
+        self.assertEqual((b.quota_free, b.recovery_free, b.node_free, b.spare_free), (4, 0, 4, 0))
+
+    def test_nomination_log_shows_what_each_worker_had(self):
+        b = cl("eks-b", 1, reserved={("training", "q1"): ("train-cq", 3)}, jobset_gpus={("training", "q1"): 3})
+        cs = [cl("eks-a", 0), b, cl("eks-c", 4), cl("eks-d", 4, fenced=True), cl("eks-e", 4, active=False)]
+        with self.assertLogs("dispatcher", level="INFO") as logs:
+            self.run_loop(cs, [self.just_nominated("q1", 3), wl("q2", 1, "T2")])
+        line = next(x for x in logs.output if "q2 (GPU 1) -> eks-b" in x)
+        self.assertIn("고를 때 쿼터/노드: eks-a 0/0, eks-b 1/1, eks-c 4/4, eks-d 펜싱, eks-e 끊김]", line)
+
+
 class RecoveryFallback(unittest.TestCase):
     run_loop = Reconcile.run_loop
     def annotations(self, _api, workload):
@@ -723,6 +790,95 @@ class FillCapacity(unittest.TestCase):
     def test_unscheduled_never_below_zero(self):
         c = self.fill([self.node("g0")], [self.pending(), self.pending()])
         self.assertEqual(c.node_free, 0)
+
+    # ---- GPU-372: 워커가 이미 예약한 Workload, 지워지는 중인 Pod
+    @staticmethod
+    def worker_wl(name, gpus, cq="train-cq", reserved=True, finished=False):
+        conds = [{"type": "QuotaReserved", "status": "True" if reserved else "False"}]
+        if finished:
+            conds.append({"type": "Finished", "status": "True"})
+        return {"metadata": {"namespace": "training", "name": name},
+                "spec": {"podSets": [{"count": gpus, "template": {"spec": {"containers": [
+                    {"resources": {"requests": {K.GPU: 1}}}]}}}]},
+                "status": {"conditions": conds, **({"admission": {"clusterQueue": cq}} if reserved else {})}}
+
+    def fill_worker(self, workloads, train_reserved=0, pods=(), nodes=None):
+        """워커 Workload 목록과 ClusterQueue 예약량을 따로 준다. workloads가 예외면 그 조회만 실패"""
+        from types import SimpleNamespace as N
+        core = mock.Mock()
+        core.list_pod_for_all_namespaces.return_value = N(items=list(pods))
+        core.list_node.return_value = N(items=nodes if nodes is not None else [self.node(f"g{i}") for i in range(4)])
+        cqs = {"items": [
+            {"metadata": {"name": "train-cq", "uid": "u1"},
+             "spec": {"resourceGroups": [{"flavors": [{"resources": [{"name": K.GPU, "nominalQuota": "4"}]}]}]},
+             "status": {"flavorsReservation": [{"resources": [{"name": K.GPU, "total": str(train_reserved)}]}]}},
+            {"metadata": {"name": "recovery-cq", "uid": "u2"},
+             "spec": {"resourceGroups": [{"flavors": [{"resources": [{"name": K.GPU, "nominalQuota": "1",
+                                                                       "lendingLimit": "0"}]}]}]}, "status": {}}]}
+        self.asked = []
+
+        def listing(_group, _version, plural, **_kw):
+            self.asked.append(plural)
+            if plural != "workloads":
+                return cqs
+            if isinstance(workloads, Exception):
+                raise workloads
+            return {"items": workloads}
+        kq = mock.Mock()
+        kq.list_cluster_custom_object.side_effect = listing
+        c = Cluster(name="w", active=True)
+        with mock.patch.object(D.client, "CoreV1Api", return_value=core), mock.patch.object(D.kube, "kueue", return_value=kq):
+            D.fill_capacity(c, object())
+        return c
+
+    def test_reserved_workloads_are_read_before_queues(self):
+        c = self.fill_worker([self.worker_wl("q1", 3), self.worker_wl("pending", 2, reserved=False),
+                              self.worker_wl("done", 1, finished=True)], train_reserved=3)
+        self.assertEqual(c.reserved, {("training", "q1"): ("train-cq", 3)})
+        self.assertEqual(self.asked, ["workloads", "clusterqueues"])
+        self.assertEqual(c.quota_free, 1)
+
+    def test_queue_status_behind_workload_uses_workload_sum(self):
+        # Workload에는 예약이 찍혔는데 ClusterQueue status는 아직 0 -> 3장을 예약된 것으로 센다 (같은 자리 이중 배정 방지)
+        c = self.fill_worker([self.worker_wl("q1", 3), self.worker_wl("r1", 1, cq="recovery-cq")], train_reserved=0)
+        self.assertEqual((c.quota_free, c.recovery_free), (1, 0))
+        # 반대로 ClusterQueue가 더 크면(목록을 읽은 뒤 예약됨) 그 값을 쓴다
+        c = self.fill_worker([self.worker_wl("q1", 1)], train_reserved=3)
+        self.assertEqual(c.quota_free, 1)
+
+    def test_workload_list_denied_keeps_worker_usable(self):
+        with mock.patch.dict(D._reserved_warn, clear=True), self.assertLogs("dispatcher", level="WARNING") as logs:
+            c = self.fill_worker(client.ApiException(status=403, reason="Forbidden"), train_reserved=3)
+            again = self.fill_worker(client.ApiException(status=403, reason="Forbidden"), train_reserved=3)
+        self.assertIsNone(c.reserved)
+        self.assertIsNone(again.reserved)
+        self.assertEqual((c.quota_free, c.node_free), (1, 4))
+        self.assertEqual(len([x for x in logs.output if "워커 Workload 조회 실패" in x]), 1)   # 같은 이유는 한 번만
+
+    def test_workload_list_connection_error_fails_like_capacity_read(self):
+        with self.assertRaises(OSError):
+            self.fill_worker(OSError("timed out"))
+        self.assertEqual(self.asked, ["workloads"])   # 끊긴 워커에서 timeout을 한 번만 기다린다
+
+    @staticmethod
+    def job_pod(node, jobset, *, deleting=False, gpus=1):
+        from types import SimpleNamespace as N
+        p = FillCapacity.pod(node, gpus)
+        p.metadata = N(namespace="training", labels={"jobset.sigs.k8s.io/jobset-name": jobset},
+                       deletion_timestamp="2026-12-07T06:44:02Z" if deleting else None)
+        p.status = N(phase="Running" if node else "Pending")
+        p.spec.tolerations = None
+        return p
+
+    def test_leaving_pods_and_jobset_gpus(self):
+        nodes = [self.node(f"g{i}") for i in range(3)] + [self.node("gx", cordon=True), self.node("s", spare=True)]
+        pods = [self.job_pod("g0", "old", deleting=True), self.job_pod("gx", "old", deleting=True),
+                self.job_pod("s", "rec", deleting=True), self.job_pod("g1", "new"), self.job_pod(None, "new")]
+        c = self.fill_worker([], pods=pods, nodes=nodes)
+        # 지워지는 중이어도 지금은 노드를 쓰고 있다. 격리된 노드(gx)의 자리는 비어도 못 쓰므로 세지 않는다
+        self.assertEqual((c.node_free, c.spare_free, c.node_leaving, c.spare_leaving), (0, 0, 1, 1))
+        self.assertEqual(c.jobset_gpus, {("training", "old"): 2, ("training", "rec"): 1, ("training", "new"): 2})
+        self.assertEqual((c.packing_free(False), c.packing_free(True)), (1, 2))
 
 
 class PlacementRecord(unittest.TestCase):
