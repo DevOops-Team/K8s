@@ -44,3 +44,25 @@ def snapshot(previous, changes, now):
         if value is not None:
             diagnostic[field] = value
     return diagnostic
+
+
+def kafka_fields(record):
+    """Project only public diagnostic fields, converting DynamoDB integral numbers."""
+    from recovery.evidence import whole
+
+    def project(value):
+        if not isinstance(value, dict):
+            return None
+        fields = {}
+        for key in ('schema_version', 'recorded_at', 'source_generation', 'target_generation'):
+            if whole(value.get(key)):
+                fields[key] = int(value[key])
+        for key in ('stage', 'reason_code', 'blocking_evidence', 'last_check', 'relocation_request'):
+            if key in value and (value[key] is None or isinstance(value[key], str)):
+                fields[key] = value[key]
+        return fields or None
+
+    diagnostic = project(record.get('hold_diagnostic'))
+    history = record.get('hold_history')
+    entries = [entry for item in history if (entry := project(item))] if isinstance(history, list) else []
+    return dict(hold_diagnostic=diagnostic, hold_history=entries or ([diagnostic] if diagnostic else []))
