@@ -28,7 +28,8 @@ def _run(config, stop, health, tracer):
     table = dynamodb.Table(config['recovery_table'])
     store = Store(table, dynamodb.Table(config['fencing_table']),
                   max_recovery_attempts=config.get('retry_policy', {}).get('max_recovery_attempts', 3),
-                  stop_timeout_seconds=config.get('retry_policy', {}).get('stop_timeout_seconds', 900))
+                  stop_timeout_seconds=config.get('retry_policy', {}).get('stop_timeout_seconds', 900),
+                  site_guard=config.get('site_guard'))
     from integrations.fencing_input import FencingProgressInput
     from recovery.evidence import EvidenceWriter
     evidence_writer = EvidenceWriter(store, config.get('evidence_policy'))

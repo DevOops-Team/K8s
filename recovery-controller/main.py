@@ -11,6 +11,9 @@ from recovery.policy import plan
 
 
 def validate_config(config):
+    from recovery.site_guard import policy_config as site_policy_config
+    if isinstance(config, dict):
+        site_policy_config(config.get('site_guard'))
     if not isinstance(config, dict) or config.get('schema_version') != 1:
         raise ValueError('schema_version must be 1')
     from integrations.relocation import straggler_capacity

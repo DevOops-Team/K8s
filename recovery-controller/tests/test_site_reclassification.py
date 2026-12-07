@@ -203,6 +203,9 @@ class SiteTests(unittest.TestCase):
         for lose_state in (False, True):
             with self.subTest(lose_state=lose_state):
                 store = ConnectedStore()
+                # This test covers reclassification after a justified claim;
+                # missing/healthy heartbeat is covered by the site gate tests.
+                store.fencing.item['heartbeat_at'] = '2026-01-01T00:00:00Z'
                 store.records = lambda: iter(copy.deepcopy(list(store.events.values())))
                 requests = Requests()
                 flow = Workflow(store, requests, execute=True)
