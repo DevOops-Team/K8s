@@ -43,6 +43,88 @@ class CancellationTests(unittest.TestCase):
         self.assertFalse(accept_message(consumer,self.flow,msg))
         self.assertEqual(self.store.get('stop1')['event']['jobset_uid'],'old-uid')
         consumer.commit.assert_called_once()
+    def test_unplaced_cancel_is_durable_and_redelivery_does_not_block_next_message(self):
+        self.store.fence = {}
+        self.store.nodes = {}
+        consumer, registry = Mock(), Mock()
+        for cluster in ('', None):
+            msg = Mock()
+            msg.topic.return_value = 'job.lifecycle'
+            msg.headers.return_value = []
+            env = envelope()
+            env['cluster'] = cluster
+            msg.value.return_value = json.dumps(env).encode()
+            consumer.commit.side_effect = lambda **kw: self.assertIn('stop1', self.store.events)
+            self.assertFalse(accept_message(consumer, self.flow, msg, registry))
+            self.assertIsNone(self.store.get('stop1')['event']['cluster'])
+            result = self.runner.operation(self.store.get('stop1'), 1000, False)
+            self.assertEqual(result['reason'], 'user_cancelled_before_placement')
+        self.assertEqual(consumer.commit.call_count, 2)
+        self.assertEqual(registry.ingest.call_count, 2)
+        self.assertTrue(all(call.kwargs == {'unplaced_only': True} for call in registry.ingest.call_args_list))
+        self.store.queue_explicit_cancel.assert_not_called()
+        self.requests.cancel.assert_not_called()
+        fresh = Mock()
+        fresh.topic.return_value = 'gpu.fault'
+        fresh.headers.return_value = []
+        fresh.value.return_value = json.dumps(dict(EVENT, event_id='next')).encode()
+        self.assertTrue(accept_message(consumer, self.flow, fresh, registry))
+        self.assertIn('next', self.store.events)
+        self.assertEqual(consumer.commit.call_count, 3)
+
+    def test_clusterless_cancel_cannot_mutate_placed_execution_or_active_rr(self):
+        for active in ('e1', None):
+            with self.subTest(active=active):
+                self.store.fence.update(recovery_id=active)
+                env = envelope()
+                env.update(cluster=None, event_id='stop-' + str(active))
+                self.assertEqual(self.stop(env)['reason'], 'stop_requires_worker_cluster')
+        self.store.queue_explicit_cancel.assert_not_called()
+        self.store.remember_user_stop.assert_not_called()
+
+    def test_malformed_stop_is_committed_without_registration_or_inbox_write(self):
+        for changes in ({'event_id': None}, {'event_id': ' '}, {'type': 'job.stopped', 'cluster': None},
+                        {'cluster': None, 'source': 'unknown'}):
+            with self.subTest(changes=changes):
+                env = dict(envelope(), **changes)
+                msg, consumer, registry = Mock(), Mock(), Mock()
+                msg.topic.return_value = 'job.lifecycle'
+                msg.value.return_value = json.dumps(env).encode()
+                self.assertFalse(accept_message(consumer, self.flow, msg, registry))
+                consumer.commit.assert_called_once_with(message=msg, asynchronous=False)
+                registry.ingest.assert_not_called()
+                self.assertNotIn(env['event_id'], self.store.events)
+
+    def test_unplaced_stop_keeps_offset_uncommitted_on_inbox_failure(self):
+        msg, consumer = Mock(), Mock()
+        msg.topic.return_value = 'job.lifecycle'
+        msg.headers.return_value = []
+        msg.value.return_value = json.dumps(dict(envelope(), cluster=None)).encode()
+        self.store.accept = Mock(side_effect=TimeoutError)
+        with self.assertRaises(TimeoutError):
+            accept_message(consumer, self.flow, msg)
+        consumer.commit.assert_not_called()
+
+    def test_unplaced_registry_update_cannot_mark_placed_generation_terminal(self):
+        from integrations.dynamodb import Store
+        table = Mock()
+        store = Store(table, Mock())
+        self.assertTrue(store.record_terminal_execution('j1', 1, 'old-uid', 'stop1',
+                                                        'job.cancelled', unplaced_only=True))
+        condition = table.update_item.call_args.kwargs['ConditionExpression']
+        self.assertIn('initial_jobset_identity.jobset_uid=:uid', condition)
+        self.assertIn('attribute_not_exists(placement_generation) OR placement_generation<:gen', condition)
+        self.assertNotIn('placement_generation=:gen AND jobset_uid=:uid', condition)
+
+    def test_clusterless_fault_is_still_invalid(self):
+        msg, consumer = Mock(), Mock()
+        msg.topic.return_value = 'gpu.fault'
+        msg.headers.return_value = []
+        msg.value.return_value = json.dumps(dict(EVENT, cluster=None)).encode()
+        with self.assertRaisesRegex(ValueError, 'event_id and cluster'):
+            accept_message(consumer, self.flow, msg)
+        consumer.commit.assert_not_called()
+
     def test_generic_stopped_missing_reason_is_not_a_cancel(self):
         e=envelope('job.stopped');e['payload'].pop('reason')
         self.assertEqual(self.stop(e)['reason'],'stop_intent_or_identity_unverified')

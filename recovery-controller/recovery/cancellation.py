@@ -17,12 +17,30 @@ def lifecycle_stop(envelope):
             if event.get(key) is not None and event[key] != payload[key]:
                 conflict = True
             event[key] = payload[key]
+    if envelope.get('type') == 'job.cancelled' and isinstance(event['cluster'], str) and not event['cluster'].strip():
+        event['cluster'] = None
     event.update(component='job-stop', lifecycle_type=envelope.get('type'), category='app', suggested_action='hold',
                  lifecycle_source=envelope.get('source'), stop_reason=payload.get('reason'),
                  jobset_uid=payload.get('jobset_uid'), recovery_id=payload.get('recovery_id'),
                  requested_at=payload.get('requested_at'), stop_schema_valid=(
                     type(envelope.get('schema_version')) is int and envelope['schema_version'] == 1 and not conflict))
     return event
+
+
+def validate_stop_input(event):
+    if not isinstance(event.get('event_id'), str) or not event['event_id'].strip():
+        raise ValueError('stop event_id must be a nonempty string')
+    cluster = event.get('cluster')
+    if isinstance(cluster, str) and cluster.strip():
+        return
+    if (cluster is not None or event.get('lifecycle_type') != 'job.cancelled'
+            or not event.get('stop_schema_valid')
+            or event.get('lifecycle_source') not in ('job-watcher', 'backend')
+            or event.get('stop_reason') not in ('user', 'user_stop')
+            or event.get('recovery_id') is not None
+            or not isinstance(event.get('job_id'), str) or not event['job_id'].strip()
+            or type(event.get('generation')) is not int or event['generation'] < 1):
+        raise ValueError('cluster is required except for a pre-placement user cancellation')
 
 
 def valid_user_stop(event):
@@ -49,6 +67,13 @@ def receive(runner, record, now):
         fence = store.fencing_record(event['job_id'])
         placement = store.placement(event['job_id'])
         active = fence.get('recovery_id')
+        if event['cluster'] is None:
+            # A cancellation with no worker identity cannot cancel a placed run or RR.
+            if (active or (fence.get('generation') == event['generation'] and fence.get('owner'))
+                    or (whole(placement.get('placement_generation'))
+                        and placement['placement_generation'] >= event['generation'])):
+                return store.save(rid, state='STALE', action='NONE', reason='stop_requires_worker_cluster')
+            return store.save(rid, state='IGNORED', action='NONE', reason='user_cancelled_before_placement')
         if active:
             target = store.get(active)
             old = target['event']['generation']

@@ -140,8 +140,8 @@ def _run(config, stop, health, tracer):
             msg=consumer.poll(1)
             if msg is None: continue
             if msg.error(): raise RuntimeError('Kafka poll failed')
-            # Unknown clusters are durable HOLD inputs. Other malformed inputs
-            # and failed inbox writes still fail closed without committing.
+            # Unknown fault clusters are durable HOLD inputs. Malformed stop inputs
+            # are rejected at intake, while storage failures stay uncommitted.
             received_fault = accept_message(consumer, workflow, msg, registry)
             with guard_lock:
                 if guard and received_fault:

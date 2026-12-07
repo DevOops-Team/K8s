@@ -407,7 +407,7 @@ DynamoDB Decimal 정수 변환, 중복 수신 시각 보존, 지연/옛 세대/�
   Data develop 6a79baa의 failure_info에는 아직 없으므로 그 형식은 저장 후
   INIT_IDENTITY_MISSING/HOLD한다. UID를 추측하거나 현재 배치 값으로 채우지 않는다.
   누락 사건도 저장 후 커밋하여 같은 파티션의 다음 사건을 막지 않는다.
-- `job.cancelled`, `job.stopped`는 offset만 커밋하고 복구를 시작하지 않는다.
+- `job.cancelled`, `job.stopped`는 새 복구를 시작하지 않는다. 배치 전 사용자 `job.cancelled`만 클러스터가 비어 있을 수 있다. 빈 문자열은 null로 정규화하고 `event_id`는 항상 필수다. 이 취소는 워커가 배정된 실행이나 활성 RR을 취소하지 않는다. 형식이 잘못된 취소 입력은 거부 로그를 남기고 offset을 커밋하며, 정상 입력의 저장 실패에서는 offset을 커밋하지 않는다.
   `job.failed`는 아래 안전망으로 영속 저장하되 자동 복구를 시작하지 않는다.
   사용자 취소 주석/사건 생성은 Backend·감시기 소관이다. job.failed 요약만으로
   하드웨어 장애를 추정하지 않으며 자동 복구에는 분류된 gpu.fault가 필요하다.
