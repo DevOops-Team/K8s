@@ -3,6 +3,7 @@ from recovery.evidence import whole
 from recovery.workflow import TERMINAL
 from recovery.hold_recheck import METADATA, approval
 from recovery.straggler_recheck import CAPACITY_HOLDS, fresh_source
+from recovery.site_guard import HOLDS as SITE_HOLDS
 
 
 def retirement_reason(record, job):
@@ -30,6 +31,8 @@ def recheckable(record, now):
     if record.get('hold_recheck_retired'):
         return False
     reason = record.get('reason', '')
+    if reason in SITE_HOLDS and not record.get('relocation_request'):
+        return True
     if approval(record, now) or (reason in CAPACITY_HOLDS and fresh_source(record, now)):
         return True
     if reason in METADATA and not record.get('relocation_request'):

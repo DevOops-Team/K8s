@@ -52,7 +52,9 @@ class RetryLimitReached(RecoveryBlocked):
 
 
 class Store:
-    def __init__(self, table, fencing_table, max_recovery_attempts=3, stop_timeout_seconds=900, clock=time.time):
+    def __init__(self, table, fencing_table, max_recovery_attempts=3, stop_timeout_seconds=900, clock=time.time, site_guard=None):
+        from recovery.site_guard import policy_config
+        self.site_guard = policy_config(site_guard)
         if type(max_recovery_attempts) is not int or max_recovery_attempts < 1:
             raise ValueError("max_recovery_attempts must be a positive integer")
         if type(stop_timeout_seconds) is not int or stop_timeout_seconds < 1:
@@ -432,9 +434,20 @@ class Store:
 
     def claim(self, event):
         key = {'job_id':event['job_id']}
-        current = self.fencing.get_item(Key=key, ConsistentRead=True).get('Item')
+        from recovery.site_guard import applies
+        try:
+            current = self.fencing.get_item(Key=key, ConsistentRead=True).get('Item')
+        except Exception as exc:
+            if applies(event):
+                raise RecoveryBlocked('site_heartbeat_unknown') from exc
+            raise
         if not current:
+            if applies(event):
+                raise RecoveryBlocked('site_heartbeat_unknown')
             raise RecoveryBlocked('fencing job record missing')
+        if (current.get('generation') == event['generation']
+                and current.get('recovery_id') in (None, '', event['event_id'])):
+            self.require_site_inactive(event, current)
         handoff = (event.get('component') == 'ckpt-init' and event.get('exit_code') == 7
                    and current.get('recovery_phase') in ('NEW_RUN_SUBMITTED', 'RESUMING')
                    and current.get('new_jobset_uid') == event.get('jobset_uid')
@@ -468,6 +481,7 @@ class Store:
         if 'owner' in current and current['owner'] != event['cluster']:
             raise RecoveryBlocked('source cluster does not own this generation')
         current = self.reset_retry_budget(event['job_id'], current, metadata.get('checkpoint_every_steps'))
+        self.require_site_inactive(event, current)
         if current.get('generation') != event['generation']:
             return None
         if current.get('recovery_id') and not handoff:
@@ -494,6 +508,8 @@ class Store:
                   ':resume':resume_step, ':resume_gen':resume_gen, ':warning':warning,
                   ':limit':self.max_recovery_attempts}
         approval_condition = self.checkpoint_snapshot_condition(current, values)
+        from recovery.site_guard import snapshot_condition
+        site_condition = snapshot_condition(event, current, values)
         lock_condition = 'attribute_not_exists(recovery_id)'
         if current.get('recovery_id'):
             values.update({':previous_rid': current['recovery_id'], ':previous_phase': current['recovery_phase'],
@@ -514,13 +530,20 @@ class Store:
         self.fencing.update_item(Key=key,
             UpdateExpression=update,
             ConditionExpression=('generation = :old AND (attribute_not_exists(#owner) OR #owner = :source) '
-                                 'AND ('+lock_condition+') AND (attribute_not_exists(retry_count) OR retry_count < :limit) AND ('+approval_condition+')'),
+                                 'AND ('+lock_condition+') AND (attribute_not_exists(retry_count) OR retry_count < :limit) AND ('+approval_condition+')' + site_condition),
             ExpressionAttributeNames={'#owner':'owner'}, ExpressionAttributeValues=values)
         # This turn only claims the recovery: old generation/owner/retry_count remain.
         return dict(metadata, generation=event['generation'], retry_count=int(current.get('retry_count', 0)), claim_pending=True,
                     checkpoint_warning=warning)
 
+    def require_site_inactive(self, event, current):
+        from recovery.site_guard import reason
+        blocked = reason(event, current, self.clock(), self.site_guard)
+        if blocked:
+            raise RecoveryBlocked(blocked)
+
     def advance_generation(self, event, metadata, current):
+        self.require_site_inactive(event, current)
         old = event['generation']
         if (int(current.get('generation',0)) != old
                 or int(current.get('recovery_from_gen',0)) != old
@@ -535,6 +558,9 @@ class Store:
                         if straggler else '')
         stop_started = int(self.clock())
         stop_deadline = stop_started + self.stop_timeout_seconds
+        from recovery.site_guard import snapshot_condition
+        site_values = {}
+        site_condition = snapshot_condition(event, current, site_values)
         self.fencing.update_item(Key={'job_id':event['job_id']},
             UpdateExpression=('SET generation = :new, recovery_phase = :phase, recovery_updated_at = :now, '
                               'retry_count = if_not_exists(retry_count, :zero) + :one, '
@@ -544,12 +570,12 @@ class Store:
             ConditionExpression=('generation = :old AND recovery_id = :rid AND recovery_phase = :claimed '
                                  'AND recovery_from_gen = :old AND recovery_to_gen = :new '
                                  'AND (attribute_not_exists(retry_count) OR retry_count < :limit) '
-                                 'AND (attribute_not_exists(#owner) OR #owner = :source)' + count_condition),
+                                 'AND (attribute_not_exists(#owner) OR #owner = :source)' + count_condition + site_condition),
             ExpressionAttributeNames={'#owner':'owner'},
             ExpressionAttributeValues={':old':old, ':new':old+1, ':rid':event['event_id'],
                 ':claimed':'CLAIMED', ':phase':'GENERATION_ADVANCED', ':source':event['cluster'],
                 ':now':datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), ':zero':0, ':one':1, ':limit':self.max_recovery_attempts,
-                ':stop_started':stop_started, ':stop_deadline':stop_deadline, ':prior_count':current.get('retry_count', 0)})
+                ':stop_started':stop_started, ':stop_deadline':stop_deadline, ':prior_count':current.get('retry_count', 0), **site_values})
         return dict(metadata, generation=old+1, retry_count=int(current.get('retry_count', 0))+1,
                     stop_wait_started_at=stop_started, stop_wait_deadline=stop_deadline,
                     resume_step=int(current.get('recovery_resume_step', 0)),

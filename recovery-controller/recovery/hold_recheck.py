@@ -36,6 +36,17 @@ def inspect(workflow, record, now):
     if fence.get('recovery_id') not in (None, '', rid):
         return None
     reason = record.get('reason', '')
+    from recovery.site_guard import HOLDS as SITE_HOLDS, applies, reason as site_reason
+    if reason in SITE_HOLDS and not record.get('relocation_request'):
+        if (not applies(event) or fence.get('generation') != old
+                or (own and fence.get('recovery_phase') != 'CLAIMED')):
+            return None
+        if site_reason(event, fence, now, workflow.store.site_guard):
+            return None
+        return dict(state='CLAIMED' if own else 'RECEIVED',
+                    phase='CLAIMED' if own else 'RECEIVED',
+                    action=workflow.recovery_action(record), generation=old,
+                    basis='independent current-generation heartbeat expired; not stop proof')
     approved = approval(record, now)
     refreshed = reason in CAPACITY_HOLDS and fresh_source(record, now)
     if record.get('relocation_request'):

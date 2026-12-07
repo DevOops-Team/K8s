@@ -21,6 +21,8 @@ _CODES = {
     'invalid shared stop wait deadline': 'invalid_stop_deadline',
     'unknown_cluster': 'unknown_cluster',
     'collector_unhealthy': 'collector_unhealthy',
+    'site_heartbeat_alive': 'site_heartbeat_alive',
+    'site_heartbeat_unknown': 'site_heartbeat_unknown',
     'node_identity_unresolved': 'node_identity_unresolved',
     'observe_mode_cancel': 'observe_mode_cancel',
     'verified original JobSet URI/digest missing': 'original_jobset_missing',
