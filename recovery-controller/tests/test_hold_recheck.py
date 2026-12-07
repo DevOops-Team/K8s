@@ -203,3 +203,32 @@ class PlacementRecheckTests(unittest.TestCase):
         self.store.fence.update(recovery_id='another-recovery')
         self.assertEqual(self.tick(now=1061)['state'], 'HOLD')
         self.assertEqual(self.requests.calls, [])
+
+    def test_corrected_init_uid_is_verified_and_old_hold_is_linked_after_rr(self):
+        from runtime.scheduling import recheckable
+        self.store.records = lambda: list(self.store.events.values())
+        self.publish_placement()
+        self.store.nodes['jobset_uid'] = 'actual-manager-uid'
+        original = dict(self.event, event_id='init-first', source='backend', component='ckpt-init',
+                        exit_code=4, detail={'transient': True}, pod_uid='pod-1', jobset_uid='wrong-manager-uid')
+        self.flow.accept(original)
+        self.store.save('init-first', created_at=1000)
+        first_hold = self.tick('init-first', 1300)
+        self.assertEqual(first_hold['failure_class'], 'INIT_IDENTITY_UNVERIFIED')
+        self.assertTrue(recheckable(first_hold, 1300))
+
+        corrected = dict(original, event_id='init-corrected', jobset_uid='actual-manager-uid')
+        self.flow.accept(corrected)
+        self.store.save('init-corrected', created_at=1301)
+        self.assertEqual(self.tick('init-corrected', 1301)['state'], 'RECEIVED')
+        self.assertEqual(self.tick('init-first', 1330)['state'], 'HOLD')
+        self.assertEqual(self.requests.calls, [])
+
+        self.assertEqual(self.tick('init-corrected', 1601)['state'], 'REQUESTED')
+        self.store.fence.update(recovery_from_gen=1, recovery_to_gen=2)
+        prior = self.tick('init-first', 1631)
+        self.assertEqual(prior['state'], 'IGNORED')
+        self.assertEqual(prior['reason'], 'init_identity_recovery_superseded')
+        self.assertEqual(prior['related_event_id'], 'init-corrected')
+        self.assertEqual(prior['event'], original)
+        self.assertEqual(len(self.requests.calls), 1)

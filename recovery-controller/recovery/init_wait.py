@@ -35,6 +35,8 @@ def before_init(runner, record, now):
         # A previous claim may have committed before its inbox response was saved.
         return None
     if whole(fence.get('generation')) and fence['generation'] > event['generation']:
+        if pending_identity:
+            return None  # HOLD reconciliation can link the recovery that replaced this generation.
         return store.save(rid, state='STALE', action='NONE',
                           reason='init generation already superseded')
     if record.get('hold_configuration_retry') is True:

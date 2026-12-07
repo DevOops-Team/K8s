@@ -232,7 +232,7 @@ class StopEvidenceTests(unittest.TestCase):
     def test_other_holds_not_released(self):
         executor = Mock()
         workflow = Workflow(self.store, executor, execute=True)
-        for reason in ('API attempt budget exhausted: REQUESTED', 'restore failed', 'observe_mode_cancel'):
+        for reason in ('API attempt budget exhausted: RESUME', 'restore failed', 'observe_mode_cancel'):
             self.assertIsNone(workflow.held_relocation_progress(dict(self.store.record, reason=reason)))
         executor.refresh.assert_not_called()
 

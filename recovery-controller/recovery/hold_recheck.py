@@ -5,6 +5,33 @@ from recovery.policy import native_node_restart
 
 PLACEMENT_WAITS = frozenset({PLACEMENT_WAIT, 'complete placement for the old generation required for relocation'})
 PLACEMENT_HOLDS = PLACEMENT_WAITS | PLACEMENT_MISMATCH_REASONS
+INIT_IDENTITY_HOLDS = frozenset({
+    'ckpt-init requires pod_uid and jobset_uid from the producer',
+    'verified current init JobSet identity required',
+})
+
+
+def relocation_barrier(record):
+    """An existing RR can be reread after a deadline or a repairable stage API failure."""
+    stage = record.get('stopped_stage')
+    budget = record.get('budget_stage')
+    if not record.get('relocation_request'):
+        return None
+    if stage in ('REQUESTED', 'GENERATION_ADVANCED') and budget in ('REQUESTED', 'GENERATION_ADVANCED'):
+        barrier = 'stop'
+    elif stage == budget == 'OLD_RUN_STOPPED':
+        barrier = 'submission'
+    else:
+        return None
+    reason = record.get('reason', '')
+    if reason == 'stage deadline exceeded: ' + stage:
+        return barrier
+    # The API budget stage can differ from the more specific displayed stop stage.
+    for prefix in ('API attempt budget exhausted: ', 'operation error: '):
+        expected = prefix + budget
+        if reason == expected or (reason.startswith(expected + ' (') and reason.endswith(')')):
+            return barrier
+    return None
 
 
 def replacement_recovery(store, record, event, fence):
@@ -55,10 +82,12 @@ def inspect(workflow, record, now):
     own = fence.get('recovery_id') == rid
     reason = record.get('reason', '')
     placement_hold = reason in PLACEMENT_HOLDS
-    if placement_hold and not record.get('relocation_request'):
+    identity_hold = reason in INIT_IDENTITY_HOLDS and event.get('component') == 'ckpt-init'
+    if (placement_hold or identity_hold) and not record.get('relocation_request'):
         active = replacement_recovery(workflow.store, record, event, fence)
         if active:
-            return dict(replacement_recovery_id=active)
+            return dict(replacement_recovery_id=active, replacement_reason=(
+                'init_identity_recovery_superseded' if identity_hold else 'placement_recovery_superseded'))
     if fence.get('generation') != (old + 1 if own and fence.get('recovery_phase') != 'CLAIMED' else old):
         return None
     if fence.get('recovery_id') not in (None, '', rid):

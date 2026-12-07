@@ -67,7 +67,7 @@ class Runner:
             common = dict(pending_results=pending, published=False, publish_attempts=0, publish_next_at=0,
                           result_occurred_at=None, result_sequence=int(record.get('result_sequence', 0)) + 1)
             if replacement:
-                return save(state='IGNORED', action='NONE', reason='placement_recovery_superseded',
+                return save(state='IGNORED', action='NONE', reason=progress['replacement_reason'],
                             related_event_id=replacement, **common)
             from integrations.relocation_inputs import PLACEMENT_MISMATCH
             return save(reason=PLACEMENT_MISMATCH, hold_reason_code='old_placement_mismatch', **common)
