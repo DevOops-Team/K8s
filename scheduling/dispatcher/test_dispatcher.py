@@ -488,6 +488,15 @@ class RelocatorAutoUnfence(unittest.TestCase):
                          ([K.FENCED_BY_RELOCATOR], REQS, "2026-12-02T03:00:00Z"))
         self.assertTrue(record["stableSince"].endswith("Z"))
 
+    def test_unfences_with_only_training_or_only_spare_gpu(self):
+        # 스팟 용량 부족으로 한쪽 노드만 돌아온 워커도 푼다 (GPU-354)
+        for kw in ({"train": 1, "spare": 0}, {"train": 0, "spare": 1}):
+            with self.subTest(kw=kw):
+                D._unfence_stable.clear()
+                t, patches = self.steady(1400, c_fn=lambda kw=kw: reloc_cluster(**kw))
+                self.assertEqual(t, 1300)
+                self.assertEqual(patches[0]["labels"], {K.LABEL_FENCED: None})
+
     def test_dry_run_only_logs(self):
         with mock.patch.object(D, "RELOCATOR_UNFENCE", "dry-run"), self.assertLogs("dispatcher", "WARNING") as logs:
             self.assertEqual(self.steady(1590), (None, []))
@@ -499,7 +508,7 @@ class RelocatorAutoUnfence(unittest.TestCase):
 
     def test_failure_in_between_restarts_count(self):
         self.steady(1200)
-        self.run_at(1210, reloc_cluster(spare=0))   # 한 번 실패
+        self.run_at(1210, reloc_cluster(queues_active=False))   # 한 번 실패
         t, _ = self.steady(1600, start=1220)
         self.assertEqual(t, 1520)
 
@@ -551,8 +560,7 @@ class RelocatorAutoUnfence(unittest.TestCase):
             (reloc_cluster(reqs="rr1"), "요청 목록 형식 오류"),
             (reloc_cluster(active=False), "워커 연결 안 됨"),
             (reloc_cluster(queues_active=False), "ClusterQueue 준비 안 됨"),
-            (reloc_cluster(train=0), "학습 GPU 없음"),
-            (reloc_cluster(spare=0), "예비 GPU 없음"),
+            (reloc_cluster(train=0, spare=0), "GPU 없음"),
             (reloc_cluster(pods=None), "워커 Pod 조회 안 됨"),
             (reloc_cluster(pods=[("training", "job-a-g0001")]), "옛 JobSet Pod 남음 job-a-g0001"),
         ]
@@ -571,7 +579,7 @@ class RelocatorAutoUnfence(unittest.TestCase):
         both = "eks-off,relocator"
         # EKS가 그대로(식별값 같음)면 relocator 조건이 맞아도 남는다
         self.assertEqual(self.steady(1600, c_fn=lambda: reloc_cluster(by=both, seen=NEW_ID)), (None, []))
-        # 다시 만들어졌으면 relocator 조건이 300초 연속 맞을 때 푼다
+        # 다시 만들어졌으면 relocator 조건이 정한 시간 연속 맞을 때 푼다
         t, patches = self.steady(2000, c_fn=lambda: reloc_cluster(by=both, seen=OLD_ID), start=1610)
         self.assertEqual(t, 1910)
         self.assertEqual(json.loads(patches[0]["annotations"][K.ANN_AUTO_UNFENCED])["owners"],
