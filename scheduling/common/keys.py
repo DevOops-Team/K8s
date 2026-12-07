@@ -45,6 +45,10 @@ ANN_STOP_CONFIRMED = "devoops/old-execution-stopped"   # "true" = 옛 실행이 
 # RR 수정은 입장 정책으로 복구 컨트롤러(와 관리자)만 할 수 있다
 ANN_STOP_RECORDED = "devoops/recovery-stop-recorded"   # "true" = 컨트롤러가 펜싱 표에 OLD_RUN_STOPPED를 기록함 -> 재제출해도 됨
 ANN_CANCEL = "devoops/recovery-cancel"                 # 값 = 이유. 권한 잃음·이미 끝난 복구 -> 만든 JobSet 철회
+# 아래 이유면 새 세대만이 아니라 옛·새 JobSet을 모두 정리한다 (GPU-305). 그 밖의 값은 새 세대만 철회
+CANCEL_USER_STOP = "user_stop"              # 사용자가 학습을 중단함
+CANCEL_OPERATOR = "operator_cancel"         # 운영자가 이 복구를 명시적으로 취소함
+CANCEL_ALL_GENERATIONS = {CANCEL_USER_STOP: "학습 중단", CANCEL_OPERATOR: "운영자 취소"}
 # 값 = JSON. 컨트롤러가 펜싱 표 self_fence_*를 읽고 확인한 옛 세대 Pod 전원 종료 기록 (ADR-49, GPU-255).
 # 워커 API에 닿지 않을 때만, SELF_FENCE_EVIDENCE=on일 때만 relocator가 그 워커의 종료 증거로 쓴다
 ANN_SELF_FENCE = "devoops/self-fence-verified"
