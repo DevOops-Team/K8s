@@ -256,6 +256,8 @@ class Runner:
         if record['state'] in ('HOLD', 'REVIEW'):
             from recovery.hold_reason import hold_reason_code
             payload['reason_code'] = hold_reason_code(record.get('reason'))
+            from recovery.hold_diagnostic import kafka_fields
+            payload.update(kafka_fields(record))
         # fault.held is the classifier's input; recovery.held is this controller's decision.
         # Keep legacy flat result fields while adding the collector's event envelope.
         from recovery.job_failed import is_fault
