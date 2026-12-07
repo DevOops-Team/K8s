@@ -33,6 +33,21 @@ class SubmissionHoldTests(unittest.TestCase):
         self.store.save('e1',reason='API attempt budget exhausted: OLD_RUN_STOPPED (TimeoutError)')
         self.requests.refresh.side_effect=self.submitted
         self.assertEqual(self.step()['state'],'RESUMING')
+    def test_repaired_api_access_requires_verified_submission_before_resuming(self):
+        from urllib.error import HTTPError
+        from runtime.scheduling import recheckable
+        self.store.save('e1', reason='operation error: OLD_RUN_STOPPED (HTTPError)')
+        self.assertTrue(recheckable(self.store.get('e1'), 1000))
+        self.requests.refresh.side_effect = HTTPError('/rr', 403, 'Forbidden', {}, None)
+        self.assertEqual(self.step()['state'], 'HOLD')
+        self.requests.refresh.side_effect = None
+        self.assertEqual(self.step(1005)['state'], 'HOLD')
+        self.requests.refresh.side_effect = self.submitted
+        result = self.step(1010)
+        self.assertEqual(result['state'], 'RESUMING')
+        self.assertEqual(result['relocation_request'], 'recovery-stable')
+        self.assertEqual(len(self.requests.calls), 1)
+
     def test_no_submission_remains_held_without_sliding_deadline(self):
         before=self.store.get('e1')
         for now in (1000,1030,1060):

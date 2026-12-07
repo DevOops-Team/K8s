@@ -136,40 +136,30 @@ class Workflow:
             return None
         if record.get('relocation_cancelled') is not None:
             return None
-        stop_stages = ('REQUESTED', 'GENERATION_ADVANCED')
-        expected_reason = 'stage deadline exceeded: ' + str(record.get('stopped_stage'))
-        stop_wait = (record.get('reason') == expected_reason
-                     and record.get('stopped_stage') in stop_stages
-                     and record.get('budget_stage') in stop_stages)
-        reason = record.get('reason', '')
-        api_prefix = 'API attempt budget exhausted: OLD_RUN_STOPPED'
-        submission_wait = (record.get('stopped_stage') == 'OLD_RUN_STOPPED'
-                           and record.get('budget_stage') == 'OLD_RUN_STOPPED'
-                           and (reason == 'stage deadline exceeded: OLD_RUN_STOPPED'
-                                or reason == api_prefix
-                                or (reason.startswith(api_prefix + ' (') and reason.endswith(')'))))
-        if not record.get('relocation_request') or not (stop_wait or submission_wait):
+        from recovery.hold_recheck import relocation_barrier
+        barrier = relocation_barrier(record)
+        if barrier is None:
             return None
+        submission_wait = barrier == 'submission'
         event = record['event']
         if not event.get('job_id') or type(event.get('generation')) is not int:
             return None
         generation = event['generation'] + 1
         if record.get('generation') != generation:
             return None
+        # Refresh can project evidence and write ACKs. Check ownership before writing.
+        fence = self.store.fencing_record(event['job_id'])
+        if (not all(whole(fence.get(key)) for key in ('generation', 'recovery_from_gen', 'recovery_to_gen'))
+                or fence.get('recovery_id') != event['event_id']
+                or fence.get('generation') != generation
+                or fence.get('recovery_from_gen') != event['generation']
+                or fence.get('recovery_to_gen') != generation
+                or (submission_wait and fence.get('recovery_phase') not in (
+                    'OLD_RUN_STOPPED', 'NEW_RUN_SUBMITTED', 'RESUMING'))):
+            return None
         action = self.recovery_action(record)
         if action not in RELOCATION_ACTIONS:
             return None
-        if submission_wait:
-            # Check current authority before reading/projecting RR status. DB may
-            # still say OLD_RUN_STOPPED: that is precisely why RR must be reread.
-            fence = self.store.fencing_record(event['job_id'])
-            if (not all(whole(fence.get(key)) for key in ('generation', 'recovery_from_gen', 'recovery_to_gen'))
-                    or fence.get('recovery_id') != event['event_id']
-                    or fence.get('generation') != generation
-                    or fence.get('recovery_from_gen') != event['generation']
-                    or fence.get('recovery_to_gen') != generation
-                    or fence.get('recovery_phase') not in ('OLD_RUN_STOPPED', 'NEW_RUN_SUBMITTED', 'RESUMING')):
-                return None
         if self.refresh_relocation_inputs(record) is not None:
             return None
         fence = self.store.fencing_record(event['job_id'])

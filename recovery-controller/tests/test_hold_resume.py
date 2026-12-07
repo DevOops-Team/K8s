@@ -66,13 +66,38 @@ class HoldResumeTests(unittest.TestCase):
         self.assertEqual(self.step()['state'], 'HOLD')
         self.store.fence.update(recovery_phase='NEW_RUN_SUBMITTED', new_jobset_uid=None)
         self.assertEqual(self.step()['state'], 'HOLD')
-    def test_api_config_and_resume_holds_never_release(self):
+    def test_unrelated_config_and_resume_holds_never_release(self):
         self.store.fence.update(recovery_phase='OLD_RUN_STOPPED')
-        for reason in ('API attempt budget exhausted: GENERATION_ADVANCED', 'configuration invalid',
-                       'stage deadline exceeded: RESUME'):
+        for reason in ('configuration invalid', 'stage deadline exceeded: RESUME'):
             self.store.save('e1', reason=reason)
             self.assertEqual(self.step()['state'], 'HOLD')
         self.assertEqual(len(self.requests.calls), 1)
+    def test_stop_api_hold_waits_for_repaired_access_and_verified_stop(self):
+        from urllib.error import HTTPError
+        from unittest.mock import Mock
+        from runtime.scheduling import recheckable
+        self.store.save('e1', reason='operation error: GENERATION_ADVANCED (HTTPError)')
+        record = self.store.get('e1')
+        self.assertTrue(recheckable(record, 1000))
+        self.requests.refresh = Mock(side_effect=HTTPError('/rr', 403, 'Forbidden', {}, None))
+        self.assertEqual(self.step()['state'], 'HOLD')
+        self.assertEqual(self.store.get('e1')['hold_poll_next_at'], 1005)
+        self.requests.refresh.side_effect = None
+        self.assertEqual(self.step(1005)['state'], 'HOLD')
+        self.requests.refresh.side_effect = lambda *_: self.store.fence.update(recovery_phase='OLD_RUN_STOPPED')
+        resumed = self.step(1010)
+        self.assertEqual(resumed['state'], 'REQUESTED')
+        self.assertEqual(resumed['waiting_phase'], 'OLD_RUN_STOPPED')
+        self.assertEqual(len(self.requests.calls), 1)
+
+    def test_stop_api_hold_does_not_refresh_a_foreign_rr(self):
+        from unittest.mock import Mock
+        self.store.save('e1', reason='API attempt budget exhausted: GENERATION_ADVANCED (TimeoutError)')
+        self.store.fence.update(recovery_id='other', recovery_phase='OLD_RUN_STOPPED')
+        self.requests.refresh = Mock()
+        self.assertEqual(self.step()['state'], 'HOLD')
+        self.requests.refresh.assert_not_called()
+
     def test_monitoring_hold_blocks_resume(self):
         self.store.fence.update(recovery_phase='OLD_RUN_STOPPED')
         result=self.runner.operation(self.store.get('e1'),1000,True)

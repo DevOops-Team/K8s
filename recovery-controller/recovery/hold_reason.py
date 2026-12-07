@@ -27,6 +27,8 @@ _CODES = {
     'observe_mode_cancel': 'observe_mode_cancel',
     'verified original JobSet URI/digest missing': 'original_jobset_missing',
     'complete placement for the old generation required for relocation': 'old_placement_incomplete',
+    'waiting for complete placement for the old generation': 'old_placement_pending',
+    'placement does not match the old generation, cluster or fault node': 'old_placement_mismatch',
     'native node fault outside matching old placement': 'old_placement_mismatch',
     'primary fault node outside old placement': 'old_placement_mismatch',
     'fencing stop_wait_deadline required for relocation': 'invalid_stop_deadline',
