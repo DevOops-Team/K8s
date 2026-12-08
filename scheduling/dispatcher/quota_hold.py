@@ -16,7 +16,9 @@ import kube
 log = logging.getLogger("dispatcher.quota_hold")
 ENABLED = os.getenv("QUOTA_HOLD_ENABLED", "true").lower() in ("1", "true", "yes")
 LIGHT_N = max(1, int(os.getenv("QUOTA_HOLD_BYPASS_LIGHT", "3")))
-RECOVERY_N = max(1, int(os.getenv("QUOTA_HOLD_BYPASS_RECOVERY", "3")))
+# Recovery: 0 = hold training waiters as soon as the recovery job is found waiting for quota (GPU-354).
+# A resubmitted recovery Workload is always the newest in line, so arrival order is not used for it.
+RECOVERY_N = max(0, int(os.getenv("QUOTA_HOLD_BYPASS_RECOVERY", "0")))
 
 
 def ref(w):
@@ -189,6 +191,9 @@ def reconcile(mgr, workloads):
         if not incumbent and size <= available(q, queues):
             continue
         threshold = RECOVERY_N if rec else LIGHT_N
+        if not threshold:
+            candidates.append((w, q))   # nothing to count: no bypass record is written
+            continue
         episode = (kube.cond(w, "QuotaReserved") or {}).get("lastTransitionTime")
         try:
             saved = json.loads(annotations(w).get(K.ANN_QUOTA_BYPASSES, "{}"))
@@ -203,7 +208,8 @@ def reconcile(mgr, workloads):
         for other in workloads:
             oq = queue(other)
             same_pool = oq and (oq["name"] == q["name"] or oq in peers(q, queues))
-            if (order(other) > order(w) and kube.is_true(other, "QuotaReserved")
+            # Light counts only later arrivals. Recovery counts any training job admitted while it waits.
+            if ((rec or order(other) > order(w)) and kube.is_true(other, "QuotaReserved")
                     and admitted_during(other, episode)
                     and not recovery(other) and same_pool and (rec or oq["name"] == q["name"])):
                 seen.add(other["metadata"]["uid"])
