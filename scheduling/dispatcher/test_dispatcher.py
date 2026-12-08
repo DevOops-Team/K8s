@@ -679,6 +679,7 @@ def rr(action="moveToSpare", phase="Executing", **st):
 def failed(name, gpus, cluster="worker1", reason="Failed", at=None):
     """돌다가 끝난 Workload"""
     w = wl(name, gpus, "T0")
+    w["metadata"]["ownerReferences"][0]["uid"] = f"uid-{name}"
     w["status"]["clusterName"] = cluster
     w["status"]["conditions"].append({"type": "Finished", "status": "True", "reason": reason,
                                       "lastTransitionTime": at or D.kube.now_rfc3339()})
@@ -691,12 +692,35 @@ def pending_rr(job="job-a-g0001", action="restartInPlace", phase=None, **st):
             "status": {k: v for k, v in {"phase": phase, **st}.items() if v is not None}}
 
 
+def rejected_js(name="job-a-g0001", gen="1", state="REJECTED", uid=None):
+    """복구 컨트롤러가 거절 표시를 남긴 관리 JobSet (GPU-380 계약)"""
+    return {"metadata": {"name": name, "namespace": "training", "uid": uid or f"uid-{name}", "annotations": {
+        K.ANN_RECOVERY_STATE: state, K.ANN_RECOVERY_EVENT_ID: "evt-1", K.ANN_RECOVERY_GENERATION: gen,
+        K.ANN_RECOVERY_REASON: "NEEDS_CONFIG_FIX"}}}
+
+
 class FailedHolds(unittest.TestCase):
     """돌던 잡이 실패로 끝난 자리를 복구 요청이 접수될 때까지 지킨다 (GPU-354)"""
 
-    def holds(self, rrs, wls, clusters=None):
-        co = mock.Mock()
+    def setUp(self):
+        D._rejected.clear()
+        D._reject_warned.clear()
+
+    def holds(self, rrs, wls, clusters=None, jobsets=()):
+        """jobsets: 관리 클러스터에 있는 JobSet. 없는 이름은 404, 예외를 넣으면 그 조회는 그 예외로 실패"""
+        by_name = {j["metadata"]["name"]: j for j in jobsets if isinstance(j, dict)}
+        errors = [j for j in jobsets if isinstance(j, Exception)]
+
+        def get(_group, _version, _ns, _plural, name):
+            if errors:
+                raise errors[0]
+            if name not in by_name:
+                raise client.ApiException(status=404)
+            return by_name[name]
+
+        co = self.co = mock.Mock()
         co.list_namespaced_custom_object.return_value = {"items": rrs}
+        co.get_namespaced_custom_object.side_effect = get
         with mock.patch.object(D.kube, "kueue", return_value=co):
             return D.relocation_holds(None, list(wls), clusters)
 
@@ -750,6 +774,56 @@ class FailedHolds(unittest.TestCase):
     def test_switch_off(self):
         with mock.patch.object(D, "FAILED_HOLD", False):
             self.assertEqual(self.holds([], [failed("job-a-g0001", 4)]), {})
+
+    def test_rejected_recovery_releases_the_seat_at_once(self):
+        # 복구 컨트롤러가 거절을 남기면 요청이 오지 않는다 -> FAILED_HOLD_SECONDS를 기다리지 않는다 (GPU-380)
+        with self.assertLogs("dispatcher", level="INFO") as logs:
+            self.assertEqual(self.holds([], [failed("job-a-g0001", 4)], jobsets=[rejected_js()]), {})
+        self.assertEqual(len([m for m in logs.output if "복구 거절됨" in m and "evt-1" in m]), 1)
+        # 다른 잡의 자리는 그대로 지킨다
+        self.assertEqual(self.holds([], [failed("job-a-g0001", 4), failed("job-b-g0001", 2, "worker2")],
+                                    jobsets=[rejected_js()]), {"job-b-g0001": ("worker2", 2)})
+
+    def test_rejection_is_trusted_only_for_this_execution(self):
+        held = {"job-a-g0002": ("worker1", 4)}
+        for js in (rejected_js("job-a-g0002", gen="1"),            # 표시의 세대가 이 JobSet의 세대가 아님
+                   rejected_js("job-a-g0002", gen="2", uid="other"),  # 같은 이름으로 다시 만들어진 JobSet
+                   rejected_js("job-a-g0002", gen="2", state="HOLD"),  # 거절이 아닌 표시
+                   {"metadata": {"name": "job-a-g0002", "uid": "uid-job-a-g0002"}}):   # 표시 없음
+            self.assertEqual(self.holds([], [failed("job-a-g0002", 4)], jobsets=[js]), held, js)
+        self.assertEqual(self.holds([], [failed("job-a-g0002", 4)], jobsets=[rejected_js("job-a-g0002", gen="2")]), {})
+
+    def test_pending_request_wins_over_rejection(self):
+        # 요청이 이미 있으면 복구가 온다: 표시를 보지 않고 계속 지킨다
+        self.assertEqual(self.holds([pending_rr()], [failed("job-a-g0001", 4)], jobsets=[rejected_js()]),
+                         {"job-a-g0001": ("worker1", 4)})
+        self.co.get_namespaced_custom_object.assert_not_called()
+
+    def test_unknown_rejection_keeps_the_seat(self):
+        # 조회가 안 되면 거절 여부를 모른다 -> 지금까지처럼 지킨다. 경고는 한 번만
+        held = {"job-a-g0001": ("worker1", 4)}
+        with self.assertLogs("dispatcher", level="WARNING") as logs:
+            for _ in range(2):
+                self.assertEqual(self.holds([], [failed("job-a-g0001", 4)],
+                                            jobsets=[client.ApiException(status=403)]), held)
+        self.assertEqual(len([m for m in logs.output if "거절 표시 조회 실패" in m]), 1)
+        with self.assertNoLogs("dispatcher", level="WARNING"):   # JobSet이 이미 없음: 조용히 지킨다
+            self.assertEqual(self.holds([], [failed("job-a-g0001", 4)]), held)
+
+    def test_rejection_is_looked_up_once_and_forgotten_after_the_window(self):
+        w = failed("job-a-g0001", 4)
+        self.assertEqual(self.holds([], [w], jobsets=[rejected_js()]), {})
+        self.assertEqual(self.holds([], [w], jobsets=[rejected_js()]), {})   # 확인한 거절은 다시 조회하지 않는다
+        self.co.get_namespaced_custom_object.assert_not_called()
+        self.assertEqual(D._rejected, {"uid-job-a-g0001"})
+        self.holds([], [failed("job-a-g0001", 4, at="2020-01-01T00:00:00Z")])   # 지킬 구간이 끝남
+        self.assertEqual(D._rejected, set())
+
+    def test_lookup_only_while_waiting_for_a_request(self):
+        # 지킬 대상이 아닌 잡(정상 완료·입장 전 종료·기한 지남)은 JobSet을 조회하지 않는다
+        self.holds([], [failed("job-a-g0001", 4, reason="Succeeded"), failed("job-b-g0001", 4, cluster=None),
+                        failed("job-c-g0001", 4, at="2020-01-01T00:00:00Z")])
+        self.co.get_namespaced_custom_object.assert_not_called()
 
     def test_logged_once(self):
         D._failed_hold_logged.clear()
