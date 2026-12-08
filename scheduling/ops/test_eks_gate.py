@@ -67,6 +67,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.gate.off_check("worker3"), 0)
 
     def test_off_final_rr(self):
+        self.assertIn("Cancelled", G.FINAL)   # 취소된 요청이 남아 있어도 OFF를 막지 않는다
         for phase in G.FINAL:
             self.pages[G.K.RR_PLURAL] = [{"metadata": {"name": phase},
                                           "status": {"phase": phase, "sourceCluster": "worker3"}}]
