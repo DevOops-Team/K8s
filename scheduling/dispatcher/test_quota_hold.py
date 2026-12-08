@@ -226,6 +226,52 @@ class QuotaHold(unittest.TestCase):
         self.loop(*ws)
         self.assertIsNone(self.held())
 
+    def test_recovery_holds_training_waiters_at_once(self):
+        # GPU-354: 복구 몫이 다 찼고 빌릴 학습 몫도 없으면, 먼저 와서 기다리던 학습 잡의 차례부터 바로 미룬다
+        self.queues[0] = clusterqueue("light", 2, 2)
+        self.queues[2] = clusterqueue("recovery", 4, 4)
+        with mock.patch.object(Q, "RECOVERY_N", 0):
+            self.loop(workload("rec", 2, "recovery", "09"), workload("next", created="05"),
+                      workload("heavy", 3, "heavy", "04"))
+        self.assertEqual(self.held(), "training/rec")
+        self.assertEqual(self.held("heavy"), "training/rec")
+        self.assertTrue(self.objects["rec"]["spec"]["active"])
+        self.assertNotIn(K.ANN_QUOTA_BYPASSES, self.objects["rec"]["metadata"]["annotations"])
+        self.objects["rec"]["status"]["conditions"][0]["status"] = "True"
+        self.loop()
+        self.assertIsNone(self.held())
+        self.assertTrue(self.objects["next"]["spec"]["active"])
+
+    def test_recovery_that_fits_or_can_borrow_holds_nothing(self):
+        with mock.patch.object(Q, "RECOVERY_N", 0):
+            self.queues[0] = clusterqueue("light", 2, 2)
+            self.loop(workload("rec", 2, "recovery", "09"), workload("next", created="05"))   # 복구 몫 4장이 비어 있음
+            self.assertIsNone(self.held())
+            self.queues[1] = clusterqueue("heavy", 6, 4)
+            self.queues[2] = clusterqueue("recovery", 4, 4)
+            self.loop(workload("rec", 2, "recovery", "09"), workload("next", created="05"))   # 학습 몫 2장을 지금 빌릴 수 있음
+            self.assertIsNone(self.held())
+
+    def test_recovery_counts_training_jobs_that_arrived_earlier(self):
+        # 횟수를 두면(setUp: 1) 복구 잡보다 먼저 온 학습 잡이 쿼터를 받은 것도 센다. 재제출된 복구 잡은 늘 가장 늦은 잡이다
+        self.queues[0] = clusterqueue("light", 2, 2)
+        self.queues[2] = clusterqueue("recovery", 4, 4)
+        self.loop(workload("rec", 2, "recovery", "09"), workload("next", created="05"))
+        self.assertIsNone(self.held())
+        self.objects["b1"] = workload("b1", created="02", reserved=True)
+        self.loop()
+        self.assertEqual(self.held(), "training/rec")
+
+    def test_light_is_still_held_only_after_later_arrivals_pass_it(self):
+        with mock.patch.object(Q, "RECOVERY_N", 0):
+            self.loop(workload("big", 2), workload("early", created="01", reserved=True), workload("next", created="05"))
+        self.assertIsNone(self.held())
+
+    def test_recovery_default_is_immediate(self):
+        if "QUOTA_HOLD_BYPASS_RECOVERY" not in Q.os.environ:
+            import importlib
+            self.assertEqual(importlib.reload(Q).RECOVERY_N, 0)
+
     def test_oversize_recovery_does_not_block_training(self):
         self.queues[0] = clusterqueue("light", 2, 2)
         self.queues[2] = clusterqueue("recovery", 4, 1)

@@ -189,8 +189,10 @@ kubectl get multikueuecluster eks-a -o jsonpath='{.metadata.annotations.devoops/
 ## 쿼터 단계 예약 (GPU-251)
 
 `dispatcher/quota_hold.py`는 워커 지명·찜보다 먼저 관리 Workload를 확인한다.
-Light 2장 잡 또는 복구 몫이 부족한 큰 복구 잡이 기다리는 동안, 늦게 온 학습 잡이 서로 다른 Workload로
-3번 먼저 쿼터를 받으면 경쟁 대기 잡의 `spec.active=false`와 `devoops/held-for=<namespace/name>`·`held-at`을 기록한다.
+Light 2장 잡이 기다리는 동안 늦게 온 Light 잡이 서로 다른 Workload로 3번 먼저 쿼터를 받으면,
+경쟁 대기 잡의 `spec.active=false`와 `devoops/held-for=<namespace/name>`·`held-at`을 기록한다.
+복구 잡은 횟수와 도착 순서를 보지 않는다. 복구 몫이 모자라고 지금 빌릴 학습 몫도 없어 쿼터 단계에서 기다리면 바로 기록한다(GPU-354).
+재제출된 복구 잡은 대기 줄에서 늘 가장 늦은 잡이라, 늦게 온 잡만 세면 이미 기다리던 학습 잡이 풀린 학습 몫을 먼저 가져간다.
 Light는 같은 ClusterQueue의 뒤 Light 잡만, 복구는 같은 cohort의 Heavy·Light 대기 잡을 보류한다.
 한 번에 하나를 보호하며 복구가 우선이다. 실행 중인 잡은 계속 실행하므로, 필요한 쿼터가 모이면 Kueue가 보호한 잡을 입장시킨다.
 
@@ -212,7 +214,7 @@ Gitops 담당자 인계: 디스패처 환경변수 3개와 관리 Workload `patc
 | 변수 | 기본 | 뜻 |
 |---|---|---|
 | `QUOTA_HOLD_ENABLED` | true | GPU-251 / ADR-41 쿼터 예약. 켜면 뒤 잡이 3번 먼저 쿼터를 받은 Light 2장 잡·학습 몫을 빌려야 하는 복구 잡을 보호한다. 끄면 디스패처가 남긴 보류부터 해제 |
-| `QUOTA_HOLD_BYPASS_LIGHT` / `QUOTA_HOLD_BYPASS_RECOVERY` | 3 / 3 | 새치기한 서로 다른 Workload 수. 폴링 횟수가 아니며, 복구 기준도 3회로 통일(2026-11-22 사용자 지시) |
+| `QUOTA_HOLD_BYPASS_LIGHT` / `QUOTA_HOLD_BYPASS_RECOVERY` | 3 / 0 | 먼저 쿼터를 받게 봐주는 서로 다른 Workload 수. 폴링 횟수가 아니다. 복구는 0이라 기다리는 즉시 보류한다(GPU-354, 2026-12-08). 1 이상을 주면 복구 잡이 기다리는 동안 쿼터를 받은 학습 잡을 도착 순서와 관계없이 센다 |
 | `RENOMINATE_SECONDS` | 60 | 지명했는데 이 시간 안에 워커 입장 못 하면 다른 곳으로 |
 | `RELOCATION_HOLD_SECONDS` | 300 | 진행 중인 재배치의 원래 클러스터를 재제출 잡 몫으로 지키는 최대 시간 (격리 시각, 옛 실행 종료 뒤엔 그 시각부터) |
 | `FAILED_HOLD_ENABLED` | true | 돌던 잡이 실패로 끝난 자리를 복구 요청이 접수될 때까지 지킨다. 끄면 접수 뒤 자리 지키기만 남는다 |
