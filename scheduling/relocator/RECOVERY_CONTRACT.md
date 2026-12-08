@@ -52,7 +52,7 @@ relocator는 원본의 `metadata.namespace`가 요청 네임스페이스와 다�
 | `devoops/recovery-cancel` | 이유 문자열 | 취소. relocator는 새 세대 이름 JobSet 중 `devoops/recovery-id`가 이 요청인 것만 uid 조건으로 지우고 `Cancelled`. 철회 실패 시 다음 루프에서 다시 |
 | `devoops/traceparent` | W3C traceparent (`00-<trace-id 32>-<span-id 16>-<flags 2>`) | 선택. 복구 컨트롤러가 RR을 만들 때 한 번 쓰고 재시도 때 바꾸지 않는다(GPU-325). relocator는 유효하고 sampled면 이 문맥의 자식 span을 보낸다. 없거나 틀리면 추적만 생략하고 처리는 그대로 |
 
-- 취소 이유가 아래 값이면 옛 세대와 새 세대 JobSet을 모두 uid 조건으로 지우고, 관리 클러스터에서 JobSet·Workload·Pod가 사라진 뒤 `Cancelled`가 된다(GPU-305). 그 전까지는 phase를 그대로 두고 `message`에 기다리는 이유를 적는다. 이 요청의 것인지 확인되지 않거나, status에 기록한 UID(`oldJobUid`·`newJobUid`)와 달라 같은 이름으로 다시 만든 것으로 보이는 JobSet은 지우지 않고 기다린다.
+- 취소 이유가 아래 값이면 옛 세대와 새 세대 JobSet을 모두 uid 조건으로 지우고, 관리 클러스터에서 JobSet·Workload가 사라진 뒤 `Cancelled`가 된다(GPU-305). 관리 클러스터의 Pod는 보지 않는다(학습 Pod는 워커에만 뜬다). 그 전까지는 phase를 그대로 두고 `message`에 기다리는 이유를 적는다. 이 요청의 것인지 확인되지 않거나, status에 기록한 UID(`oldJobUid`·`newJobUid`)와 달라 같은 이름으로 다시 만든 것으로 보이는 JobSet은 지우지 않고 기다린다.
   - `user_stop`: 사용자가 학습을 중단함
   - `operator_cancel`: 운영자가 이 복구를 명시적으로 취소함
 - 취소는 `Done`·`Failed` 요청에도 받는다(재제출·입장 뒤 권한을 잃은 경우). `Done` 요청에 위 값을 붙이면 새 세대로 돌고 있는 학습도 멈춘다.

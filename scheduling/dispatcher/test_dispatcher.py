@@ -140,6 +140,17 @@ class Reconcile(unittest.TestCase):
                       holds={"job-a-g0002": ("worker1", 4)})
         self.assertEqual(self.nominated, {"job-a-g0002": "worker1"})
 
+    def test_failed_job_seat_is_not_taken_before_the_recovery_request(self):
+        # 12/8 eks-b: 4장 잡이 노드 하나를 잃고 실패로 끝남. 남은 노드 3 + 예비 1이 비었고 복구 요청은 아직 없다.
+        # worker1을 찜하고 기다리던 학습 3장 잡이 그 자리로 들어가면 복구 잡이 들어갈 곳이 없다 (GPU-354)
+        cs = [cl("worker1", 3, spare_free=1, recovery_free=4), cl("worker2", 0)]
+        self.run_loop(cs, [wl("wait-3", 3, "T1", reserved="worker1")])
+        self.assertEqual(self.nominated, {"wait-3": "worker1"})   # 지키지 않으면 가져간다
+        cs = [cl("worker1", 3, spare_free=1, recovery_free=4), cl("worker2", 1)]
+        self.run_loop(cs, [wl("wait-3", 3, "T1", reserved="worker1"), wl("small", 1, "T2")],
+                      holds={"job-b-g0002": ("worker1", 4)})   # 끝난 잡 이름으로 지킨다
+        self.assertEqual(self.nominated, {"small": "worker2"})   # 다른 워커는 그대로 쓴다
+
     def test_relocation_hold_blocks_other_recovery_jobs_too(self):
         cs = [cl("worker1", 4), cl("worker2", 1), cl("worker3", 0)]
         self.run_loop(cs, [wl("job-b-g0002", 1, "T1", priority=K.RECOVERY_PRIORITY_VALUE)],
@@ -665,6 +676,89 @@ def rr(action="moveToSpare", phase="Executing", **st):
     return {"spec": {"action": action}, "status": {k: v for k, v in status.items() if v is not None}}
 
 
+def failed(name, gpus, cluster="worker1", reason="Failed", at=None):
+    """돌다가 끝난 Workload"""
+    w = wl(name, gpus, "T0")
+    w["status"]["clusterName"] = cluster
+    w["status"]["conditions"].append({"type": "Finished", "status": "True", "reason": reason,
+                                      "lastTransitionTime": at or D.kube.now_rfc3339()})
+    return w
+
+
+def pending_rr(job="job-a-g0001", action="restartInPlace", phase=None, **st):
+    """복구 컨트롤러가 만들었고 relocator가 아직 접수하지 않은 요청"""
+    return {"spec": {"action": action, "jobRef": f"training/{job}"},
+            "status": {k: v for k, v in {"phase": phase, **st}.items() if v is not None}}
+
+
+class FailedHolds(unittest.TestCase):
+    """돌던 잡이 실패로 끝난 자리를 복구 요청이 접수될 때까지 지킨다 (GPU-354)"""
+
+    def holds(self, rrs, wls, clusters=None):
+        co = mock.Mock()
+        co.list_namespaced_custom_object.return_value = {"items": rrs}
+        with mock.patch.object(D.kube, "kueue", return_value=co):
+            return D.relocation_holds(None, list(wls), clusters)
+
+    def test_failed_job_holds_its_cluster_before_any_request(self):
+        self.assertEqual(self.holds([], [failed("job-a-g0001", 4, "worker2")]), {"job-a-g0001": ("worker2", 4)})
+        # 요청이 생겼지만 relocator가 아직 접수하지 않은 동안에도 지킨다
+        self.assertEqual(self.holds([pending_rr()], [failed("job-a-g0001", 3)]), {"job-a-g0001": ("worker1", 3)})
+
+    def test_accepted_request_hands_over_to_relocation_hold(self):
+        accepted = {"spec": {"action": "restartInPlace", "jobRef": "training/job-a-g0001"},
+                    "status": {"phase": "Executing", "sourceCluster": "worker1", "jobId": "a", "toGeneration": 2,
+                               "gpus": 4, "isolatedAt": D.kube.now_rfc3339()}}
+        self.assertEqual(self.holds([accepted], [failed("job-a-g0001", 4)]), {"job-a-g0002": ("worker1", 4)})
+
+    def test_leaving_or_ended_requests_do_not_hold(self):
+        for r in (pending_rr(action="evacuateCluster"), pending_rr(phase="Failed"), pending_rr(phase="Done"),
+                  pending_rr(phase="Duplicate"), pending_rr(phase="Cancelled")):
+            self.assertEqual(self.holds([r], [failed("job-a-g0001", 4)]), {}, r)
+        # 다른 잡의 요청은 상관없다
+        self.assertEqual(self.holds([pending_rr("job-b-g0001", phase="Done")], [failed("job-a-g0001", 4)]),
+                         {"job-a-g0001": ("worker1", 4)})
+
+    def test_only_failures_of_jobs_that_ran(self):
+        self.assertEqual(self.holds([], [failed("job-a-g0001", 4, reason="Succeeded")]), {})
+        self.assertEqual(self.holds([], [failed("job-a-g0001", 4, cluster=None)]), {})   # 입장 전에 끝남
+        no_reason = failed("job-a-g0001", 4)
+        del no_reason["status"]["conditions"][-1]["reason"]
+        self.assertEqual(self.holds([], [no_reason]), {})
+        deleting = failed("job-a-g0001", 4)
+        deleting["metadata"]["deletionTimestamp"] = "T9"   # 사용자 중단: 지워지는 중
+        self.assertEqual(self.holds([], [deleting]), {})
+
+    def test_expires(self):
+        self.assertEqual(self.holds([], [failed("job-a-g0001", 4, at="2020-01-01T00:00:00Z")]), {})
+        self.assertEqual(D.FAILED_HOLD_SECONDS, 80)
+
+    def test_pending_request_keeps_the_seat_past_the_limit(self):
+        # 요청이 생긴 뒤 접수되기 직전에 상한이 지나도 풀지 않는다. 재배치 자리 지키기와 같은 상한까지만
+        late = D.time.strftime("%Y-%m-%dT%H:%M:%SZ", D.time.gmtime(D.time.time() - D.FAILED_HOLD_SECONDS - 5))
+        self.assertEqual(self.holds([], [failed("job-a-g0001", 4, at=late)]), {})
+        self.assertEqual(self.holds([pending_rr()], [failed("job-a-g0001", 4, at=late)]),
+                         {"job-a-g0001": ("worker1", 4)})
+        self.assertEqual(self.holds([pending_rr()], [failed("job-a-g0001", 4, at="2020-01-01T00:00:00Z")]), {})
+
+    def test_another_generation_of_the_same_job_is_not_blocked(self):
+        # 요청 없이 새 세대가 온 경우(사용자 재시작): 지키면 자기 새 세대를 막는다
+        self.assertEqual(self.holds([], [failed("job-a-g0001", 4), wl("job-a-g0002", 4, "T1")]), {})
+        self.assertEqual(self.holds([], [failed("job-a-g0001", 4), wl("job-b-g0001", 4, "T1")]),
+                         {"job-a-g0001": ("worker1", 4)})
+
+    def test_switch_off(self):
+        with mock.patch.object(D, "FAILED_HOLD", False):
+            self.assertEqual(self.holds([], [failed("job-a-g0001", 4)]), {})
+
+    def test_logged_once(self):
+        D._failed_hold_logged.clear()
+        with self.assertLogs("dispatcher", level="INFO") as logs:
+            self.holds([], [failed("job-a-g0001", 4)])
+            self.holds([], [failed("job-a-g0001", 4)])
+        self.assertEqual(len([m for m in logs.output if "실패로 끝남" in m]), 1)
+
+
 class RelocationHolds(unittest.TestCase):
     def holds(self, rrs, wls=(), clusters=None):
         co = mock.Mock()
@@ -707,10 +801,15 @@ class RelocationHolds(unittest.TestCase):
                          {"job-a-g0002": ("worker1", D.MAX_JOB_GPUS)})
 
     def test_lookup_failure_means_no_holds(self):
+        self.assertEqual(self._lookup_failure([]), {})
+        self.assertEqual(self._lookup_failure([failed("job-a-g0001", 4)]), {})   # 요청을 못 보면 실패한 잡 자리도 안 지킨다
+
+    def _lookup_failure(self, wls):
         co = mock.Mock()
         co.list_namespaced_custom_object.side_effect = client.ApiException(status=403)
         with mock.patch.object(D.kube, "kueue", return_value=co), self.assertLogs("dispatcher", level="WARNING"):
-            self.assertEqual(D.relocation_holds(None, []), {})
+            return D.relocation_holds(None, wls)
+
 
 
 

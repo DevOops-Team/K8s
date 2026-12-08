@@ -108,6 +108,10 @@ CI는 저장소 루트 `.github/workflows/ci.yml` 하나다 (GPU-127, 담당 노
   디스패처는 그 클러스터의 빈 GPU에서 재제출 잡이 쓸 수만큼만 빼 둔다. 남는 GPU에는 다른 잡이 들어간다. 재배치 실행기는 옛 잡을 먼저 내리고 새 잡을 넣는데,
   선점이 없어서 그 사이 풀린 자리를 쿼터를 쥐고 기다리던 학습 잡이 가져갈 수 있었다. 새 잡이 지명되거나
   `RELOCATION_HOLD_SECONDS`가 지나면 푼다. 디스패처는 `RelocationRequest`를 읽기만 한다.
+  - 요청이 접수되기 전 구간도 지킨다: 돌던 잡이 실패로 끝나면 그때부터 그 클러스터에서 그 잡의 GPU 수만큼 빼 둔다.
+    잡이 예고 없이 죽으면 복구 요청보다 먼저 자리가 풀리기 때문이다. 실패 원인은 가리지 않는다. 요청이 접수되면 위 자리 지키기가
+    이어받고, 요청이 생기지 않으면 `FAILED_HOLD_SECONDS` 뒤 푼다. 요청이 생긴 뒤에는 접수될 때까지 계속 지킨다
+    (`RELOCATION_HOLD_SECONDS` 안에서). 사용자 중단과 정상 완료, 다른 클러스터로 보내는 요청은 지키지 않는다.
   - 관리 클러스터 쿼터는 따로 지킨다: `cq-recovery`를 잡 최대 크기 4로 둬서 4장 복구 잡도 학습 몫을 안 빌리고
     바로 쿼터를 받는다 (11/10, 정본 R10. 3일 땐 Heavy 대기 잡이 옛 잡 몫을 먼저 가져갔음 = 시나리오 11).
 - **격리 대상 (재배치 실행기)**: cordon 클러스터는 RR `spec.sourceCluster`, 펜싱 클러스터는 `spec.excludeClusters`다.
@@ -185,8 +189,10 @@ kubectl get multikueuecluster eks-a -o jsonpath='{.metadata.annotations.devoops/
 ## 쿼터 단계 예약 (GPU-251)
 
 `dispatcher/quota_hold.py`는 워커 지명·찜보다 먼저 관리 Workload를 확인한다.
-Light 2장 잡 또는 복구 몫이 부족한 큰 복구 잡이 기다리는 동안, 늦게 온 학습 잡이 서로 다른 Workload로
-3번 먼저 쿼터를 받으면 경쟁 대기 잡의 `spec.active=false`와 `devoops/held-for=<namespace/name>`·`held-at`을 기록한다.
+Light 2장 잡이 기다리는 동안 늦게 온 Light 잡이 서로 다른 Workload로 3번 먼저 쿼터를 받으면,
+경쟁 대기 잡의 `spec.active=false`와 `devoops/held-for=<namespace/name>`·`held-at`을 기록한다.
+복구 잡은 횟수와 도착 순서를 보지 않는다. 복구 몫이 모자라고 지금 빌릴 학습 몫도 없어 쿼터 단계에서 기다리면 바로 기록한다(GPU-354).
+재제출된 복구 잡은 대기 줄에서 늘 가장 늦은 잡이라, 늦게 온 잡만 세면 이미 기다리던 학습 잡이 풀린 학습 몫을 먼저 가져간다.
 Light는 같은 ClusterQueue의 뒤 Light 잡만, 복구는 같은 cohort의 Heavy·Light 대기 잡을 보류한다.
 한 번에 하나를 보호하며 복구가 우선이다. 실행 중인 잡은 계속 실행하므로, 필요한 쿼터가 모이면 Kueue가 보호한 잡을 입장시킨다.
 
@@ -208,9 +214,11 @@ Gitops 담당자 인계: 디스패처 환경변수 3개와 관리 Workload `patc
 | 변수 | 기본 | 뜻 |
 |---|---|---|
 | `QUOTA_HOLD_ENABLED` | true | GPU-251 / ADR-41 쿼터 예약. 켜면 뒤 잡이 3번 먼저 쿼터를 받은 Light 2장 잡·학습 몫을 빌려야 하는 복구 잡을 보호한다. 끄면 디스패처가 남긴 보류부터 해제 |
-| `QUOTA_HOLD_BYPASS_LIGHT` / `QUOTA_HOLD_BYPASS_RECOVERY` | 3 / 3 | 새치기한 서로 다른 Workload 수. 폴링 횟수가 아니며, 복구 기준도 3회로 통일(2026-11-22 사용자 지시) |
+| `QUOTA_HOLD_BYPASS_LIGHT` / `QUOTA_HOLD_BYPASS_RECOVERY` | 3 / 0 | 먼저 쿼터를 받게 봐주는 서로 다른 Workload 수. 폴링 횟수가 아니다. 복구는 0이라 기다리는 즉시 보류한다(GPU-354, 2026-12-08). 1 이상을 주면 복구 잡이 기다리는 동안 쿼터를 받은 학습 잡을 도착 순서와 관계없이 센다 |
 | `RENOMINATE_SECONDS` | 60 | 지명했는데 이 시간 안에 워커 입장 못 하면 다른 곳으로 |
 | `RELOCATION_HOLD_SECONDS` | 300 | 진행 중인 재배치의 원래 클러스터를 재제출 잡 몫으로 지키는 최대 시간 (격리 시각, 옛 실행 종료 뒤엔 그 시각부터) |
+| `FAILED_HOLD_ENABLED` | true | 돌던 잡이 실패로 끝난 자리를 복구 요청이 접수될 때까지 지킨다. 끄면 접수 뒤 자리 지키기만 남는다 |
+| `FAILED_HOLD_SECONDS` | 80 | 실패로 끝난 잡의 자리를 복구 요청이 생길 때까지 지키는 최대 시간. 복구 요청이 오지 않는 실패가 자리를 비워 두는 상한 |
 | `LEASE_SECONDS` / `RENEW_SECONDS` | 15 / 5 | 리더가 이만큼 갱신 안 하면 남이 가져감 / 갱신 주기 |
 | `LEADER_ELECTION` | 1 | 0이면 리더 선출 끔 |
 | `STOP_HOLD_SECONDS` | 900 | RR `spec.stopDeadline` 우선. 없으면 RR 생성부터 이 시간을 넘기면 `Held`. 복구 컨트롤러와 재개 절차가 필요하며 사람 확인 주석만으로 양쪽 HOLD가 풀리지는 않음 |

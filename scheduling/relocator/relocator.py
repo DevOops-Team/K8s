@@ -429,7 +429,8 @@ def old_gone_on_worker(x: Ctx, ns, name):
 
 
 def gone_on_manager(x: Ctx, ns, name):
-    """관리 클러스터에서 JobSet·Workload·Pod가 사라졌는지. (사라짐, 이유). 워커는 보지 않는다 (GPU-303)"""
+    """관리 클러스터에서 JobSet·Workload가 사라졌는지. (사라짐, 이유). 워커는 보지 않는다 (GPU-303).
+    Pod는 보지 않는다: 학습 Pod는 워커에만 뜨고, relocator에는 관리 클러스터 Pod 조회 권한이 없다 (GPU-354)"""
     api = x.mgr
     try:
         kube.kueue(api).get_namespaced_custom_object(K.JOBSET_GROUP, K.JOBSET_VERSION, ns, "jobsets", name,
@@ -442,10 +443,6 @@ def gone_on_manager(x: Ctx, ns, name):
                                                         _request_timeout=kube.TIMEOUT)["items"]
     if any(kube.workload_owner(w) == ("JobSet", name) for w in wls):
         return False, "관리 클러스터에 Workload 남아 있음"
-    pods = client.CoreV1Api(api).list_namespaced_pod(
-        ns, label_selector=f"jobset.sigs.k8s.io/jobset-name={name}", _request_timeout=kube.TIMEOUT).items
-    if pods:
-        return False, f"관리 클러스터에 Pod {len(pods)}개 남아 있음"
     return True, "관리 클러스터에서 사라짐"
 
 
