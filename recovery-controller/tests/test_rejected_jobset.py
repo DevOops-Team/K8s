@@ -25,6 +25,8 @@ class Store:
     def save(self, rid, **values):
         self.item.update(values)
         return self.get(rid)
+    def mark_execution_rejected(self, event, reason):
+        return 'recorded'
     def fencing_record(self, job):
         return {'generation': 1}
     def placement(self, job):
@@ -165,4 +167,21 @@ class RejectedJobSetTests(unittest.TestCase):
         a['rejected_jobset_next_at'] = 20
         self.assertEqual(list(schedule.deliveries([a], 15, execute=True)), [])
         a.update(rejected_jobset_next_at=0, rejected_jobset_done=True)
-        self.assertEqual(list(schedule.deliveries([a], 20, execute=True)), [])
+        self.assertEqual(list(schedule.deliveries([a], 20, execute=True)), [a])
+        a['rejected_execution_done'] = True
+        self.assertEqual(list(schedule.deliveries([a], 21, execute=True)), [])
+
+    def test_existing_annotation_delivery_is_backfilled_without_repatch(self):
+        runner, store, _ = self.runner(record(published=True, rejected_jobset_done=True))
+        store.mark_execution_rejected = Mock(return_value='recorded')
+        runner.deliver(store.get('refuse-1'), 10)
+        self.assertTrue(store.item['rejected_execution_done'])
+        store.mark_execution_rejected.assert_called_once()
+        self.transport.assert_not_called()
+
+    def test_backfill_does_not_annotate_an_already_claimed_execution(self):
+        runner, store, _ = self.runner(record(published=True))
+        store.mark_execution_rejected = Mock(return_value='recovery_already_started')
+        runner.deliver(store.get('refuse-1'), 10)
+        self.assertEqual(store.item['rejected_jobset_outcome'], 'skipped_recovery_already_started')
+        self.transport.assert_not_called()

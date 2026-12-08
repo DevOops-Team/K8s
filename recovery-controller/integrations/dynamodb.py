@@ -47,6 +47,10 @@ class RecoveryBlocked(ValueError):
     """A decision that needs review, not an endlessly retried write."""
 
 
+class ExecutionRejected(RecoveryBlocked):
+    """This exact execution was refused before any recovery claimed it."""
+
+
 class RetryLimitReached(RecoveryBlocked):
     pass
 
@@ -434,6 +438,63 @@ class Store:
                 or whole(current.get('generation')) and current['generation'] > generation):
             self.save(event['event_id'], retry_budget_checked=True)
 
+    @staticmethod
+    def require_execution_not_rejected(event, current):
+        if (current.get('generation') == event.get('generation')
+                and current.get('rejected_generation') == event.get('generation')):
+            raise ExecutionRejected('execution_already_rejected')
+
+    def mark_execution_rejected(self, event, reason):
+        """Serialize refusal with claim on the same fencing item.
+
+        Write authority first, inbox/audit second. A crash between the writes
+        remains fail-closed; replay preserves the first refusal marker.
+        """
+        job, generation = event.get('job_id'), event.get('generation')
+        if not job or not whole(generation) or generation < 1:
+            return 'unbound_identity'
+        generation = int(generation)
+        for attempt in range(2):
+            current = self.fencing_record(job)
+            if not current:
+                raise RecoveryBlocked('rejection_fencing_record_missing')
+            if current.get('generation') != generation:
+                return 'stale_generation'
+            if current.get('rejected_generation') == generation:
+                return 'already_recorded'
+            if current.get('owner') not in (None, event.get('cluster')):
+                return 'execution_identity_mismatch'
+            # A parent recovery from an older generation may still track this
+            # new run. Only a claim from this execution wins over refusal.
+            previous = current.get('recovery_from_gen')
+            if current.get('recovery_id') and (not whole(previous) or previous >= generation):
+                return 'recovery_already_started'
+            try:
+                self.fencing.update_item(Key={'job_id': job},
+                    UpdateExpression=('SET rejected_generation = :generation, rejected_event_id = :event, '
+                                      'rejected_reason = :reason, rejected_at = :now'),
+                    ConditionExpression=('generation = :generation '
+                        'AND (attribute_not_exists(#owner) OR #owner = :cluster) '
+                        'AND (attribute_not_exists(recovery_id) OR recovery_from_gen < :generation) '
+                        'AND (attribute_not_exists(rejected_generation) OR rejected_generation <> :generation)'),
+                    ExpressionAttributeNames={'#owner': 'owner'},
+                    ExpressionAttributeValues={':generation': generation, ':event': event['event_id'],
+                        ':reason': str(reason)[:1024], ':now': int(self.clock()), ':cluster': event['cluster']})
+                return 'recorded'
+            except Exception as exc:
+                conditional = getattr(exc, 'response', {}).get('Error', {}).get('Code') == 'ConditionalCheckFailedException'
+                if not conditional or attempt:
+                    raise
+        raise AssertionError('unreachable')
+
+    def update_execution_fence(self, event, **request):
+        try:
+            return self.fencing.update_item(**request)
+        except Exception as exc:
+            if getattr(exc, 'response', {}).get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
+                self.require_execution_not_rejected(event, self.fencing_record(event['job_id']))
+            raise
+
     def claim(self, event):
         key = {'job_id':event['job_id']}
         from recovery.site_guard import applies
@@ -447,6 +508,7 @@ class Store:
             if applies(event):
                 raise RecoveryBlocked('site_heartbeat_unknown')
             raise RecoveryBlocked('fencing job record missing')
+        self.require_execution_not_rejected(event, current)
         if (current.get('generation') == event['generation']
                 and current.get('recovery_id') in (None, '', event['event_id'])):
             self.require_site_inactive(event, current)
@@ -529,10 +591,11 @@ class Store:
             update += ', approved_gen = :resume_gen, approved_step = :resume'
         elif fallback:
             update += ' REMOVE approved_gen, approved_step'
-        self.fencing.update_item(Key=key,
+        self.update_execution_fence(event, Key=key,
             UpdateExpression=update,
             ConditionExpression=('generation = :old AND (attribute_not_exists(#owner) OR #owner = :source) '
-                                 'AND ('+lock_condition+') AND (attribute_not_exists(retry_count) OR retry_count < :limit) AND ('+approval_condition+')' + site_condition),
+                                 'AND ('+lock_condition+') AND (attribute_not_exists(rejected_generation) OR rejected_generation <> :old) '
+                                 'AND (attribute_not_exists(retry_count) OR retry_count < :limit) AND ('+approval_condition+')' + site_condition),
             ExpressionAttributeNames={'#owner':'owner'}, ExpressionAttributeValues=values)
         # This turn only claims the recovery: old generation/owner/retry_count remain.
         return dict(metadata, generation=event['generation'], retry_count=int(current.get('retry_count', 0)), claim_pending=True,
@@ -545,6 +608,7 @@ class Store:
             raise RecoveryBlocked(blocked)
 
     def advance_generation(self, event, metadata, current):
+        self.require_execution_not_rejected(event, current)
         self.require_site_inactive(event, current)
         old = event['generation']
         if (int(current.get('generation',0)) != old
@@ -563,7 +627,7 @@ class Store:
         from recovery.site_guard import snapshot_condition
         site_values = {}
         site_condition = snapshot_condition(event, current, site_values)
-        self.fencing.update_item(Key={'job_id':event['job_id']},
+        self.update_execution_fence(event, Key={'job_id':event['job_id']},
             UpdateExpression=('SET generation = :new, recovery_phase = :phase, recovery_updated_at = :now, '
                               'retry_count = if_not_exists(retry_count, :zero) + :one, '
                               'recovery_attempts_total = if_not_exists(recovery_attempts_total, :prior_count) + :one, '
@@ -571,6 +635,7 @@ class Store:
                               + count_update + ' REMOVE #owner'),
             ConditionExpression=('generation = :old AND recovery_id = :rid AND recovery_phase = :claimed '
                                  'AND recovery_from_gen = :old AND recovery_to_gen = :new '
+                                 'AND (attribute_not_exists(rejected_generation) OR rejected_generation <> :old) '
                                  'AND (attribute_not_exists(retry_count) OR retry_count < :limit) '
                                  'AND (attribute_not_exists(#owner) OR #owner = :source)' + count_condition + site_condition),
             ExpressionAttributeNames={'#owner':'owner'},

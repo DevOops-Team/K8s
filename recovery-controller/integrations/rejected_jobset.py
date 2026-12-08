@@ -61,7 +61,7 @@ def project(client, record, fence, placement):
 
 
 def due(record, now):
-    return (record.get('state') == 'REJECTED' and not record.get('rejected_jobset_done')
+    return (record.get('state') == 'REJECTED' and (not record.get('rejected_jobset_done') or not record.get('rejected_execution_done'))
             and now >= int(record.get('rejected_jobset_next_at', 0)))
 
 
@@ -73,6 +73,15 @@ def deliver(runner, record, now):
         # Reread durable state: never project a stale scan after explicit cancel.
         record = runner.store.get(rid)
         if not due(record, now):
+            return record
+        if not record.get('rejected_execution_done'):
+            outcome = runner.store.mark_execution_rejected(record['event'], record.get('reason'))
+            record = runner.store.save(rid, rejected_execution_done=True,
+                                       rejected_execution_outcome=outcome)
+            if outcome in ('stale_generation', 'recovery_already_started', 'execution_identity_mismatch'):
+                return runner.store.save(rid, rejected_jobset_done=True,
+                    rejected_jobset_outcome='skipped_' + outcome, rejected_jobset_at=now)
+        if record.get('rejected_jobset_done'):
             return record
         client = runner.workflow.executor
         job = record['event'].get('job_id')

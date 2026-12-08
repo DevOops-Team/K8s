@@ -8,6 +8,11 @@ EVENT = dict(BASE_EVENT, fault_type='node_hardware')
 
 
 class MemoryStore:
+    def mark_execution_rejected(self, event, reason):
+        self.fence.update(generation=event.get('generation'), rejected_generation=event.get('generation'),
+                          rejected_event_id=event.get('event_id'))
+        return 'recorded'
+
     def __init__(self):
         self.events = {}
         self.job = dict(resume_gen=1, resume_step=1000, generation=1, cluster='eks-a', gpu_count=1,
