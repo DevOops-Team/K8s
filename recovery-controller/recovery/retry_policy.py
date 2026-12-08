@@ -217,6 +217,8 @@ class Runner:
         return self.store.save(rid, **changes)
 
     def deliver(self, record, now):
+        from integrations.rejected_jobset import deliver as deliver_rejection
+        record = deliver_rejection(self, record, now)
         rid = record['event']['event_id']
         pending = copy.deepcopy(record.get('pending_results', []))
         for index in range(len(pending)):

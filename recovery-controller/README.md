@@ -170,6 +170,11 @@ Pod Running, owner 선점, RR Done, heartbeat만으로 COMPLETED로 처리하지
 이미 1일 수 있으므로 수집 룰에서 첫 샘플도 고려해야 합니다.
 Kafka `recovery.action`의 HOLD 결과에는 `type=recovery.held`를 포함합니다.
 
+Execute mode also projects `REJECTED` onto the management JobSet using
+`devoops/recovery-state=REJECTED` plus event ID, generation and reason. See
+[the annotation contract and deployment prerequisites](docs/rejected-jobset.md)
+for required management JobSet RBAC and the separate dispatcher/relocator integration.
+
 `8080/metrics` also exposes `recovery_rejected_total{job_id,reason}`. It counts
 new persisted `REJECTED` transitions for classifier `refuse` (`classifier_refuse`).
 `recovery_hold_total` tracks `retry_limit_reached`, `config_mismatch`, and `registration_missing`.

@@ -114,7 +114,7 @@ def _run(config, stop, health, tracer):
                         print(json.dumps({'event_id':rid,'error_type':type(exc).__name__}),flush=True)
                 # Outbox and old retry-budget maintenance run AFTER urgent operations
                 # and are bounded too; history cannot stall the next reconciliation.
-                for record in schedule.deliveries(list(by_id.values()),int(time.time()),changed):
+                for record in schedule.deliveries(list(by_id.values()),int(time.time()),changed,execute=execute):
                     try:
                         runner.deliver(record,int(time.time()))
                     except Exception as exc:
