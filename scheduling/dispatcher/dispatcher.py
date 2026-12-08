@@ -19,7 +19,7 @@
     가져가면 복구 잡이 들어갈 곳이 없어진다. 새 잡이 지명되거나 RELOCATION_HOLD_SECONDS가 지나면 푼다.
   - 실패한 잡 자리 지키기: 돌던 잡이 실패로 끝나면 복구 요청이 접수될 때까지 그 클러스터에서 그 잡의 GPU 수만큼 빼 둔다.
     잡이 예고 없이 죽으면 복구 요청보다 먼저 자리가 풀려 대기 잡이 가져간다 (GPU-354). 원인은 가리지 않고,
-    요청이 접수되면 재배치 자리 지키기가 이어받는다. 요청이 안 오면 FAILED_HOLD_SECONDS 뒤 푼다.
+    요청이 접수되면 재배치 자리 지키기가 이어받는다. 요청이 안 생기면 FAILED_HOLD_SECONDS 뒤 푼다.
   - 잡 하나의 실패(조회·patch 오류)는 그 잡만 건너뛴다. 뒤 잡은 계속 본다.
   - 배치 기록: 실행 중인 잡의 Pod가 전부 Running이면 실제 EKS·노드를 Workload devoops/placement에 남긴다.
     지우지 않으므로 장애 직전 배치가 남고, Backend 복구 조회 API가 읽는다 (GPU-268, PLACEMENT.md).
@@ -63,9 +63,10 @@ RENOMINATE_SECONDS = int(os.getenv("RENOMINATE_SECONDS", "60"))
 # 넘으면 푼다: 옛 실행이 안 멈추거나 복구 잡이 관리 쿼터를 못 받는 동안 클러스터 하나를 계속 막지 않게
 RELOCATION_HOLD_SECONDS = int(os.getenv("RELOCATION_HOLD_SECONDS", "300"))
 # 돌던 잡이 실패로 끝난 자리를 복구 요청이 접수될 때까지 지킨다 (GPU-354). 끄면 접수 뒤의 재배치 자리 지키기만 남는다.
-# 요청이 안 오면 FAILED_HOLD_SECONDS 뒤 푼다: 복구하지 않는 실패가 자리를 비워 두는 시간의 상한
+# 요청이 안 생기면 FAILED_HOLD_SECONDS 뒤 푼다: 복구하지 않는 실패가 자리를 비워 두는 시간의 상한.
+# 12/8 노드 소실 실측은 실패 뒤 63초에 요청이 생겼다. 요청이 생긴 뒤에는 접수될 때까지 RELOCATION_HOLD_SECONDS 안에서 계속 지킨다
 FAILED_HOLD = os.getenv("FAILED_HOLD_ENABLED", "true").strip().lower() not in ("0", "false", "off", "no")
-FAILED_HOLD_SECONDS = int(os.getenv("FAILED_HOLD_SECONDS", "120"))
+FAILED_HOLD_SECONDS = int(os.getenv("FAILED_HOLD_SECONDS", "80"))
 # 지명도 찜도 못 하는 잡의 경고를 같은 이유로 다시 남기는 간격 (매 루프 반복 방지, GPU-237)
 UNPLACED_LOG_SECONDS = int(os.getenv("UNPLACED_LOG_SECONDS", "300"))
 MAX_JOB_GPUS = 4   # 요청에 GPU 수가 없을 때 지킬 수
@@ -425,16 +426,20 @@ _failed_hold_logged = set()   # 지키기 시작을 한 번만 남기려고 (루
 def failed_holds(all_wls, rrs) -> dict:
     """실패로 끝난 잡이 돌던 자리: {끝난 JobSet 이름: (돌던 클러스터, GPU 수)}. 먼저 끝난 순.
     그 잡의 복구 요청이 접수됐으면 재배치 자리 지키기가 이어받고, 끝났거나 다른 곳으로 보내는 요청이면 지킬 자리가 아니다.
+    요청이 생겼지만 아직 접수 전이면 FAILED_HOLD_SECONDS가 지나도 계속 지킨다 (접수 직전에 풀려 자리를 내주지 않게).
     같은 잡의 다른 세대가 이미 있으면 그 잡이 직접 자리를 찾는다 (지키면 자기 새 세대를 막는다).
     사용자 중단은 JobSet이 지워져 Workload가 없고, 정상 완료는 reason이 Succeeded다"""
     if not FAILED_HOLD:
         return {}
-    handled = set()
+    handled, requested = set(), set()   # requested: 요청은 생겼고 relocator가 아직 접수하지 않음 -> 복구가 올 것이 확실
     for rr in rrs:
         st, spec = rr.get("status") or {}, rr.get("spec") or {}
+        ref = (spec.get("jobRef") or "").rpartition("/")[2]
         if (st.get("phase") in RR_FINAL or st.get("phase") == "Cancelled" or spec.get("action") not in IN_PLACE
                 or st.get("stoppedAt") or st.get("isolatedAt")):
-            handled.add((spec.get("jobRef") or "").rpartition("/")[2])
+            handled.add(ref)
+        else:
+            requested.add(ref)
     alive = {R.parse_name(kube.workload_owner(w)[1] or "")[0] for w in all_wls
              if not kube.is_true(w, "Finished") and not w["metadata"].get("deletionTimestamp")}
     found = []
@@ -448,7 +453,8 @@ def failed_holds(all_wls, rrs) -> dict:
         if w["metadata"].get("deletionTimestamp") or name in handled or not at:
             continue
         job_id = R.parse_name(name)[0]
-        if kube.since(at) > FAILED_HOLD_SECONDS or (job_id and job_id in alive):
+        limit = RELOCATION_HOLD_SECONDS if name in requested else FAILED_HOLD_SECONDS
+        if kube.since(at) > limit or (job_id and job_id in alive):
             continue
         found.append((at, name, cluster, sum(kube.workload_pods(w)) or MAX_JOB_GPUS))
     out = {name: (cluster, gpus) for _, name, cluster, gpus in sorted(found)}

@@ -110,7 +110,8 @@ CI는 저장소 루트 `.github/workflows/ci.yml` 하나다 (GPU-127, 담당 노
   `RELOCATION_HOLD_SECONDS`가 지나면 푼다. 디스패처는 `RelocationRequest`를 읽기만 한다.
   - 요청이 접수되기 전 구간도 지킨다: 돌던 잡이 실패로 끝나면 그때부터 그 클러스터에서 그 잡의 GPU 수만큼 빼 둔다.
     잡이 예고 없이 죽으면 복구 요청보다 먼저 자리가 풀리기 때문이다. 실패 원인은 가리지 않는다. 요청이 접수되면 위 자리 지키기가
-    이어받고, 요청이 오지 않으면 `FAILED_HOLD_SECONDS` 뒤 푼다. 사용자 중단과 정상 완료, 다른 클러스터로 보내는 요청은 지키지 않는다.
+    이어받고, 요청이 생기지 않으면 `FAILED_HOLD_SECONDS` 뒤 푼다. 요청이 생긴 뒤에는 접수될 때까지 계속 지킨다
+    (`RELOCATION_HOLD_SECONDS` 안에서). 사용자 중단과 정상 완료, 다른 클러스터로 보내는 요청은 지키지 않는다.
   - 관리 클러스터 쿼터는 따로 지킨다: `cq-recovery`를 잡 최대 크기 4로 둬서 4장 복구 잡도 학습 몫을 안 빌리고
     바로 쿼터를 받는다 (11/10, 정본 R10. 3일 땐 Heavy 대기 잡이 옛 잡 몫을 먼저 가져갔음 = 시나리오 11).
 - **격리 대상 (재배치 실행기)**: cordon 클러스터는 RR `spec.sourceCluster`, 펜싱 클러스터는 `spec.excludeClusters`다.
@@ -215,7 +216,7 @@ Gitops 담당자 인계: 디스패처 환경변수 3개와 관리 Workload `patc
 | `RENOMINATE_SECONDS` | 60 | 지명했는데 이 시간 안에 워커 입장 못 하면 다른 곳으로 |
 | `RELOCATION_HOLD_SECONDS` | 300 | 진행 중인 재배치의 원래 클러스터를 재제출 잡 몫으로 지키는 최대 시간 (격리 시각, 옛 실행 종료 뒤엔 그 시각부터) |
 | `FAILED_HOLD_ENABLED` | true | 돌던 잡이 실패로 끝난 자리를 복구 요청이 접수될 때까지 지킨다. 끄면 접수 뒤 자리 지키기만 남는다 |
-| `FAILED_HOLD_SECONDS` | 120 | 실패로 끝난 잡의 자리를 지키는 최대 시간. 복구 요청이 오지 않는 실패가 자리를 비워 두는 상한 |
+| `FAILED_HOLD_SECONDS` | 80 | 실패로 끝난 잡의 자리를 복구 요청이 생길 때까지 지키는 최대 시간. 복구 요청이 오지 않는 실패가 자리를 비워 두는 상한 |
 | `LEASE_SECONDS` / `RENEW_SECONDS` | 15 / 5 | 리더가 이만큼 갱신 안 하면 남이 가져감 / 갱신 주기 |
 | `LEADER_ELECTION` | 1 | 0이면 리더 선출 끔 |
 | `STOP_HOLD_SECONDS` | 900 | RR `spec.stopDeadline` 우선. 없으면 RR 생성부터 이 시간을 넘기면 `Held`. 복구 컨트롤러와 재개 절차가 필요하며 사람 확인 주석만으로 양쪽 HOLD가 풀리지는 않음 |

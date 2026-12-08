@@ -731,6 +731,15 @@ class FailedHolds(unittest.TestCase):
 
     def test_expires(self):
         self.assertEqual(self.holds([], [failed("job-a-g0001", 4, at="2020-01-01T00:00:00Z")]), {})
+        self.assertEqual(D.FAILED_HOLD_SECONDS, 80)
+
+    def test_pending_request_keeps_the_seat_past_the_limit(self):
+        # 요청이 생긴 뒤 접수되기 직전에 상한이 지나도 풀지 않는다. 재배치 자리 지키기와 같은 상한까지만
+        late = D.time.strftime("%Y-%m-%dT%H:%M:%SZ", D.time.gmtime(D.time.time() - D.FAILED_HOLD_SECONDS - 5))
+        self.assertEqual(self.holds([], [failed("job-a-g0001", 4, at=late)]), {})
+        self.assertEqual(self.holds([pending_rr()], [failed("job-a-g0001", 4, at=late)]),
+                         {"job-a-g0001": ("worker1", 4)})
+        self.assertEqual(self.holds([pending_rr()], [failed("job-a-g0001", 4, at="2020-01-01T00:00:00Z")]), {})
 
     def test_another_generation_of_the_same_job_is_not_blocked(self):
         # 요청 없이 새 세대가 온 경우(사용자 재시작): 지키면 자기 새 세대를 막는다
