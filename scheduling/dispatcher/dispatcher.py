@@ -401,7 +401,7 @@ def relocation_holds(mgr, all_wls, clusters=None) -> dict:
     new_sizes = {kube.workload_owner(w)[1]: sum(kube.workload_pods(w)) for w in all_wls}
     for rr in sorted(rrs, key=lambda r: (r.get("status") or {}).get("isolatedAt") or ""):
         st, spec = rr.get("status") or {}, rr.get("spec") or {}
-        if st.get("phase") in RR_FINAL or spec.get("action") not in IN_PLACE:
+        if st.get("phase") in RR_ENDED or spec.get("action") not in IN_PLACE:   # 취소된 요청도 끝난 것: 새 잡이 오지 않는다
             continue
         src, job_id, gen = st.get("sourceCluster"), st.get("jobId"), st.get("toGeneration")
         since_at = st.get("stoppedAt") or st.get("isolatedAt")
@@ -435,7 +435,7 @@ def failed_holds(all_wls, rrs) -> dict:
     for rr in rrs:
         st, spec = rr.get("status") or {}, rr.get("spec") or {}
         ref = (spec.get("jobRef") or "").rpartition("/")[2]
-        if (st.get("phase") in RR_FINAL or st.get("phase") == "Cancelled" or spec.get("action") not in IN_PLACE
+        if (st.get("phase") in RR_ENDED or spec.get("action") not in IN_PLACE
                 or st.get("stoppedAt") or st.get("isolatedAt")):
             handled.add(ref)
         else:
