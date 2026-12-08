@@ -20,6 +20,7 @@
   - 실패한 잡 자리 지키기: 돌던 잡이 실패로 끝나면 복구 요청이 접수될 때까지 그 클러스터에서 그 잡의 GPU 수만큼 빼 둔다.
     잡이 예고 없이 죽으면 복구 요청보다 먼저 자리가 풀려 대기 잡이 가져간다 (GPU-354). 원인은 가리지 않고,
     요청이 접수되면 재배치 자리 지키기가 이어받는다. 요청이 안 생기면 FAILED_HOLD_SECONDS 뒤 푼다.
+    복구 컨트롤러가 그 실행의 복구를 거절했다고 JobSet에 남겼으면(devoops/recovery-state=REJECTED) 기다리지 않고 바로 푼다 (GPU-380).
   - 잡 하나의 실패(조회·patch 오류)는 그 잡만 건너뛴다. 뒤 잡은 계속 본다.
   - 배치 기록: 실행 중인 잡의 Pod가 전부 Running이면 실제 EKS·노드를 Workload devoops/placement에 남긴다.
     지우지 않으므로 장애 직전 배치가 남고, Backend 복구 조회 API가 읽는다 (GPU-268, PLACEMENT.md).
@@ -65,6 +66,7 @@ RELOCATION_HOLD_SECONDS = int(os.getenv("RELOCATION_HOLD_SECONDS", "300"))
 # 돌던 잡이 실패로 끝난 자리를 복구 요청이 접수될 때까지 지킨다 (GPU-354). 끄면 접수 뒤의 재배치 자리 지키기만 남는다.
 # 요청이 안 생기면 FAILED_HOLD_SECONDS 뒤 푼다: 복구하지 않는 실패가 자리를 비워 두는 시간의 상한.
 # 12/8 노드 소실 실측은 실패 뒤 63초에 요청이 생겼다. 요청이 생긴 뒤에는 접수될 때까지 RELOCATION_HOLD_SECONDS 안에서 계속 지킨다
+# 복구 거절 표시(devoops/recovery-state=REJECTED)가 붙은 실행은 요청이 오지 않으므로 이 시간을 기다리지 않는다 (GPU-380)
 FAILED_HOLD = os.getenv("FAILED_HOLD_ENABLED", "true").strip().lower() not in ("0", "false", "off", "no")
 FAILED_HOLD_SECONDS = int(os.getenv("FAILED_HOLD_SECONDS", "80"))
 # 지명도 찜도 못 하는 잡의 경고를 같은 이유로 다시 남기는 간격 (매 루프 반복 방지, GPU-237)
@@ -416,17 +418,52 @@ def relocation_holds(mgr, all_wls, clusters=None) -> dict:
             continue
         out[new] = (src, gpus)
         held[src] = held.get(src, 0) + gpus
-    out.update(failed_holds(all_wls, rrs))
+    out.update(failed_holds(all_wls, rrs, mgr))
     return out
 
 
 _failed_hold_logged = set()   # 지키기 시작을 한 번만 남기려고 (루프마다 반복 방지)
+_rejected = set()   # 복구 거절 표시를 확인한 JobSet UID. 표시는 그 세대에서 지워지지 않으므로 다시 조회하지 않는다
+_reject_warned = set()   # 거절 표시 조회 실패를 남긴 JobSet UID (루프마다 반복 방지)
 
 
-def failed_holds(all_wls, rrs) -> dict:
+def recovery_rejected(mgr, wl) -> bool:
+    """복구 컨트롤러가 이 실행의 복구를 거절했다고 관리 JobSet에 남겼는가 (GPU-380 계약).
+    Workload가 가리키는 바로 그 JobSet(UID)이고 표시의 세대가 이름의 세대와 같을 때만 믿는다.
+    조회가 안 되거나 하나라도 안 맞으면 모르는 것으로 본다 -> 자리를 계속 지킨다 (지금까지와 같은 동작)"""
+    ref = next((o for o in wl["metadata"].get("ownerReferences") or [] if o.get("kind") == "JobSet"), None)
+    if not ref or not ref.get("uid"):
+        return False
+    if ref["uid"] in _rejected:
+        return True
+    name = ref["name"]
+    gen = R.parse_name(name)[1]
+    if not gen:
+        return False
+    try:
+        meta = kube.kueue(mgr).get_namespaced_custom_object(
+            K.JOBSET_GROUP, K.JOBSET_VERSION, wl["metadata"]["namespace"], "jobsets", name)["metadata"]
+    except Exception as e:  # noqa: BLE001  권한 없음·끊김. JobSet이 이미 없으면(404) 남길 것도 없다
+        if getattr(e, "status", None) != 404 and ref["uid"] not in _reject_warned:
+            _reject_warned.add(ref["uid"])
+            log.warning("%s: 복구 거절 표시 조회 실패 -> 거절 여부를 모른 채 자리를 지킴: %s", name, e)
+        return False
+    ann = meta.get("annotations") or {}
+    if not (meta.get("uid") == ref["uid"] and ann.get(K.ANN_RECOVERY_STATE) == K.RECOVERY_REJECTED
+            and ann.get(K.ANN_RECOVERY_GENERATION) == str(gen)):
+        return False
+    _rejected.add(ref["uid"])
+    log.info("%s: 복구 거절됨 (사건 %s, 사유 %s) -> 실패한 자리를 지키지 않음", name,
+             ann.get(K.ANN_RECOVERY_EVENT_ID) or "-", (ann.get(K.ANN_RECOVERY_REASON) or "-")[:120])
+    return True
+
+
+def failed_holds(all_wls, rrs, mgr=None) -> dict:
     """실패로 끝난 잡이 돌던 자리: {끝난 JobSet 이름: (돌던 클러스터, GPU 수)}. 먼저 끝난 순.
     그 잡의 복구 요청이 접수됐으면 재배치 자리 지키기가 이어받고, 끝났거나 다른 곳으로 보내는 요청이면 지킬 자리가 아니다.
     요청이 생겼지만 아직 접수 전이면 FAILED_HOLD_SECONDS가 지나도 계속 지킨다 (접수 직전에 풀려 자리를 내주지 않게).
+    요청이 없는 동안 그 JobSet에 복구 거절 표시가 붙으면 바로 푼다: 복구가 오지 않으니 기다릴 이유가 없다 (GPU-380).
+    요청이 이미 있으면 표시보다 요청을 따른다.
     같은 잡의 다른 세대가 이미 있으면 그 잡이 직접 자리를 찾는다 (지키면 자기 새 세대를 막는다).
     사용자 중단은 JobSet이 지워져 Workload가 없고, 정상 완료는 reason이 Succeeded다"""
     if not FAILED_HOLD:
@@ -442,7 +479,7 @@ def failed_holds(all_wls, rrs) -> dict:
             requested.add(ref)
     alive = {R.parse_name(kube.workload_owner(w)[1] or "")[0] for w in all_wls
              if not kube.is_true(w, "Finished") and not w["metadata"].get("deletionTimestamp")}
-    found = []
+    found, checked = [], set()   # checked: 이번 루프에 거절 표시를 본 JobSet UID
     for w in all_wls:
         c = kube.cond(w, "Finished") or {}
         kind, name = kube.workload_owner(w)
@@ -456,6 +493,10 @@ def failed_holds(all_wls, rrs) -> dict:
         limit = RELOCATION_HOLD_SECONDS if name in requested else FAILED_HOLD_SECONDS
         if kube.since(at) > limit or (job_id and job_id in alive):
             continue
+        if name not in requested:   # 요청을 기다리는 구간에서만 본다 (잡 하나에 조회 한 번, 거절을 확인하면 그만 본다)
+            checked.update(o["uid"] for o in w["metadata"].get("ownerReferences") or [] if o.get("uid"))
+            if recovery_rejected(mgr, w):
+                continue
         found.append((at, name, cluster, sum(kube.workload_pods(w)) or MAX_JOB_GPUS))
     out = {name: (cluster, gpus) for _, name, cluster, gpus in sorted(found)}
     for name in sorted(set(out) - _failed_hold_logged):
@@ -463,6 +504,8 @@ def failed_holds(all_wls, rrs) -> dict:
                  FAILED_HOLD_SECONDS)
     _failed_hold_logged.intersection_update(out)
     _failed_hold_logged.update(out)
+    _rejected.intersection_update(checked)   # 지킬 구간이 끝난 잡은 잊는다
+    _reject_warned.intersection_update(checked)
     return out
 
 
