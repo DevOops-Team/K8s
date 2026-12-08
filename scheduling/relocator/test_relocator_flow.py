@@ -676,6 +676,34 @@ class ExplicitCancelManagerOnly(unittest.TestCase):
         x.workers.get.assert_not_called()
 
 
+class GoneOnManager(unittest.TestCase):
+    """관리 클러스터 확인은 JobSet·Workload까지만. relocator에는 Pod 조회 권한이 없다 (GPU-354)"""
+
+    def check(self, jobset_error, workloads):
+        co = mock.Mock()
+        co.get_namespaced_custom_object.side_effect = jobset_error
+        co.list_namespaced_custom_object.return_value = {"items": workloads}
+        x = ctx(FakeCO())
+        x.mgr = object()
+        with mock.patch.object(relocator.kube, "kueue", return_value=co),                 mock.patch.object(relocator.client, "CoreV1Api") as core:
+            result = relocator.gone_on_manager(x, "training", "job-abc-g0002")
+        core.assert_not_called()   # Pod 조회 없음: 403으로 취소가 끝나지 않던 원인
+        return result
+
+    def test_gone_without_listing_pods(self):
+        self.assertEqual(self.check(client.ApiException(status=404), []), (True, "관리 클러스터에서 사라짐"))
+
+    def test_waits_while_jobset_or_workload_remains(self):
+        self.assertFalse(self.check(None, [])[0])
+        owned = {"metadata": {"ownerReferences": [{"kind": "JobSet", "name": "job-abc-g0002"}]}}
+        self.assertEqual(self.check(client.ApiException(status=404), [owned]),
+                         (False, "관리 클러스터에 Workload 남아 있음"))
+
+    def test_other_api_errors_still_raise(self):
+        with self.assertRaises(client.ApiException):
+            self.check(client.ApiException(status=403), [])
+
+
 class Store(FakeCO):
     """이름별 JobSet을 들고 있다가 지우면 사라지는 가짜 API"""
 
