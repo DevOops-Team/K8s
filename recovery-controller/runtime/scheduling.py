@@ -100,8 +100,9 @@ class Schedule:
             selected.append((record,reason))
         return selected
 
-    def deliveries(self, records, now, changed=()):
-        candidates=[r for r in records if delivery_due(r,now)]
+    def deliveries(self, records, now, changed=(), execute=False):
+        from integrations.rejected_jobset import due as rejection_due
+        candidates=[r for r in records if delivery_due(r,now) or (execute and rejection_due(r,now))]
         candidates.sort(key=lambda r:(0 if r['event']['event_id'] in changed else 1,
                                       self.delivery_served.get(r['event']['event_id'],-1),
                                       r['event']['event_id']))
