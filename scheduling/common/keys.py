@@ -112,3 +112,11 @@ RECOVERY_PRIORITY_VALUE = 1000
 # 두 번째 ACK: 펜싱 NEW_RUN_SUBMITTED 기록 성공 후 RR에 남긴 실행 신원 JSON
 ANN_SUBMISSION_RECORDED = 'devoops/recovery-submission-recorded'
 ANN_RECOVERY_REQUEST = 'devoops/recovery-request'
+
+# 복구 거절 표시: 복구 컨트롤러가 관리 클러스터의 그 세대 JobSet에 남긴다 (GPU-380, recovery-controller/docs/rejected-jobset.md).
+# 재시작 허가가 아니라 "이 실행은 복구하지 않는다"는 알림. 디스패처는 실패한 잡 자리 지키기를 바로 푸는 데만 쓴다
+ANN_RECOVERY_STATE = "devoops/recovery-state"            # "REJECTED"만 쓰인다
+ANN_RECOVERY_EVENT_ID = "devoops/recovery-event-id"      # 원본 사건 ID
+ANN_RECOVERY_GENERATION = "devoops/recovery-generation"  # 거절한 실행 세대 (10진 문자열). JobSet 이름의 세대와 같아야 한다
+ANN_RECOVERY_REASON = "devoops/recovery-reason"          # 거절 사유 (최대 1024자)
+RECOVERY_REJECTED = "REJECTED"
