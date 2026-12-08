@@ -23,7 +23,7 @@ CLUSTER_INFO = "devoops-cluster-info"
 RELOCATORS = (("kueue-system", "relocator"), ("platform", "relocator"))
 MKC = "multikueueclusters"
 REQUEST_TIMEOUT = 10
-FINAL = ("Done", "Failed", "Duplicate")
+FINAL = ("Done", "Failed", "Duplicate", "Cancelled")
 
 
 def parse_ack(value):

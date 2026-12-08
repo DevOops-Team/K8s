@@ -784,7 +784,7 @@ class RelocationHolds(unittest.TestCase):
 
     def test_leaving_actions_and_finished_requests_do_not_hold(self):
         self.assertEqual(self.holds([rr("evacuateCluster")]), {})
-        self.assertEqual(self.holds([rr(phase="Done"), rr(phase="Failed"), rr(phase="Duplicate")]), {})
+        self.assertEqual(self.holds([rr(phase="Done"), rr(phase="Failed"), rr(phase="Duplicate"), rr(phase="Cancelled")]), {})
 
     def test_not_before_isolation_or_without_source(self):
         self.assertEqual(self.holds([rr(phase="Accepted", isolatedAt=None)]), {})
