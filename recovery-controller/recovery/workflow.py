@@ -6,7 +6,7 @@ import time
 from recovery.evidence import assess, policy_config, whole
 from recovery.policy import is_straggler, plan, native_node_restart
 from recovery.init_failure import decision as init_decision
-from integrations.dynamodb import RecoveryBlocked, RetryLimitReached
+from integrations.dynamodb import ExecutionRejected, RecoveryBlocked, RetryLimitReached
 
 TERMINAL = {'RECOVERED', 'REJECTED', 'REVIEW', 'HOLD', 'IGNORED', 'STALE', 'OBSERVED'}
 RELOCATION_ACTIONS = {'RETRY_GROUP': 'restartInPlace',
@@ -227,6 +227,13 @@ class Workflow:
             if decision.get('reason'):
                 details['reason'] = decision['reason']
             return self.store.save(rid, state='OBSERVED', action=action, **details)
+        if (state == 'RECEIVED' and e.get('job_id') and e.get('generation') is not None
+                and decision.get('reason') not in ('job_identity_unresolved', 'node_identity_unresolved')):
+            fence = self.store.fencing_record(e['job_id'])
+            if (fence.get('generation') == e['generation']
+                    and fence.get('rejected_generation') == e['generation']):
+                return self.store.save(rid, state='IGNORED', action='NONE',
+                                       reason='execution_already_rejected')
         if (state == 'RECEIVED' and e.get('job_id')
                 and (action in RELOCATION_ACTIONS or (is_straggler(e) and e.get('node') and e.get('generation')))):
             placement = self.store.placement(e['job_id'])
@@ -284,13 +291,28 @@ class Workflow:
             if reason:
                 return self.store.save(rid, state='HOLD', action='HOLD', reason=reason)
             action = 'QUARANTINE_AND_RETRY'
-        if action in ('HOLD', 'NEEDS_CONFIG_FIX', 'NONE'):
+        if action == 'NEEDS_CONFIG_FIX':
+            reason = decision.get('reason', action)
+            outcome = self.store.mark_execution_rejected(e, reason)
+            if outcome in ('stale_generation', 'recovery_already_started', 'execution_identity_mismatch'):
+                return self.store.save(rid, state='STALE' if outcome == 'stale_generation' else 'IGNORED',
+                    action='NONE', reason='stale rejected execution' if outcome == 'stale_generation'
+                    else ('rejection_after_recovery_claim' if outcome == 'recovery_already_started'
+                          else 'rejection_execution_identity_mismatch'))
+            return self.store.save(rid, state='REJECTED', action=action, reason=reason,
+                rejected_execution_done=True, rejected_execution_outcome=outcome)
+        if action in ('HOLD', 'NONE'):
             terminal = {'HOLD':'HOLD', 'NEEDS_CONFIG_FIX':'REJECTED', 'NONE':'IGNORED'}[action]
             return self.store.save(rid, state=terminal, action=action, reason=decision.get('reason', action))
         if monitoring_hold and state == 'RECEIVED':
             return record  # Pending input survives monitoring outage without changing authority.
         if not e.get('job_id') or e.get('generation') is None:
             return self.store.save(rid, state='HOLD', action=action, reason='job identity unresolved')
+        fence = self.store.fencing_record(e['job_id'])
+        if (fence.get('generation') == e['generation']
+                and fence.get('rejected_generation') == e['generation']):
+            return self.store.save(rid, state='IGNORED', action='NONE',
+                                   reason='execution_already_rejected')
         # Inside Runner's retry/deadline budget, including held stop-progress polling.
         lost = self.refresh_relocation_inputs(record)
         if lost is not None:
@@ -315,6 +337,9 @@ class Workflow:
                                            retry_count=self.store.fencing_record(e['job_id']).get('retry_count'))
         try:
             job = self.store.claim(e)
+        except ExecutionRejected:
+            return self.store.save(rid, state='IGNORED', action='NONE',
+                                   reason='execution_already_rejected')
         except RetryLimitReached as exc:
             return self.store.save(rid, state='HOLD', action='HOLD', reason=str(exc),
                                    retry_count=self.store.fencing_record(e['job_id']).get('retry_count'))

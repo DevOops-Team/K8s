@@ -56,3 +56,43 @@ No worker kubeconfig or worker JobSet write permission is needed.
 Coordinate dispatcher/relocator consumption of the four keys above before
 claiming end-to-end delivery. This controller change does not edit Gitops,
 deploy permissions, or change dispatcher/relocator code.
+
+## Execution-wide refusal barrier (GPU-380)
+
+New execute-mode refusals first CAS-write `rejected_generation`,
+`rejected_event_id`, `rejected_reason`, and `rejected_at` to the existing
+fencing item keyed by `job_id`. Only then is the inbox decision persisted
+as REJECTED. These fields are controller-owned; no schema migration or extra
+table/IAM permission is required.
+
+The refusal update requires the current generation and matching (or absent)
+owner, and no recovery claim from that same execution. Claim and generation
+advance both require no matching `rejected_generation`. Since the authority
+writes share the same item, a racing claim/refusal cannot both win.
+A refusal that wins blocks later distinct event IDs, dedup keys and recommendations
+for that execution: they remain in the inbox as IGNORED with
+`execution_already_rejected`, without increasing generation/retry count or
+creating an RR. Explicit user stop/cancel still follows its existing path.
+Unknown identities cannot create a job-wide marker. Missing fencing authority
+fails rather than publishing an unprotected execution refusal.
+
+If claim wins first, the late refusal becomes IGNORED
+(`rejection_after_recovery_claim`) and does not annotate/stop the active
+recovery. A stale generation becomes STALE; a foreign owner is ignored as
+`rejection_execution_identity_mismatch`. An older parent recovery tracking
+a newly started generation does not prevent that new execution being refused.
+The marker only applies to its generation, never another job or a newer execution.
+There is no automatic clearing/retry of a refused execution.
+
+The marker is written before the inbox transition so a crash in between remains
+fail-closed. Replay retains the first marker. Existing REJECTED history is
+backfilled through the bounded, one-delivery-per-pass outbox, including records
+whose annotation was already delivered. This background migration is not an
+instantaneous barrier for history at deployment time. It does not revoke a
+recovery claim that already won, alter old audit states, or rewrite newer runs.
+`rejected_execution_done` and `rejected_execution_outcome` audit that delivery.
+API failures retain durable backoff and do not block the urgent recovery loop.
+
+Validation covers reject-first/claim-first interleavings, duplicate refusal
+replays, crash/restart before inbox save, foreign owner, old/new generations,
+follow-up IGNORED decisions, and historical annotation backfill.
