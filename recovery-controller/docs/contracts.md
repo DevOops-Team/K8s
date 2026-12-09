@@ -511,3 +511,23 @@ HOLD 결과인 `recovery.action`의 `recovery.held`는 `reason`, `reason_code`,
 들어간다. 기존 레코드에서 이력이 없으면 최신 진단을 첫 항목으로 보낸다.
 진단이 없으면 null, 이력이 없으면 빈 배열이다. 이전에 발행된 결과는 재발행하지
 않는다. 수집기와 조회 API는 Kafka에서 받은 필드를 저장하고 내려줄 수 있다.
+
+### 같은 실행의 init/infra HOLD 연결 (GPU-191)
+
+`cluster/job_id/generation`이 같고 아직 재개하지 않은 비일시적 ckpt-init 실패와
+분류기의 `source=pod/category=infra/suggested_action=hold`를 하나의 열린 HOLD에 연결한다.
+첫 HOLD의 원인·진단 이력·사건 ID를 유지하고, 후속 사건은 원본을 보존한 채
+`IGNORED/related_hold_evidence`, `related_event_id=<첫 HOLD ID>`, `related_hold_reason`으로 기록한다.
+후속 결과는 `recovery.decided`로 내보내며 `recovery_hold_total`을 늘리지 않는다.
+부모에는 `related_hold_event_ids`를 남긴다. 이미 발행된 알림/지표를 소급 취소하지 않는다.
+
+분류기가 먼저 온 경우에도 검증된 init 근거를 부모에 별도로 보존하므로 환경 수정 후의
+명시적 운영자 재검토 경로는 유지된다. 근거 연결만으로 HOLD를 풀거나 세대를 올리지 않는다.
+새 작업·세대·클러스터, 서로 다른 것으로 명시된 Pod/JobSet/노드, 신원 미확인 init,
+다른 종류의 HOLD, 이미 재개·종료·은퇴한 HOLD는 합치지 않는다. 기존 이력이 여럿이라
+연결 대상을 특정할 수 없는 경우에도 별도 판단한다.
+
+`kind=hold-group` 항목은 recovery_table의 내부 연결 인덱스다(장애/복구 권한이 아님).
+조건부 anchor 쓰기로 최초 HOLD를 직렬화하고, 부모의 열린 HOLD 상태와 자식의 현재 상태를
+트랜잭션으로 확인한 뒤 연결한다. 읽기 실패·경합을 '연관 없음'으로 해석해 중복 HOLD로
+전환하지 않는다. 연결 이후의 HOLD polling에는 inbox 전체 스캔을 추가하지 않는다.

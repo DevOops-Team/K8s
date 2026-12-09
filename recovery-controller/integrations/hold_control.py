@@ -21,7 +21,8 @@ CAPACITY = {'straggler_capacity_insufficient','straggler_capacity_unknown'}
 IDENTITY = re.compile(r'^[A-Za-z0-9][A-Za-z0-9:_.-]{0,191}$')
 UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 WATCH = ('state','reason','event','hold_diagnostic','stopped_stage','waiting_phase','stage','budget_stage',
- 'hold_recheck_request','hold_recheck_consumed','hold_recheck_retired','relocation_request','relocation_cancelled')
+ 'hold_recheck_request','hold_recheck_consumed','hold_recheck_retired','relocation_request','relocation_cancelled',
+ 'related_init_failure')
 
 def iso(now):
  return datetime.fromtimestamp(float(now),timezone.utc).isoformat().replace('+00:00','Z')
@@ -45,6 +46,8 @@ def snapshot(record):
      and not record.get('hold_recheck_retired') and event.get('job_id') and event.get('cluster')
      and type(event.get('generation')) is int and event['generation']>0 and diagnostic.get('recorded_at')):
   action=ACTIONS.get(reason)
+  from recovery.hold_correlation import linked_init
+  if linked_init(record):action=REPAIR
   if action and not (reason in CAPACITY and record.get('relocation_request')):allowed=[action]
  return dict(sourceEventId=event['event_id'],jobId=event.get('job_id') or '',cluster=event.get('cluster') or '',
   generation=int(event.get('generation') or 0),state=record['state'],stage=record.get('stopped_stage') or record.get('stage') or record.get('waiting_phase') or record.get('budget_stage') or record['state'],

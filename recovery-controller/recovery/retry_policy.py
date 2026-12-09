@@ -265,6 +265,11 @@ class Runner:
                        stage=record.get('stopped_stage', record.get('stage', record.get('waiting_phase', record.get('budget_stage', record['state'])))),
                        retry_count=int(record['retry_count']) if record.get('retry_count') is not None else None,
                        exit_code=int(record['exit_code']) if record.get('exit_code') is not None else None, failure_class=record.get('failure_class'))
+        for key in ('related_event_id', 'related_hold_reason'):
+            if record.get(key) is not None:
+                payload[key] = record[key]
+        if record.get('related_hold_event_ids'):
+            payload['related_hold_event_ids'] = sorted(record['related_hold_event_ids'])
         if record['state'] in ('HOLD', 'REVIEW'):
             from recovery.hold_reason import hold_reason_code
             payload['reason_code'] = hold_reason_code(record.get('reason'))
