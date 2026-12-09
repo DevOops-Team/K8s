@@ -22,7 +22,7 @@ Monitoring #440 / `docs/classifier.md` 3.4절의 `stall`은 새 토픽이나 `jo
 실제 봉투에는 고유 `event_id`와 기존 fault 계약 필드가 필요하다. `fault.detected` 봉투의 payload 및 기존 직접 payload 수신 경로를 사용한다.
 두 stall 표지(`dedup_key` 가운데 칸, `raw.metric`)가 맞으면 `routing_reason=training_stalled`로 기록한다.
 이 표지는 **원인 기록용**이며 종료 증거가 아니다. 기존 `hold`/`refuse`/`none`, 수집기 이상, 신원·재시도 한도 검증을 우회하지 않는다.
-90초의 무진행 판정은 분류기 책임이며 컨트롤러가 다시 시간을 재거나 `job.failed`를 300초 기다리지 않는다.
+90초의 무진행 판정은 분류기 책임이며 복구 실행은 `job.failed`를 300초 기다리지 않는다. 단, 기존 최종 결과 outbox는 뒤늦은 `job.failed` ID를 연결하기 위해 `job_failed_wait_seconds`(기본 300초) 동안 발행을 유예할 수 있다. 이 결과 발행 유예는 세대 증가·종료 요청·ACK·재개 실행을 막는 대기가 아니다.
 
 ## 실행 순서
 
