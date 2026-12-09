@@ -44,7 +44,7 @@ class RelocationClient:
         name = 'recovery-' + hashlib.sha256(event['event_id'].encode()).hexdigest()[:40]
         path = (f'/apis/scheduling.devoops.site/v1alpha1/namespaces/'
                 f'{self.namespace}/relocationrequests')
-        reason = {'hw':'hardware', 'app':'software', 'site':'az', 'straggler':'straggler'}
+        reason = {'hw':'hardware', 'app':'software', 'infra':'infra', 'site':'az', 'straggler':'straggler'}
         legacy = {'node_hardware':'hardware', 'software_transient':'software',
                   'spot_interruption':'spot', 'az_failure':'az'}
         category = reason.get(event.get('category'), legacy.get(event.get('fault_type'), 'unknown'))
@@ -95,6 +95,11 @@ class RelocationClient:
             if legacy_inputs:
                 spec = {key: value for key, value in spec.items()
                         if key not in ('sourceCluster', 'nodes')}
+            # Before infra mapping, this exact immutable request had reason=unknown.
+            # Accept that historical representation only; never rewrite an in-flight RR.
+            if (category == 'infra' and legacy.get(event.get('fault_type'), 'unknown') == 'unknown'
+                    and existing_spec.get('reason') == 'unknown'):
+                spec = dict(spec, reason='unknown')
             if (existing_spec != spec or (old_placement is not None and not legacy_inputs
                     and existing.get('metadata', {}).get('annotations', {}).get('devoops/recovery-old-placement') != old_placement)):
                 raise ValueError('RelocationRequest name belongs to a different request') from exc
