@@ -10,6 +10,14 @@ def is_straggler(event):
     return event.get('category') == 'straggler' or event.get('fault_type') == 'straggler'
 
 
+def is_training_stall(event):
+    """Classifier stall markers label the routing reason, never prove old-run termination."""
+    raw, key = event.get("raw"), event.get("dedup_key")
+    return (event.get("source") == "pod" and event.get("category") == "app"
+            and isinstance(raw, dict) and raw.get("metric") == "train_current_step"
+            and isinstance(key, str) and len(key.split("|")) == 3 and key.split("|")[1] == "stall")
+
+
 def gpu_migration_fault(event):
     raw = event.get('raw')
     xid = raw.get('xid') if isinstance(raw, dict) else None
@@ -71,7 +79,8 @@ def plan(event):
             action = 'RETRY_GROUP' if isinstance(node, str) and node.strip() else 'HOLD'
             reason = 'native_node_restart_unpinned' if action == 'RETRY_GROUP' else 'node_identity_unresolved'
         elif event.get('source') == 'pod':
-            action, reason = 'RETRY_GROUP', 'pod_group_restart'
+            action = 'RETRY_GROUP'
+            reason = 'training_stalled' if is_training_stall(event) else 'pod_group_restart'
     if is_straggler(event):
         action, reason = 'HOLD', 'straggler_policy_required'
     if event.get('collector_healthy') is False and event.get('category') != 'site':
