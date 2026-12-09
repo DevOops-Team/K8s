@@ -20,6 +20,8 @@
   - 실패한 잡 자리 지키기: 돌던 잡이 실패로 끝나면 복구 요청이 접수될 때까지 그 클러스터에서 그 잡의 GPU 수만큼 빼 둔다.
     잡이 예고 없이 죽으면 복구 요청보다 먼저 자리가 풀려 대기 잡이 가져간다 (GPU-354). 원인은 가리지 않고,
     요청이 접수되면 재배치 자리 지키기가 이어받는다. 요청이 안 생기면 FAILED_HOLD_SECONDS 뒤 푼다.
+    관리 쪽 실패는 MultiKueue가 몇 초 늦게 옮기므로, 워커에서 이미 실패로 끝났거나 Workload가 사라진 잡도
+    그 루프부터 지킨다 (워커 쿼터·노드가 먼저 비어 보여 한 루프 늦게 지키던 것).
     복구 컨트롤러가 그 실행의 복구를 거절했다고 JobSet에 남겼으면(devoops/recovery-state=REJECTED) 기다리지 않고 바로 푼다 (GPU-380).
   - 잡 하나의 실패(조회·patch 오류)는 그 잡만 건너뛴다. 뒤 잡은 계속 본다.
   - 배치 기록: 실행 중인 잡의 Pod가 전부 Running이면 실제 EKS·노드를 Workload devoops/placement에 남긴다.
@@ -141,12 +143,18 @@ def worker_reserved(c: Cluster, api):
         return None
     _reserved_warn.pop(c.name, None)
     out = {}
+    c.worker_seen, c.worker_finished = set(), {}
     for wl in items:
         meta = wl.get("metadata") or {}
-        cq = ((wl.get("status") or {}).get("admission") or {}).get("clusterQueue")
+        key = (meta.get("namespace"), meta.get("name"))
+        c.worker_seen.add(key)
+        done = kube.cond(wl, "Finished") or {}
+        if done.get("status") == "True":   # 관리 쪽보다 먼저 끝남이 보인다 (실패한 잡 자리 지키기, GPU-354)
+            c.worker_finished[key] = (done.get("reason"), done.get("lastTransitionTime"))
+        cq =((wl.get("status") or {}).get("admission") or {}).get("clusterQueue")
         if not cq or not kube.is_true(wl, "QuotaReserved") or kube.is_true(wl, "Finished"):
             continue
-        out[(meta.get("namespace"), meta.get("name"))] = (cq, sum(kube.workload_pods(wl)))
+        out[key] = (cq, sum(kube.workload_pods(wl)))
     return out
 
 
@@ -418,7 +426,7 @@ def relocation_holds(mgr, all_wls, clusters=None) -> dict:
             continue
         out[new] = (src, gpus)
         held[src] = held.get(src, 0) + gpus
-    out.update(failed_holds(all_wls, rrs, mgr))
+    out.update(failed_holds(all_wls, rrs, mgr, clusters))
     return out
 
 
@@ -458,16 +466,18 @@ def recovery_rejected(mgr, wl) -> bool:
     return True
 
 
-def failed_holds(all_wls, rrs, mgr=None) -> dict:
+def failed_holds(all_wls, rrs, mgr=None, clusters=None) -> dict:
     """실패로 끝난 잡이 돌던 자리: {끝난 JobSet 이름: (돌던 클러스터, GPU 수)}. 먼저 끝난 순.
     그 잡의 복구 요청이 접수됐으면 재배치 자리 지키기가 이어받고, 끝났거나 다른 곳으로 보내는 요청이면 지킬 자리가 아니다.
     요청이 생겼지만 아직 접수 전이면 FAILED_HOLD_SECONDS가 지나도 계속 지킨다 (접수 직전에 풀려 자리를 내주지 않게).
     요청이 없는 동안 그 JobSet에 복구 거절 표시가 붙으면 바로 푼다: 복구가 오지 않으니 기다릴 이유가 없다 (GPU-380).
     요청이 이미 있으면 표시보다 요청을 따른다.
     같은 잡의 다른 세대가 이미 있으면 그 잡이 직접 자리를 찾는다 (지키면 자기 새 세대를 막는다).
-    사용자 중단은 JobSet이 지워져 Workload가 없고, 정상 완료는 reason이 Succeeded다"""
+    사용자 중단은 JobSet이 지워져 Workload가 없고, 정상 완료는 reason이 Succeeded다.
+    관리 쪽에 실패가 찍히기 전이라도 워커에서 이미 끝났으면 그 루프부터 지킨다 (worker_ended_at)"""
     if not FAILED_HOLD:
         return {}
+    by_name = {c.name: c for c in clusters or []}
     handled, requested = set(), set()   # requested: 요청은 생겼고 relocator가 아직 접수하지 않음 -> 복구가 올 것이 확실
     for rr in rrs:
         st, spec = rr.get("status") or {}, rr.get("spec") or {}
@@ -477,21 +487,31 @@ def failed_holds(all_wls, rrs, mgr=None) -> dict:
             handled.add(ref)
         else:
             requested.add(ref)
-    alive = {R.parse_name(kube.workload_owner(w)[1] or "")[0] for w in all_wls
-             if not kube.is_true(w, "Finished") and not w["metadata"].get("deletionTimestamp")}
-    found, checked = [], set()   # checked: 이번 루프에 거절 표시를 본 JobSet UID
+    alive = {}   # 잡 ID -> 관리 쪽에서 끝나지 않은 Workload (namespace, 이름)들
+    for w in all_wls:
+        if not kube.is_true(w, "Finished") and not w["metadata"].get("deletionTimestamp"):
+            job = R.parse_name(kube.workload_owner(w)[1] or "")[0]
+            alive.setdefault(job, set()).add((w["metadata"].get("namespace"), w["metadata"].get("name")))
+    found, checked, gone = [], set(), set()   # checked: 이번 루프에 거절 표시를 본 JobSet UID, gone: 워커에서 사라진 Workload
+    on_worker = set()   # 관리 쪽 반영 전에 워커에서 끝남을 본 JobSet
     for w in all_wls:
         c = kube.cond(w, "Finished") or {}
         kind, name = kube.workload_owner(w)
         cluster = (w.get("status") or {}).get("clusterName")
-        if not (c.get("status") == "True" and c.get("reason") == "Failed" and kind == "JobSet" and cluster):
+        if kind != "JobSet" or not cluster or w["metadata"].get("deletionTimestamp") or name in handled:
             continue
-        at = c.get("lastTransitionTime")
-        if w["metadata"].get("deletionTimestamp") or name in handled or not at:
+        if c.get("status") == "True":
+            at = c.get("lastTransitionTime") if c.get("reason") == "Failed" else None
+        else:
+            at = worker_ended_at(w, by_name.get(cluster), gone)
+            if at:
+                on_worker.add(name)
+        if not at:
             continue
         job_id = R.parse_name(name)[0]
         limit = RELOCATION_HOLD_SECONDS if name in requested else FAILED_HOLD_SECONDS
-        if kube.since(at) > limit or (job_id and job_id in alive):
+        me = (w["metadata"].get("namespace"), w["metadata"].get("name"))   # 워커에서 끝난 잡은 관리 쪽에선 아직 자기가 살아 있다
+        if kube.since(at) > limit or (job_id and alive.get(job_id, set()) - {me}):
             continue
         if name not in requested:   # 요청을 기다리는 구간에서만 본다 (잡 하나에 조회 한 번, 거절을 확인하면 그만 본다)
             checked.update(o["uid"] for o in w["metadata"].get("ownerReferences") or [] if o.get("uid"))
@@ -500,13 +520,41 @@ def failed_holds(all_wls, rrs, mgr=None) -> dict:
         found.append((at, name, cluster, sum(kube.workload_pods(w)) or MAX_JOB_GPUS))
     out = {name: (cluster, gpus) for _, name, cluster, gpus in sorted(found)}
     for name in sorted(set(out) - _failed_hold_logged):
-        log.info("%s: 실패로 끝남 -> %s의 GPU %d장을 복구 요청 접수까지 지킴 (최대 %ds)", name, *out[name],
-                 FAILED_HOLD_SECONDS)
+        log.info("%s: %s실패로 끝남 -> %s의 GPU %d장을 복구 요청 접수까지 지킴 (최대 %ds)", name,
+                 "워커에서 (관리 쪽 반영 전) " if name in on_worker else "", *out[name], FAILED_HOLD_SECONDS)
     _failed_hold_logged.intersection_update(out)
     _failed_hold_logged.update(out)
     _rejected.intersection_update(checked)   # 지킬 구간이 끝난 잡은 잊는다
     _reject_warned.intersection_update(checked)
+    for k in set(_worker_gone) - gone:   # 다시 보이거나 관리 쪽에도 끝난 Workload는 잊는다
+        del _worker_gone[k]
     return out
+
+
+_worker_gone = {}   # (클러스터, namespace, Workload 이름, UID) -> 관리 쪽은 실행 중인데 워커에 없는 것을 처음 본 시각
+
+
+def worker_ended_at(wl, c, gone) -> str | None:
+    """관리 쪽에서는 아직 c에서 실행 중인 Workload가 워커에서는 이미 실패로 끝났으면 그 시각 (GPU-354).
+    워커에서 먼저 끝나고 MultiKueue가 관리 쪽에 옮기기까지 몇 초가 걸린다. 그 사이 워커의 쿼터·노드는 이미 비어 보여서,
+    관리 쪽 실패만 보고 지키면 한 루프 늦게 걸리고 그 루프에 대기 잡이 자리를 가져간다 (12/8 17:00 실측).
+    워커 Workload가 아예 없으면 이유를 모르므로 지키고, 처음 본 시각부터 잰다 (gone에 넣어 다음 루프로 넘긴다).
+    정상 완료, 워커에서 아직 실행 중, 워커 Workload를 못 읽은 루프는 지키지 않는다 (지금까지와 같다)"""
+    if c is None or not c.active or c.worker_seen is None:
+        return None
+    meta = wl["metadata"]
+    key = (meta.get("namespace"), meta.get("name"))
+    if key in c.worker_finished:
+        reason, at = c.worker_finished[key]
+        if reason != "Failed":
+            return None
+        if at:
+            return at
+    elif key in c.worker_seen:
+        return None
+    k = (c.name, *key, meta.get("uid"))
+    gone.add(k)
+    return _worker_gone.setdefault(k, kube.now_rfc3339())
 
 
 def patch_nomination(mgr, wl, cluster, tried):

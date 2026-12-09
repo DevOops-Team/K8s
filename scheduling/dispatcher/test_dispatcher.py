@@ -832,6 +832,82 @@ class FailedHolds(unittest.TestCase):
             self.holds([], [failed("job-a-g0001", 4)])
         self.assertEqual(len([m for m in logs.output if "실패로 끝남" in m]), 1)
 
+    # ---- 관리 쪽 반영 전에 워커에서 먼저 끝난 잡 (12/8 17:00: 한 루프 늦게 지켜 대기 잡이 자리를 가져감)
+    @staticmethod
+    def running(name="job-a-g0001", gpus=2, cluster="worker1"):
+        """관리 쪽에서는 아직 실행 중인 Workload"""
+        w = wl(name, gpus, "T0")
+        w["metadata"]["ownerReferences"][0]["uid"] = f"uid-{name}"
+        w["status"]["clusterName"] = cluster
+        return w
+
+    @staticmethod
+    def worker(name="worker1", seen=(), finished=None, **kw):
+        """워커에서 읽은 Workload: seen = 있는 이름, finished = {이름: (reason, 시각)}"""
+        finished = {("training", n): v for n, v in (finished or {}).items()}
+        return cl(name, 0, worker_seen={("training", n) for n in seen} | set(finished), worker_finished=finished, **kw)
+
+    def setUp_gone(self):
+        D._worker_gone.clear()
+        self.addCleanup(D._worker_gone.clear)
+
+    def test_failed_on_worker_is_held_in_the_same_loop(self):
+        self.setUp_gone()
+        now = D.kube.now_rfc3339()
+        ws = [self.worker(finished={"job-a-g0001": ("Failed", now)})]
+        D._failed_hold_logged.clear()
+        with self.assertLogs("dispatcher", level="INFO") as logs:
+            self.assertEqual(self.holds([], [self.running()], ws), {"job-a-g0001": ("worker1", 2)})
+        self.assertTrue(any("워커에서 (관리 쪽 반영 전) 실패로 끝남" in m for m in logs.output))
+        # 다음 루프에 관리 쪽에도 실패가 찍히면 기존 지키기가 그대로 이어받는다
+        self.assertEqual(self.holds([], [failed("job-a-g0001", 2)], ws), {"job-a-g0001": ("worker1", 2)})
+        # 복구 요청이 접수되면 재배치 자리 지키기로 넘어간다
+        accepted = {"spec": {"action": "restartInPlace", "jobRef": "training/job-a-g0001"},
+                    "status": {"phase": "Executing", "sourceCluster": "worker1", "jobId": "a", "toGeneration": 2,
+                               "gpus": 2, "isolatedAt": D.kube.now_rfc3339()}}
+        self.assertEqual(self.holds([accepted], [self.running()], ws), {"job-a-g0002": ("worker1", 2)})
+
+    def test_worker_states_that_are_not_held(self):
+        self.setUp_gone()
+        now = D.kube.now_rfc3339()
+        for ws in ([self.worker(finished={"job-a-g0001": ("Succeeded", now)})],   # 정상 완료
+                   [self.worker(seen=["job-a-g0001"])],                         # 워커에서도 아직 실행 중
+                   [cl("worker1", 0)],                                          # 워커 Workload를 못 읽음
+                   [self.worker(active=False)],                                 # 워커 끊김
+                   [self.worker("worker2")],                                    # 다른 워커의 목록
+                   []):
+            self.assertEqual(self.holds([], [self.running()], ws), {}, ws)
+        # 오래전에 끝난 실패는 상한이 지났다
+        self.assertEqual(self.holds([], [self.running()],
+                                    [self.worker(finished={"job-a-g0001": ("Failed", "2020-01-01T00:00:00Z")})]), {})
+        # 같은 잡의 새 세대가 이미 있으면 막지 않는다
+        self.assertEqual(self.holds([], [self.running(), wl("job-a-g0002", 2, "T1")],
+                                    [self.worker(finished={"job-a-g0001": ("Failed", now)})]), {})
+        # 사용자 중단: 관리 쪽에서 지워지는 중
+        stopping = self.running()
+        stopping["metadata"]["deletionTimestamp"] = "T9"
+        self.assertEqual(self.holds([], [stopping], [self.worker()]), {})
+
+    def test_gone_from_worker_is_held_up_to_the_limit(self):
+        # 워커에 Workload가 없으면 이유를 모르므로 지킨다. 처음 본 시각부터 FAILED_HOLD_SECONDS까지
+        self.setUp_gone()
+        ws = [self.worker(seen=["other"])]
+        self.assertEqual(self.holds([], [self.running()], ws), {"job-a-g0001": ("worker1", 2)})
+        (k, first), = D._worker_gone.items()
+        self.assertEqual(self.holds([], [self.running()], ws), {"job-a-g0001": ("worker1", 2)})
+        self.assertEqual(D._worker_gone, {k: first})   # 처음 본 시각을 유지
+        D._worker_gone[k] = "2020-01-01T00:00:00Z"
+        self.assertEqual(self.holds([], [self.running()], ws), {})
+        # 다시 보이면 잊는다
+        self.assertEqual(self.holds([], [self.running()], [self.worker(seen=["job-a-g0001"])]), {})
+        self.assertEqual(D._worker_gone, {})
+
+    def test_worker_failure_respects_rejection(self):
+        # 복구 거절 표시가 이미 있으면 워커에서 본 실패도 지키지 않는다
+        self.setUp_gone()
+        ws = [self.worker(finished={"job-a-g0001": ("Failed", D.kube.now_rfc3339())})]
+        self.assertEqual(self.holds([], [self.running()], ws, jobsets=[rejected_js()]), {})
+
 
 class RelocationHolds(unittest.TestCase):
     def holds(self, rrs, wls=(), clusters=None):
@@ -967,9 +1043,11 @@ class FillCapacity(unittest.TestCase):
     # ---- GPU-372: 워커가 이미 예약한 Workload, 지워지는 중인 Pod
     @staticmethod
     def worker_wl(name, gpus, cq="train-cq", reserved=True, finished=False):
+        """finished: True 또는 Finished reason 문자열"""
         conds = [{"type": "QuotaReserved", "status": "True" if reserved else "False"}]
         if finished:
-            conds.append({"type": "Finished", "status": "True"})
+            conds.append({"type": "Finished", "status": "True", "lastTransitionTime": "2026-12-08T08:00:29Z",
+                          **({"reason": finished} if isinstance(finished, str) else {})})
         return {"metadata": {"namespace": "training", "name": name},
                 "spec": {"podSets": [{"count": gpus, "template": {"spec": {"containers": [
                     {"resources": {"requests": {K.GPU: 1}}}]}}}]},
@@ -1010,6 +1088,17 @@ class FillCapacity(unittest.TestCase):
         self.assertEqual(c.reserved, {("training", "q1"): ("train-cq", 3)})
         self.assertEqual(self.asked, ["workloads", "clusterqueues"])
         self.assertEqual(c.quota_free, 1)
+
+    def test_worker_workloads_seen_and_finished(self):
+        # 실패한 잡 자리 지키기용: 워커에 있는 Workload 전부와 끝난 것의 reason·시각 (GPU-354)
+        c = self.fill_worker([self.worker_wl("q1", 3), self.worker_wl("pending", 2, reserved=False),
+                              self.worker_wl("bad", 2, finished="Failed"), self.worker_wl("ok", 1, finished="Succeeded")])
+        self.assertEqual(c.worker_seen, {("training", n) for n in ("q1", "pending", "bad", "ok")})
+        self.assertEqual(c.worker_finished, {("training", "bad"): ("Failed", "2026-12-08T08:00:29Z"),
+                                             ("training", "ok"): ("Succeeded", "2026-12-08T08:00:29Z")})
+        self.assertEqual(c.reserved, {("training", "q1"): ("train-cq", 3)})
+        with mock.patch.dict(D._reserved_warn, clear=True), self.assertLogs("dispatcher", level="WARNING"):
+            self.assertIsNone(self.fill_worker(client.ApiException(status=403, reason="Forbidden")).worker_seen)
 
     def test_queue_status_behind_workload_uses_workload_sum(self):
         # Workload에는 예약이 찍혔는데 ClusterQueue status는 아직 0 -> 3장을 예약된 것으로 센다 (같은 자리 이중 배정 방지)
