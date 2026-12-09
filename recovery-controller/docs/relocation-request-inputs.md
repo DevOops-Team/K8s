@@ -60,3 +60,15 @@ relocator가 펜싱을 쓰지 않으므로 **execute 배포는 반드시** 아�
 `devoops/old-run-stop-verified` 주석을 작성한다. raw manual 주석을 신뢰하도록 완화하지 않는다.
 relocator가 동일 증거를 반환해야 기존 HOLD→펜싱→ACK가 이어진다. 수신부는 별도 담당 구현이 필요하다.
 [계약과 IAM/운영 도구](verified-stop-evidence.md).
+
+## RR 원인 분류 (GPU-202)
+
+`category=infra`는 RR `spec.reason=infra`로 전달한다. `hardware`로 바꾸지 않는다.
+`reason`은 복구 조치 선택을 대신하지 않으며, 노드 소실의 `restartInPlace`는 기존처럼
+`spec.nodes`를 제거해 사라진 옛 노드에 고정하지 않는다. `hw→hardware`, `app→software`,
+`site→az`, `straggler→straggler` 및 Spot 우선 규칙은 유지한다.
+
+수정 전 만들어진 RR은 immutable이므로 `reason=unknown`을 소급 수정하지 않는다.
+같은 사건 재시도에서 다른 spec과 옛 배치 주석이 모두 일치할 때만 과거 unknown 표현을 허용한다.
+과거에도 알려진 legacy fault_type이 있던 요청에는 이 예외를 적용하지 않는다.
+새 요청은 infra를 기록한다. CRD·GitOps·CI 변경은 필요하지 않다.
