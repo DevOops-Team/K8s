@@ -2,6 +2,7 @@
 from integrations.relocation_inputs import PLACEMENT_MISMATCH, PLACEMENT_MISMATCH_REASONS, PLACEMENT_WAIT, placement_problem
 from recovery.evidence import assess, whole
 from recovery.policy import native_node_restart
+from recovery.hold_correlation import linked_init
 
 PLACEMENT_WAITS = frozenset({PLACEMENT_WAIT, 'complete placement for the old generation required for relocation'})
 PLACEMENT_HOLDS = PLACEMENT_WAITS | PLACEMENT_MISMATCH_REASONS
@@ -180,4 +181,6 @@ def inspect(workflow, record, now):
                 basis=('fresh classifier straggler recheck' if refreshed else
                        'operator requested policy recheck' if approved else 'registered dependencies now valid'),
                 straggler_source_id=record['straggler_recheck_source']['event_id'] if refreshed else None,
-                configuration_retry=bool(approved and record.get('failure_class') in ('INIT_NON_TRANSIENT_FAILURE', 'CONFIG_MISMATCH', 'REGISTRATION_MISSING')))
+                configuration_retry=bool(approved and (record.get('failure_class') in (
+                    'INIT_NON_TRANSIENT_FAILURE', 'CONFIG_MISMATCH', 'REGISTRATION_MISSING')
+                    or linked_init(record))))

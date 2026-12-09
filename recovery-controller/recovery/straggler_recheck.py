@@ -25,6 +25,8 @@ def scope(event):
 def effective_event(record):
     """Keep the original recovery ID/identity; only refresh classifier decision facts."""
     event = dict(record['event'])
+    from recovery.hold_correlation import retry_event
+    event = retry_event(record, event)
     source = record.get('straggler_recheck_source')
     if not isinstance(source, dict) or scope(source) != scope(event) or not is_straggler(source):
         return event

@@ -221,6 +221,10 @@ class Store:
             values['hold_reason_code'] = hold_reason_code(values.get('reason'))
             from recovery.hold_diagnostic import snapshot
             current = self.get(rid)
+            if current['state'] != 'HOLD' and expected_state is None:
+                correlated = self.correlate_hold(current, values)
+                if correlated is not None:
+                    return correlated
             if current['state'] != 'HOLD':
                 history_entry = snapshot(current, values, int(self.clock()))
                 values['hold_diagnostic'] = history_entry
@@ -261,6 +265,98 @@ class Store:
                     failure_class=values.get('failure_class', previous.get('failure_class')))), flush=True)
             return inbox_record({**previous, **values})
         return inbox_record(previous)
+
+    def correlate_hold(self, current, values):
+        """Persist one incident owner; atomically link related evidence without a HOLD transition.
+
+        The anchor also serializes two arrivals before either has saved HOLD. A
+        follower stays RECEIVED until the durable owner has finished its decision.
+        No new fencing authority or recovery request is created here.
+        """
+        from recovery.hold_correlation import group_key, related, open_hold
+        key = group_key(current, values)
+        if key is None:
+            return None
+        rid = current['event']['event_id']
+        anchor = self.table.get_item(Key={'pk': key}, ConsistentRead=True).get('Item')
+        owner = None
+        if anchor:
+            owner = self.table.get_item(Key={'pk': 'event#' + anchor['event_id']},
+                                        ConsistentRead=True).get('Item')
+            if anchor['event_id'] == rid:
+                return None
+            if (owner and owner.get('state') == 'RECEIVED'
+                    and not owner.get('hold_configuration_retry') and not owner.get('relocation_request')):
+                return current  # The first HOLD transition may still be in flight.
+            if owner and open_hold(owner):
+                if not related(current, owner):
+                    return None
+            else:
+                owner = None
+        else:
+            # Adopt an unresolved pre-upgrade HOLD once; subsequent signals use
+            # the point-read anchor, not a full inbox scan on every HOLD poll.
+            candidates = [r for r in self.records()
+                          if r['event']['event_id'] != rid and related(current, r)]
+            if len(candidates) > 1:
+                return None  # Ambiguous legacy incidents must not be silently merged.
+            if candidates:
+                owner = min(candidates, key=lambda r: (r.get('created_at', 0), r['event']['event_id']))
+        owner_id = owner['event']['event_id'] if owner else rid
+        if not anchor or anchor['event_id'] != owner_id:
+            condition = {'ConditionExpression': 'attribute_not_exists(pk)'}
+            if anchor:
+                condition = dict(ConditionExpression='event_id = :old',
+                                 ExpressionAttributeValues={':old': anchor['event_id']})
+            try:
+                self.table.put_item(Item=dict(pk=key, kind='hold-group', event_id=owner_id), **condition)
+            except Exception as exc:
+                if not self._conditional_failed(exc):
+                    raise
+                return current  # Another arrival won; reread it on the next pass.
+        if owner is None:
+            return None
+        linked = dict(values, state='IGNORED', action='NONE', reason='related_hold_evidence',
+                      related_event_id=owner_id, related_hold_reason=values.get('reason'),
+                      updated_at=int(self.clock()))
+        linked.pop('hold_reason_code', None)
+        names = {'#' + str(i): k for i, k in enumerate(linked)}
+        attrs = {':' + str(i): dynamo_value(v) for i, v in enumerate(linked.values())}
+        names['#state'] = 'state'
+        attrs[':prior'] = current['state']
+        parent_values = {':hold': 'HOLD', ':false': False, ':ids': {rid}}
+        parent_condition = ('#state = :hold AND attribute_not_exists(relocation_request) AND '
+                            '(attribute_not_exists(hold_configuration_retry) OR hold_configuration_retry = :false) AND '
+                            '(attribute_not_exists(hold_recheck_retired) OR hold_recheck_retired = :false)')
+        if 'updated_at' in owner:
+            parent_condition += ' AND updated_at = :updated'
+            parent_values[':updated'] = owner['updated_at']
+        parent_update = 'ADD related_hold_event_ids :ids'
+        from recovery.hold_correlation import family
+        if family(current['event']) == 'init':
+            parent_values[':init'] = dynamo_value(current['event'])
+            parent_update = 'SET related_init_failure = :init ' + parent_update
+        try:
+            self.table.meta.client.transact_write_items(TransactItems=[
+                {'Update': dict(TableName=self.table.name, Key={'pk': 'event#' + owner_id},
+                    UpdateExpression=parent_update,
+                    ConditionExpression=parent_condition,
+                    ExpressionAttributeNames={'#state': 'state'}, ExpressionAttributeValues=parent_values)},
+                {'Update': dict(TableName=self.table.name, Key={'pk': 'event#' + rid},
+                    UpdateExpression='SET ' + ', '.join(f'#{i} = :{i}' for i in range(len(linked))),
+                    ConditionExpression='#state = :prior',
+                    ExpressionAttributeNames=names, ExpressionAttributeValues=attrs)}])
+        except Exception as exc:
+            error = getattr(exc, 'response', {})
+            cancelled = (error.get('Error', {}).get('Code') == 'TransactionCanceledException'
+                         and any(r.get('Code') == 'ConditionalCheckFailed'
+                                 for r in error.get('CancellationReasons', []))
+                         and all(r.get('Code') in ('None', 'ConditionalCheckFailed')
+                                 for r in error.get('CancellationReasons', [])))
+            if not self._conditional_failed(exc) and not cancelled:
+                raise
+            return self.get(rid)  # Owner resumed/changed: reconcile again, never force a link.
+        return self.get(rid)
 
     def freeze_stop_evidence(self, event, proof):
         """Immutable acceptance audit. Only the controller can write this attribute."""
