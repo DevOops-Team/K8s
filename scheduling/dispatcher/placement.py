@@ -41,6 +41,10 @@ class Cluster:
     jobset_gpus: dict = field(default_factory=dict, repr=False)
     node_leaving: int = 0
     spare_leaving: int = 0
+    # 실패한 잡 자리 지키기용 (GPU-354): 워커에 있는 Workload (namespace, 이름) 전부,
+    # 그중 끝난 것 -> (Finished reason, 끝난 시각). None = 이번 루프에 워커 Workload를 못 읽음
+    worker_seen: set | None = field(default=None, repr=False)
+    worker_finished: dict = field(default_factory=dict, repr=False)
 
     def nodes_for(self, recovery: bool) -> int:
         return self.node_free + (self.spare_free if recovery else 0)
