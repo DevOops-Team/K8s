@@ -1,5 +1,5 @@
 # Git에 넣지 않는 입력
-- platform/ghcr-pull, 각 EKS training/ghcr-pull: gpu-iac의 secrets bootstrap.
+- platform/ghcr-pull: gpu-iac의 secrets bootstrap. EKS는 pull secret 없이 ECR pull-through 캐시에서 노드 역할로 받는다(GPU-401).
 - cert-manager/cloudflare-dns-api-token(api-token): gpu-iac의 secrets bootstrap.
 - kueue-system/eks-a-kubeconfig 등(kubeconfig): gpu-iac의 remote-secret bootstrap.
 - frontend-tls와 ACME 계정 Secret: cert-manager가 생성/갱신.
