@@ -12,3 +12,6 @@ HOLD_COMMAND_SIGNING_KEY로 서명을 검증하고, execute 모드·상태 버�
 운영 반영에는 이 코드의 이미지 배포가 필요하다. 데이터 DB 021/023 및 수집기 구독이
 준비된 뒤 첫 recovery.state와 v_recovery_hold_state, v_recovery_hold_requests를 확인한다.
 현재 발행 간격은 기존 snapshot_seconds(기본 30초)를 유지한다.
+
+관리자 VPN 상태 재확인은 기존 결과 토픽도 구독한다. 요청·결과만으로 재개하지 않으며,
+계약과 다른 파트 연결 범위는 [VPN 재확인](vpn-recheck.md)을 따른다.

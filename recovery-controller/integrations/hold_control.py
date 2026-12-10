@@ -11,6 +11,7 @@ from recovery.hold_reason import hold_reason_code
 REQUEST_TOPIC = 'recovery.evidence.request'
 RESULT_TOPIC = 'recovery.evidence.result'
 REPAIR = 'recheck_after_repair'
+from integrations.vpn_recheck import ACTION as VPN_RECHECK
 ACTIONS = {
  'old_placement_mismatch':'recheck_fault', 'unclassified_job_failure':'recheck_fault',
  'init_non_transient_failure':REPAIR, 'config_mismatch':REPAIR, 'registration_missing':REPAIR,
@@ -23,7 +24,7 @@ UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 WATCH = ('state','reason','event','hold_diagnostic','stopped_stage','waiting_phase','stage','budget_stage',
  'hold_recheck_request','hold_recheck_consumed','hold_recheck_retired','relocation_request','relocation_cancelled',
  'related_init_failure','init_stop_pending','init_stop_requested','init_stop_generation','init_cleanup_state',
- 'vpn_stop_pending','vpn_stop_requested','vpn_recovery_event_id','vpn_resume_approved','finalized')
+ 'vpn_stop_pending','vpn_stop_requested','vpn_recovery_event_id','vpn_resume_approved','finalized','vpn_recheck_request')
 
 def iso(now):
  return datetime.fromtimestamp(float(now),timezone.utc).isoformat().replace('+00:00','Z')
@@ -53,6 +54,8 @@ def snapshot(record):
   if linked_init(record):action=REPAIR
   if action and not (reason in CAPACITY and record.get('relocation_request')):allowed=[action]
   if record.get('init_stop_requested') and record.get('init_cleanup_state')!='STOP_CONFIRMED':allowed=[]
+  from integrations.vpn_recheck import target
+  if target(record):allowed=[] if (record.get('vpn_recheck_request') or {}).get('pending') else [VPN_RECHECK]
  result = dict(sourceEventId=event['event_id'],jobId=event.get('job_id') or '',cluster=event.get('cluster') or '',
   generation=int(event.get('generation') or 0),state=record['state'],stage=record.get('stopped_stage') or record.get('stage') or record.get('waiting_phase') or record.get('budget_stage') or record['state'],
   reasonCode=reason,holdRecordedAt=int(diagnostic.get('recorded_at') or 0),
@@ -65,6 +68,10 @@ def snapshot(record):
   result['serviceInterruption']=dict(kind='vpn',blocked=(record['state'] in (
    'RECEIVED','HOLD','CLAIMED','FENCED','REQUESTED','SUBMITTED','RESUMING')
    or (record['state']=='RECOVERED' and record.get('finalized') is not True)))
+ if record.get('vpn_recheck_request'):
+  pending=record['vpn_recheck_request']
+  result['vpnRecheck']=dict(requestId=pending['id'],pending=bool(pending.get('pending')),
+   expiresAt=int(pending['expires_at']),resultCode=pending.get('result_code'))
  return result
 
 def condition(record, fields):
@@ -130,7 +137,7 @@ class HoldControl:
   if envelope.get('type')!='recovery.evidence_recheck_requested':return
   p=envelope.get('payload',{})
   if not isinstance(p,dict):raise ValueError('invalid HOLD payload')
-  if p.get('action')!=REPAIR:return  # Classifier retains the read-only evidence request contract.
+  if p.get('action') not in (REPAIR,VPN_RECHECK):return  # Classifier retains the read-only evidence request contract.
   if len(self.signing_key)<32:raise ValueError('HOLD command signing key required')
   if (envelope.get('schema_version')!=1 or envelope.get('source')!='backend'
       or not isinstance(p,dict) or not UUID.fullmatch(str(p.get('request_id','')))
@@ -159,6 +166,9 @@ class HoldControl:
    if getattr(exc,'response',{}).get('Error',{}).get('Code')!='ConditionalCheckFailedException':raise
    old=self.store.table.get_item(Key={'pk':receipt['pk']},ConsistentRead=True)['Item']
    if old.get('digest')!=digest:raise ValueError('HOLD request UUID reused with a different scope')
+ def receive_result(self,envelope,key):
+  from integrations.vpn_recheck import receive_result
+  return receive_result(self,envelope,key,int(time.time()))
  def _decision(self,item,state,code,now):
   self.store.table.update_item(Key={'pk':item['pk']},UpdateExpression='SET #s=:next,result_code=:code,result_at=:now,published=:false',
    ConditionExpression='#s=:previous',ExpressionAttributeNames={'#s':'state'},
@@ -167,6 +177,9 @@ class HoldControl:
  def process(self,item,now):
   command=item['command'];p=command['payload']
   current=self.store.table.get_item(Key={'pk':'event#'+p['source_event_id']},ConsistentRead=True).get('Item')
+  if p['action']==VPN_RECHECK:
+   from integrations.vpn_recheck import process
+   return process(self,item,current,now)
   if item['state']=='accepted':
    if current and current.get('hold_recheck_consumed')==p['request_id']:return self._decision(item,'consumed','recheck_consumed',now)
    if (not current or (current.get('hold_recheck_request') or {}).get('id')!=p['request_id']
@@ -207,9 +220,11 @@ class HoldControl:
   result=dict(event_id='hold-recheck-controller/'+p['request_id']+'/'+item['state'],
    schema_version=1,type='recovery.hold_recheck_result',source='recovery-controller',occurred_at=iso(item['result_at']),
    job_id=e['job_id'],generation=int(e['generation']),cluster=e['cluster'],
-   payload=dict(request_id=p['request_id'],source_event_id=p['source_event_id'],action=REPAIR,
+   payload=dict(request_id=p['request_id'],source_event_id=p['source_event_id'],action=p['action'],
     request_state=item['state'],result_code=item['result_code'],state_version=int(p['state_version']),
     hold_recorded_at=int(p['hold_recorded_at']),reason_code=p['reason_code']))
+  if (item.get('vpn_result') or {}).get('new_event_id'):
+   result['payload']['new_event_id']=item['vpn_result']['new_event_id']
   self._emit(self.settings['result_topic'],e['job_id'],result)
   self.store.table.update_item(Key={'pk':item['pk']},UpdateExpression='SET published=:true',
    ConditionExpression='#s=:state',ExpressionAttributeNames={'#s':'state'},
