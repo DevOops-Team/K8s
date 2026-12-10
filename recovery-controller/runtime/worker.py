@@ -139,7 +139,8 @@ def _run(config, stop, health, tracer):
     hold_thread.start()
     consumer.list_topics(topic=config['fault_topic'],timeout=10)
     health['kafka_connected']=True
-    consumer.subscribe([config['fault_topic'], JOB_LIFECYCLE_TOPIC, hold_control.settings['request_topic']])
+    consumer.subscribe(list(dict.fromkeys([config['fault_topic'], JOB_LIFECYCLE_TOPIC,
+        hold_control.settings['request_topic'], hold_control.settings['result_topic']])))
     try:
         while not stop.is_set():
             msg=consumer.poll(1)
@@ -147,6 +148,9 @@ def _run(config, stop, health, tracer):
             if msg.error(): raise RuntimeError('Kafka poll failed')
             if msg.topic() == hold_control.settings['request_topic']:
                 accept_hold_message(consumer, hold_control, msg)
+                continue
+            if msg.topic() == hold_control.settings['result_topic']:
+                accept_hold_message(consumer, hold_control, msg, result=True)
                 continue
             # Unknown fault clusters are durable HOLD inputs. Malformed stop inputs
             # are rejected at intake, while storage failures stay uncommitted.
@@ -163,7 +167,7 @@ def _run(config, stop, health, tracer):
 
 
 
-def accept_hold_message(consumer, control, msg):
+def accept_hold_message(consumer, control, msg, *, result=False):
     """Commit durable commands and invalid inputs; retry infrastructure failures."""
     try:
         envelope = json.loads(msg.value())
@@ -171,7 +175,7 @@ def accept_hold_message(consumer, control, msg):
             raise ValueError('HOLD envelope must be an object')
         key = msg.key()
         key = key.decode('utf-8') if isinstance(key, bytes) else key
-        control.receive(envelope, key)
+        (control.receive_result if result else control.receive)(envelope, key)
     except (ValueError, UnicodeDecodeError) as exc:
         print(json.dumps(dict(component='hold-control-intake', result='rejected',
                               reason=str(exc))), flush=True)

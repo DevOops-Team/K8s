@@ -118,6 +118,8 @@ def reconcile_legacy(workflow, record, now):
         evidence = event.get('site_evidence') or {}
         if not isinstance(evidence, dict) or evidence.get('recovers_event_id') != record['event']['event_id']:
             continue
+        if (event.get('recheck_request_id') is not None or event.get('source_event_id') is not None) and not other.get('vpn_recheck_validated'):
+            continue  # A rejected/expired manual result cannot bypass receipt validation via history.
         at = timestamp(evidence.get('observed_at'))
         if (at is not None and at <= now + 30 and other.get('state') in ('RECEIVED', 'IGNORED')
                 and recovered(event, record['event'], at)):
@@ -148,6 +150,12 @@ def receive_recovery(workflow, record, now):
         return workflow.store.save(rid, state='IGNORED', action='NONE', reason='vpn_recovery_target_missing')
     if not recovered(event, original['event'], now):
         return workflow.store.save(rid, state='IGNORED', action='NONE', reason='vpn_recovery_evidence_invalid')
+    from integrations.vpn_recheck import event_problem
+    problem = event_problem(workflow.store, event, now)
+    if problem:
+        return workflow.store.save(rid, state='IGNORED', action='NONE', reason=problem)
+    if event.get('recheck_request_id') is not None:
+        workflow.store.save(rid, vpn_recheck_validated=True)
     if original['state'] == 'RECEIVED':
         return workflow.store.save(rid, vpn_link_next_at=now + 5)
     if original.get('vpn_stop_pending') and not original.get('vpn_stop_requested'):
