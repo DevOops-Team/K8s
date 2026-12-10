@@ -137,6 +137,18 @@ class WorkerStopInput:
     def __init__(self, store, api, clock=time.time):
         self.store, self.api, self.clock = store, api, clock
 
+    def connection_ready(self, event, namespace='training'):
+        """Exercise the actual TLS/token endpoint and both required list permissions."""
+        cluster = event['cluster']
+        try:
+            before = self.api.credential_version(cluster) if isinstance(self.api, WorkerAPI) else None
+            self._items(cluster, f'/apis/kueue.x-k8s.io/v1beta2/namespaces/{namespace}/workloads', 'WorkloadList')
+            self._items(cluster, f'/api/v1/namespaces/{namespace}/pods', 'PodList')
+            after = self.api.credential_version(cluster) if isinstance(self.api, WorkerAPI) else None
+            return hashlib.sha256(repr(before).encode()).hexdigest() if before == after else None
+        except (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError):
+            return None
+
     def _items(self, cluster, path, kind):
         status, result = self.api.get(cluster, path)
         if (status != 200 or not isinstance(result, dict) or result.get('kind') != kind

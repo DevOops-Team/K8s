@@ -1,5 +1,7 @@
 """Finite HOLD reason labels; raw errors and identifiers never become Prometheus labels."""
 _CODES = {
+    'vpn_management_path_down': 'vpn_management_path_down',
+    'vpn_execution_identity_missing': 'vpn_execution_identity_missing',
     'restart blocked by non-transient init failure': 'init_non_transient_failure',
     'HOLD': 'classifier_hold',
     'init configuration mismatch requires correction': 'config_mismatch',

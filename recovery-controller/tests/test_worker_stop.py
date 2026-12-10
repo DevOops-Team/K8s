@@ -34,6 +34,15 @@ class WorkerStopTests(unittest.TestCase):
         kind = 'WorkloadList' if path.endswith('/workloads') else 'PodList'
         return 200, dict(kind=kind, metadata={}, items=[])
 
+    def test_vpn_connection_probe_requires_authenticated_complete_lists(self):
+        self.assertIsInstance(self.input.connection_ready(self.event), str)
+        self.api.get.side_effect = lambda cluster, path: (403, None)
+        self.assertIsNone(self.input.connection_ready(self.event))
+        self.api.get.side_effect = lambda cluster, path: (200, dict(kind='PodList', metadata={'continue':'more'}, items=[]))
+        self.assertIsNone(self.input.connection_ready(self.event))
+        self.api.get.side_effect = TimeoutError
+        self.assertIsNone(self.input.connection_ready(self.event))
+
     def echo(self, evidence):
         self.request['status']['recoveryProgress'] = dict(
             schemaVersion=1, requestId='fault-1', jobId='j1', fromGeneration=2, toGeneration=3,

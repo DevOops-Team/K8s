@@ -94,7 +94,11 @@ class Store:
         names = {'#state': 'state', '#reason': 'reason'}
         args = {':held': 'HOLD', ':reason': record.get('reason')}
         condition = '#state=:held AND #reason=:reason'
-        for field in ('hold_recheck_request', 'hold_recheck_consumed', 'straggler_recheck_source', 'straggler_recheck_consumed'):
+        fields = ('hold_recheck_request', 'hold_recheck_consumed', 'straggler_recheck_source', 'straggler_recheck_consumed')
+        if record.get('vpn_stop_pending'):
+            fields += ('vpn_recovery_event_id', 'vpn_latest_down_event_id', 'vpn_stable_since',
+                       'vpn_connection_identity', 'vpn_resume_approved', 'explicit_cancel_request')
+        for field in fields:
             if field in record:
                 name, value = '#' + field, ':' + field
                 names[name] = field
@@ -601,13 +605,34 @@ class Store:
         if not stop_required(event) or decision(event)['failure_class'] not in (
                 'INIT_NON_TRANSIENT_FAILURE', 'CONFIG_MISMATCH'):
             raise RecoveryBlocked('identified permanent init failure required')
+        return self._stop_execution_for_hold(event, 'init_failure_stop')
+
+    def stop_vpn_execution(self, event):
+        from recovery.vpn_hold import down
+        current = self.fencing_record(event['job_id'])
+        marker = current.get('vpn_failure_stop') or {}
+        replay = (marker.get('event_id') == event['event_id'] and marker.get('jobset_uid') == event.get('jobset_uid')
+                  and current.get('generation') == event['generation'] + 1)
+        if not replay and not down(event, self.clock()):
+            raise RecoveryBlocked('fresh confirmed VPN down evidence required')
+        return self._stop_execution_for_hold(event, 'vpn_failure_stop')
+
+    def _stop_execution_for_hold(self, event, marker_field):
+        from recovery.init_failure import verified_identity
+        if marker_field not in ('init_failure_stop', 'vpn_failure_stop'):
+            raise ValueError('unsupported stop marker')
         old, rid = event['generation'], event['event_id']
         for attempt in range(2):
             current = self.fencing_record(event['job_id'])
-            marker = current.get('init_failure_stop') or {}
+            marker = current.get(marker_field) or {}
             if (marker.get('from_generation') == old and marker.get('jobset_uid') == event['jobset_uid']
                     and marker.get('cluster') == event['cluster'] and current.get('generation') == old + 1):
+                if marker_field == 'vpn_failure_stop' and marker.get('event_id') != rid:
+                    raise RecoveryBlocked('another VPN incident holds execution authority')
                 return dict(generation=old + 1, stop_event_id=marker['event_id'])
+            if marker_field == 'vpn_failure_stop' and (current.get('owner') != event['cluster']
+                    or current.get('rejected_generation') == old):
+                raise RecoveryBlocked('VPN execution owner/rejection prevents stop')
             if not verified_identity(event, current, self.placement(event['job_id'])):
                 raise RecoveryBlocked('verified current init JobSet identity required')
             previous = current.get('recovery_id')
@@ -634,13 +659,21 @@ class Store:
                 owner = '#owner = :source'
             else:
                 values.pop(':source')
+            stop_fields = 'stop_wait_started_at = :now, stop_wait_deadline = :deadline '
+            remove_fields = '#owner, new_jobset_uid, init_failure_resume_authorized, vpn_resume_authorized'
+            if marker_field == 'vpn_failure_stop':
+                # No RR exists during VPN HOLD. Start its immutable stop window
+                # only at the first authorized post-restoration submission.
+                stop_fields = ''
+                values.pop(':deadline')
+                remove_fields += ', stop_wait_started_at, stop_wait_deadline'
             try:
                 self.fencing.update_item(Key={'job_id': event['job_id']},
                     UpdateExpression=('SET generation = :new, recovery_id = :rid, recovery_from_gen = :old, '
                         'recovery_to_gen = :new, recovery_phase = :phase, recovery_updated_at = :now, '
                         'recovery_resume_gen = :resume_gen, recovery_resume_step = :resume, '
-                        'init_failure_stop = :marker, stop_wait_started_at = :now, stop_wait_deadline = :deadline '
-                        'REMOVE #owner, new_jobset_uid, init_failure_resume_authorized'),
+                        f'{marker_field} = :marker' + (', ' + stop_fields if stop_fields else ' ')
+                        + 'REMOVE ' + remove_fields),
                     ConditionExpression='generation = :old AND (' + owner + ') AND (' + lock + ')',
                     ExpressionAttributeNames={'#owner': 'owner'}, ExpressionAttributeValues=values)
                 return dict(generation=old + 1, stop_event_id=rid)
@@ -649,10 +682,41 @@ class Store:
                     raise
         raise AssertionError('unreachable')
 
+    def authorize_vpn_stop_retry(self, event, current):
+        marker = current.get('vpn_failure_stop') or {}
+        if not marker or marker.get('event_id') != current.get('recovery_id') or current.get('vpn_resume_authorized') is True:
+            return current
+        record = self.get(event['event_id'])
+        if (record.get('vpn_resume_approved') is not True or not record.get('vpn_recovery_event_id')
+                or marker.get('event_id') != event['event_id']
+                or marker.get('from_generation') != event['generation']
+                or marker.get('cluster') != event['cluster']):
+            raise RecoveryBlocked('VPN restart requires linked recovery and verified worker connectivity')
+        if current.get('recovery_resume_gen') is None:
+            raise RecoveryBlocked('VPN restart requires an approved checkpoint')
+        if int(current.get('retry_count', 0)) >= self.max_recovery_attempts:
+            raise RetryLimitReached(f'automatic recovery limit reached ({self.max_recovery_attempts})')
+        self.fencing.update_item(Key={'job_id': event['job_id']},
+            UpdateExpression=('SET vpn_resume_authorized = :yes, '
+                'retry_count = if_not_exists(retry_count, :zero) + :one, '
+                'recovery_attempts_total = if_not_exists(recovery_attempts_total, :count) + :one, '
+                'stop_wait_started_at = :started, stop_wait_deadline = :deadline'),
+            ConditionExpression=('generation = :new AND recovery_id = :rid AND recovery_phase = :phase '
+                'AND vpn_failure_stop = :marker AND attribute_not_exists(vpn_resume_authorized) '
+                'AND attribute_not_exists(#owner) '
+                'AND (attribute_not_exists(retry_count) OR retry_count < :limit)'),
+            ExpressionAttributeNames={'#owner': 'owner'},
+            ExpressionAttributeValues={':yes': True, ':zero': 0, ':one': 1,
+                ':count': current.get('retry_count', 0), ':new': event['generation'] + 1,
+                ':rid': event['event_id'], ':phase': 'GENERATION_ADVANCED',
+                ':marker': marker, ':limit': self.max_recovery_attempts,
+                ':started': int(self.clock()), ':deadline': int(self.clock()) + self.stop_timeout_seconds})
+        return self.fencing_record(event['job_id'])
+
     def authorize_init_stop_retry(self, event, current):
         """Consume one retry only after the existing scoped repair approval."""
         marker = current.get('init_failure_stop') or {}
-        if not marker or current.get('init_failure_resume_authorized') is True:
+        if not marker or marker.get('event_id') != current.get('recovery_id') or current.get('init_failure_resume_authorized') is True:
             return current
         record = self.get(event['event_id'])
         if (marker.get('event_id') != event['event_id'] or marker.get('from_generation') != event['generation']
@@ -713,6 +777,7 @@ class Store:
             self.require_restart_policy(metadata, current.get('recovery_resume_gen', current.get('approved_gen')))
             self.require_usable_checkpoint(event['job_id'], current.get('recovery_resume_gen'), current.get('recovery_resume_step', 0))
             current = self.authorize_init_stop_retry(event, current)
+            current = self.authorize_vpn_stop_retry(event, current)
             phase = current.get('recovery_phase')
             if phase == 'CLAIMED':
                 return self.advance_generation(event, metadata, current)

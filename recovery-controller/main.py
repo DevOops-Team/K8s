@@ -55,6 +55,9 @@ def validate_config(config):
     if stop_config(config.get('verified_stop_input'))['enabled'] and not relocation_status['enabled']:
         raise ValueError('verified stop input requires relocation status input and execute mode')
     from integrations.worker_stop import worker_stop_config
+    from recovery.vpn_hold import config as vpn_config
+    if vpn_config(config.get('vpn_hold'))['enabled'] and not worker_stop_config(config.get('worker_stop_input'))['enabled']:
+        raise ValueError('VPN automatic restart requires the authenticated worker stop API')
     if worker_stop_config(config.get('worker_stop_input'))['enabled'] and not relocation_status['enabled']:
         raise ValueError('worker stop input requires relocation status input and execute mode')
     from integrations.self_fence import self_fence_config

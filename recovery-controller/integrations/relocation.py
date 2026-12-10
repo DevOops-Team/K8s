@@ -133,6 +133,9 @@ class RelocationClient:
         """Use the existing stop barrier, withholding its ACK until repair approval."""
         return self.submit(event, 'restartInPlace')
 
+    def vpn_worker_ready(self, event):
+        return self.worker_stop_input.connection_ready(event, self.namespace) if self.worker_stop_input else None
+
     def refresh_for_hold(self, event, name):
         self.refresh(event, name, allow_submission=False)
         # Self-fencing proves trainer termination, not Kubernetes GPU release.

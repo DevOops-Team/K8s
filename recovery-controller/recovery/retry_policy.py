@@ -123,6 +123,13 @@ class Runner:
         cancelled = apply(self, record, now)
         if cancelled is not None:
             return cancelled
+        if not monitoring_hold:
+            from recovery.vpn_hold import reconcile as vpn_reconcile
+            vpn = vpn_reconcile(self.workflow, record, now)
+            if vpn is not None:
+                record = vpn
+                if record['state'] in ('HOLD', 'IGNORED', 'RECEIVED'):
+                    return record
         if record['event'].get('lifecycle_type') == 'job.failed':
             from recovery.job_failed import reconcile
             return reconcile(self, record, now)

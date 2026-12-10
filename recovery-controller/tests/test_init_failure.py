@@ -55,6 +55,8 @@ class ConnectedStore(MemoryStore):
         return self.adapter.context(signal, recovering=recovering)
     def stop_init_execution(self, signal):
         return self.adapter.stop_init_execution(signal)
+    def stop_vpn_execution(self, signal):
+        return self.adapter.stop_vpn_execution(signal)
     def claim(self, signal):
         return self.adapter.claim(signal)
     def require_restart_policy(self, metadata, resume_gen):
