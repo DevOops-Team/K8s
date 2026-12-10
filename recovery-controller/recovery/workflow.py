@@ -129,6 +129,8 @@ class Workflow:
         lookup = getattr(self.executor, 'action_for', None)
         if record.get('relocation_request') and callable(lookup):
             existing = lookup(record['event'], record['relocation_request'])
+            if existing == 'stopAndRelease' and record.get('init_stop_requested'):
+                return 'RETRY_GROUP'  # Repair resumes this immutable cleanup RR after approval.
             reverse = {value: key for key, value in RELOCATION_ACTIONS.items()}
             if isinstance(existing, str) and existing in reverse:
                 return reverse[existing]

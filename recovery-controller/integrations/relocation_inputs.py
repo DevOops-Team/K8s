@@ -44,6 +44,9 @@ class RelocationInputs:
     def __init__(self, store, s3):
         self.store, self.s3 = store, s3
 
+    def prepare_stop_request(self, event):
+        self.store.prepare_init_cleanup_request(event)
+
     def __call__(self, event):
         """Return verified recovery inputs, including the old generation placement."""
         fence = self.store.fencing_record(event['job_id'])

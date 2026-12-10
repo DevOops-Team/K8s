@@ -72,3 +72,14 @@ relocator가 동일 증거를 반환해야 기존 HOLD→펜싱→ACK가 이어�
 같은 사건 재시도에서 다른 spec과 옛 배치 주석이 모두 일치할 때만 과거 unknown 표현을 허용한다.
 과거에도 알려진 legacy fault_type이 있던 요청에는 이 예외를 적용하지 않는다.
 새 요청은 infra를 기록한다. CRD·GitOps·CI 변경은 필요하지 않다.
+
+## 중단 후 새 RR (GPU-349 / GPU-410)
+
+S3 403·확인된 init 설정 오류는 stopAndRelease로 정리한다. GPU 자리 예약 없이 옛 관리 JobSet을
+내려 MultiKueue 정리를 유도하고 실제 워커 소멸을 복컨이 확인한다. 수정 승인 전 첫 ACK를
+보류하며 재제출하지 않는다. 승인 후 같은 RR·toGeneration으로 재제출한다.
+
+중단과 RR 생성 사이 시간이 길 수 있으므로 최초 새 RR 생성 전 stop_wait_started_at/
+stop_wait_deadline을 현재 시각 기준으로 한 번 고정한다. 생성 응답 유실에도 재사용한다.
+기존 RR spec·마감은 수정하지 않는다. 이미 Held인 요청은 일반 worker-stop 주석 대상이 아니며
+검증된 old-run-stop-verified가 필요하다. 자기 펜싱 보고는 다른/new RR 증거로 재사용하지 않는다.
