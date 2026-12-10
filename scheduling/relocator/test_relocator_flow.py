@@ -127,6 +127,25 @@ class Resubmit(unittest.TestCase):
         self.assertNotIn(K.ANN_PREFERRED, ann)
         self.assertIn("worker1", ann[K.ANN_EXCLUDE].split(','))
 
+    def test_stop_and_release_waits_for_repair_approval(self):
+        # 권한·설정 오류 HOLD(GPU-410): 컨트롤러가 수정 승인 전까지 첫 ACK를 주지 않는다 -> 재제출 없이 대기
+        co = FakeCO()
+        relocator.resubmit(ctx(co, action="stopAndRelease", **stopped()))
+        self.assertEqual(co.created, [])
+        self.assertIn("수정 대기", co.status["message"])
+        self.assertEqual(co.status["recoveryProgress"]["phase"], "OLD_RUN_STOPPED")   # 종료 증거는 그대로 둔다
+        self.assertEqual(co.status["recoveryProgress"]["oldRunStopEvidence"], EVIDENCE)
+
+    def test_stop_and_release_resubmits_on_ack_without_preference(self):
+        co = FakeCO()
+        relocator.resubmit(ctx(co, action="stopAndRelease", annotations=ACK,
+                               spec={"nodes": [{"name": "gpu-node-1"}]}, **stopped()))
+        self.assertEqual(co.created[0]["metadata"]["name"], "job-abc-g0002")
+        self.assertEqual(co.status["recoveryProgress"]["phase"], "NEW_RUN_SUBMITTED")
+        ann = co.created[0]["metadata"]["annotations"]
+        self.assertNotIn(K.ANN_PREFERRED, ann)   # 노드·클러스터 문제가 아니므로 원래 클러스터·옛 노드를 고집하지 않는다
+        self.assertEqual(co.status["pinnedNodes"], [])
+
     def test_409_same_recovery_is_adopted(self):
         co = FakeCO(existing={"metadata": {"name": "job-abc-g0002", "uid": "uid-old",
                                            "annotations": {K.ANN_RECOVERY_ID: "r1"}}})
@@ -228,6 +247,16 @@ class Cancel(unittest.TestCase):
         x = ctx(co, annotations={K.ANN_CANCEL: "superseded", **ACK}, **status)
         relocator.step(x, [x.rr])
         return co
+
+    def test_action_is_checked_before_cancel(self):
+        # stopAndRelease는 받는 action, 모르는 action은 거부 (복구 컨트롤러 #175는 GPU-349)
+        co = FakeCO()
+        x = ctx(co, action="stopAndRelease", annotations={K.ANN_CANCEL: "superseded"})
+        relocator.step(x, [x.rr])
+        self.assertEqual(co.status["phase"], "Cancelled")
+        x = ctx(FakeCO(), action="stopForRepair", annotations={K.ANN_CANCEL: "superseded"})
+        with self.assertRaises(PermissionError):
+            relocator.step(x, [x.rr])
 
     def test_withdraws_own_new_jobset(self):
         co = self.run_step(FakeCO(existing={"metadata": {"name": "job-abc-g0002", "uid": "uid-new",
@@ -472,6 +501,13 @@ class Isolate(unittest.TestCase):
     def test_move_to_spare_without_source_fails(self):
         with self.assertRaises(PermissionError):
             self.isolate(FakeCO(), "moveToSpare", sourceCluster=None)
+
+    def test_stop_and_release_isolates_nothing(self):
+        # 격리 대상이 spec에 있어도 cordon·펜싱하지 않는다 (워커·MultiKueueCluster 접근 없음)
+        co = FakeCO()
+        self.isolate(co, "stopAndRelease", excludeNodes=["gpu-node-1"], excludeClusters=["worker2"])
+        self.assertEqual(co.cluster_patches, [])
+        self.assertIn("isolatedAt", co.status)
 
     def test_restart_in_place_isolates_nothing(self):
         co = FakeCO()
