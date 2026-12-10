@@ -736,7 +736,8 @@ class FailedHolds(unittest.TestCase):
         self.assertEqual(self.holds([accepted], [failed("job-a-g0001", 4)]), {"job-a-g0002": ("worker1", 4)})
 
     def test_leaving_or_ended_requests_do_not_hold(self):
-        for r in (pending_rr(action="evacuateCluster"), pending_rr(phase="Failed"), pending_rr(phase="Done"),
+        for r in (pending_rr(action="evacuateCluster"), pending_rr(action="stopAndRelease"),
+                  pending_rr(phase="Failed"), pending_rr(phase="Done"),
                   pending_rr(phase="Duplicate"), pending_rr(phase="Cancelled")):
             self.assertEqual(self.holds([r], [failed("job-a-g0001", 4)]), {}, r)
         # 다른 잡의 요청은 상관없다
@@ -934,6 +935,8 @@ class RelocationHolds(unittest.TestCase):
 
     def test_leaving_actions_and_finished_requests_do_not_hold(self):
         self.assertEqual(self.holds([rr("evacuateCluster")]), {})
+        # 권한·설정 오류 HOLD 정리(GPU-410): 수정될 때까지 재제출이 없으니 자리를 지키지 않는다
+        self.assertEqual(self.holds([rr("stopAndRelease"), rr("stopAndRelease", stoppedAt=D.kube.now_rfc3339())]), {})
         self.assertEqual(self.holds([rr(phase="Done"), rr(phase="Failed"), rr(phase="Duplicate"), rr(phase="Cancelled")]), {})
 
     def test_not_before_isolation_or_without_source(self):

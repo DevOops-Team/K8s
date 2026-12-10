@@ -28,7 +28,7 @@ relocator는 4번의 확인 주석이 붙기 전에는 새 세대를 내지 않�
 | --- | --- | --- |
 | `requestId` | string | 펜싱 표 `recovery_id` (기존) |
 | `jobRef` | string | `training/job-{id}-g{옛 세대 4자리}` (기존) |
-| `action` | enum | `restartInPlace` · `moveToSpare` · `evacuateCluster` (기존) |
+| `action` | enum | `restartInPlace` · `moveToSpare` · `evacuateCluster` (기존) · `stopAndRelease` (권한·설정 오류 HOLD, 아래 절) |
 | `excludeNodes` | array string | moveToSpare: `sourceCluster`에서 cordon·taint할 노드 (기존). 격리할 때 노드 주석 `devoops/faulty-reason`(= `reason`)·`devoops/faulty-at`·`devoops/faulty-by`(= 이 요청)를 같이 남긴다. 먼저 격리한 요청의 기록은 덮어쓰지 않는다(GPU-341) |
 | `excludeClusters` | array string | evacuateCluster: 펜싱할 클러스터, 재제출본도 피한다. evacuateCluster인데 비었으면 접수 단계 `Failed`. 없는 MultiKueueCluster면 격리 단계 `Failed`. 펜싱할 때 MultiKueueCluster에 이번 회차 기록(`devoops/fenced-at`, 이 요청을 더한 `devoops/fenced-requests`)을 남기고, 붙인 쪽 표시에 `relocator`를 더한다(GPU-341). 디스패처는 이 회차 요청 전부에 `devoops/recovery-stop-recorded`와 이 클러스터를 덮는 종료 증거가 있고 워커가 정상이면 펜싱을 푼다(`scheduling/README.md` 펜싱 자동 해제) |
 | `reason` | string | 기존 그대로 |
@@ -319,6 +319,19 @@ relocator가 `moveToSpare`로 격리한 노드를 원인에 따라 검사하고,
 | IAM | relocator 역할·Roles Anywhere profile·인증서를 다시 만든다. 권한은 `ec2:TerminateInstances` 하나, 조건 `aws:ResourceTag/eks:nodegroup-name`이 학습·예비 노드그룹일 때만. `ec2:DescribeInstances`·`eks:DescribeCluster`는 필요 없다 | 인프라 |
 | 워커 RBAC | relocator SA에 `monitoring` 네임스페이스 `batch/jobs` create·get, `pods` list, `configmaps` get(`gpu-check-job-template`) 추가. `relocator-nodes`(nodes get/list/patch)는 그대로 | 인프라 |
 | 검사 Job 틀 | ConfigMap `monitoring/gpu-check-job-template` 배포 | 모니터링 |
+
+## 권한·설정 오류 HOLD 정리 `stopAndRelease` (GPU-410)
+
+복구 컨트롤러가 비일시적 init 실패(S3 403 등)·설정 불일치로 HOLD한 잡의 실행을 내려 GPU를 돌려주는 요청이다.
+수정을 사람이 해야 해서 재제출을 바로 하지 않는다. 판단·재개 승인은 복구 컨트롤러 몫이다(복구 컨트롤러 쪽은 GPU-349, #175).
+
+- 접수·옛 잡 삭제·종료 증거·`OLD_RUN_STOPPED`는 다른 action과 같다. spec에 `excludeNodes`·`excludeClusters`가 있어도 격리하지 않는다.
+- 복구 컨트롤러는 펜싱 표에 `OLD_RUN_STOPPED`를 기록해도 수정·재검토 승인 전에는 첫 ACK(`devoops/recovery-stop-recorded`)를 붙이지 않는다. relocator는 그동안 재제출하지 않고 phase `Executing`, message "수정 대기"로 둔다(기한 없음).
+- 승인 뒤 첫 ACK가 오면 같은 요청으로 재제출한다. 세대는 이 요청의 `toGeneration` 그대로다. 원래 클러스터·옛 노드를 선호하지 않는다(`spec.nodes`가 있어도 무시). 이후 두 번째 ACK·입장 확인은 다른 action과 같다.
+- 디스패처는 이 action을 자리 지키기(`RELOCATION_HOLD_SECONDS`·`FAILED_HOLD_SECONDS`) 대상으로 보지 않는다. 옛 잡 GPU는 바로 다른 잡이 쓸 수 있다.
+- 취소 주석은 다른 action과 같이 처리한다. 사용자 중단·운영자 취소로 끝내면 같은 요청으로 재개할 수 없다.
+
+배포: Gitops RR CRD(`crd-relocationrequest.yaml`) `spec.action` enum에 `stopAndRelease` 추가 → relocator → 복구 컨트롤러가 이 action으로 요청 생성. relocator가 먼저 바뀌지 않으면 요청이 `Failed`(지원하지 않는 action)가 된다.
 
 ## NEW_RUN_SUBMITTED 두 번째 ACK (GPU-351)
 
