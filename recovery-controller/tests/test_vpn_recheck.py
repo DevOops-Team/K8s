@@ -152,6 +152,9 @@ class VPNRecheckTests(unittest.TestCase):
             item = self.control.process(self.item(), NOW)
             self.assertEqual(item['state'], 'rejected')
             self.assertNotIn('vpn_dispatch', item)
+            feedback = snapshot(self.current())['vpnRecheck']
+            self.assertEqual(feedback['resultCode'], 'hold_changed')
+            self.assertFalse(feedback['pending'])
 
     def test_duplicate_request_has_same_dispatch_and_conflicting_uuid_is_rejected(self):
         first = self.accept()
@@ -225,7 +228,7 @@ class VPNRecheckTests(unittest.TestCase):
         self.setUp()
         self.control.execute = False
         self.assertEqual(self.accept()['result_code'], 'execute_mode_required')
-        self.assertFalse(self.current().get('vpn_recheck_request'))
+        self.assertEqual(self.current()['vpn_recheck_request']['result_code'], 'execute_mode_required')
 
     def test_expired_accepted_request_releases_latch_without_releasing_hold(self):
         self.accept()
@@ -278,6 +281,15 @@ class VPNRecheckTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             accept_hold_message(consumer, control, msg, result=True)
         consumer.commit.assert_not_called()
+    def test_early_rejection_cannot_overwrite_another_pending_request(self):
+        first = self.accept()
+        wrong = copy.deepcopy(first)
+        wrong['command']['payload']['request_id'] = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+        wrong['state'] = 'rejected'
+        vpn.release_latch(self.control, wrong, 'hold_changed', NOW+1)
+        self.assertEqual(self.current()['vpn_recheck_request']['id'], RID)
+        self.assertTrue(self.current()['vpn_recheck_request']['pending'])
+
 
 class VPNNormalizationIntegrationTests(unittest.TestCase):
     def flow(self, stopped=False):
@@ -326,3 +338,4 @@ class VPNNormalizationIntegrationTests(unittest.TestCase):
         self.assertEqual(case.store.fencing.item['generation'], 2)
         self.assertEqual(case.requests.calls[0][1], 'restartInPlace')
         self.assertEqual(case.store.fencing.item['retry_count'], 1)
+

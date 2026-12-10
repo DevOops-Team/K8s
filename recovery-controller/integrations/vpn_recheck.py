@@ -71,14 +71,34 @@ def release_latch(control, item, code, now):
     current = control.store.table.get_item(Key={'pk': 'event#' + p['source_event_id']},
                                           ConsistentRead=True).get('Item')
     latch = (current or {}).get('vpn_recheck_request') or {}
-    if latch.get('id') != p['request_id'] or not latch.get('pending'):
-        return
-    replacement = dict(latch, pending=False, result_code=code, completed_at=now)
+    values = {':old': latch}
+    condition = 'vpn_recheck_request=:old'
+    if latch.get('id') == p['request_id']:
+        if not latch.get('pending'):
+            return
+        replacement = dict(latch, pending=False, result_code=code, completed_at=now)
+    else:
+        # A version/scope rejection may happen before the pending latch exists.
+        # Publish read-only feedback through recovery.state as well as the result
+        # outbox: Data 023's request view does not recognize this new action.
+        command = item['command']
+        event = (current or {}).get('event') or {}
+        if (not current or not target(current) or latch.get('pending')
+                or item.get('state') not in ('rejected', 'expired')
+                or p['requested_at'] > now + 30
+                or latch.get('requested_at', 0) >= p['requested_at']
+                or any(event.get(k) != command.get(k) for k in ('job_id', 'generation', 'cluster'))):
+            return
+        replacement = dict(id=p['request_id'], pending=False, result_code=code,
+            requested_at=p['requested_at'], expires_at=p['expires_at'], actor=p['actor'], completed_at=now)
+        if not latch:
+            condition = 'attribute_exists(pk) AND attribute_not_exists(vpn_recheck_request)'
+            values = {}
+    values[':next'] = replacement
     try:
         control.store.table.update_item(Key={'pk': 'event#' + p['source_event_id']},
-            UpdateExpression='SET vpn_recheck_request=:next',
-            ConditionExpression='vpn_recheck_request=:old',
-            ExpressionAttributeValues={':old': latch, ':next': replacement})
+            UpdateExpression='SET vpn_recheck_request=:next', ConditionExpression=condition,
+            ExpressionAttributeValues=values)
     except Exception as exc:
         if not control.store._conditional_failed(exc):
             raise
