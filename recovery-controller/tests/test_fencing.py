@@ -27,18 +27,26 @@ class FencingTable:
     def update_item(self,**kw):
         self.calls.append(kw)
         values=kw['ExpressionAttributeValues']
-        if 'init_failure_stop = :marker' in kw['UpdateExpression']:
+        if any(k + ' = :marker' in kw['UpdateExpression'] for k in ('init_failure_stop', 'vpn_failure_stop')):
+            marker_field = 'vpn_failure_stop' if 'vpn_failure_stop = :marker' in kw['UpdateExpression'] else 'init_failure_stop'
             assert self.item['generation'] == values[':old']
             self.item.update(generation=values[':new'], recovery_id=values[':rid'],
                 recovery_from_gen=values[':old'], recovery_to_gen=values[':new'],
                 recovery_phase=values[':phase'], recovery_resume_gen=values[':resume_gen'],
-                recovery_resume_step=values[':resume'], init_failure_stop=values[':marker'])
-            self.item.update(stop_wait_started_at=values[':now'], stop_wait_deadline=values[':deadline'])
-            for key in ('owner', 'new_jobset_uid', 'init_failure_resume_authorized'):
+                recovery_resume_step=values[':resume'], **{marker_field: values[':marker']})
+            if ':deadline' in values:
+                self.item.update(stop_wait_started_at=values[':now'], stop_wait_deadline=values[':deadline'])
+            else:
+                self.item.pop('stop_wait_started_at', None)
+                self.item.pop('stop_wait_deadline', None)
+            for key in ('owner', 'new_jobset_uid', 'init_failure_resume_authorized', 'vpn_resume_authorized'):
                 self.item.pop(key, None)
         elif 'init_failure_resume_authorized = :yes' in kw['UpdateExpression']:
             self.item.update(init_failure_resume_authorized=True,
                 retry_count=self.item.get('retry_count', 0)+1)
+        elif 'vpn_resume_authorized = :yes' in kw['UpdateExpression']:
+            self.item.update(vpn_resume_authorized=True, retry_count=self.item.get('retry_count', 0)+1,
+                             stop_wait_started_at=values[':started'], stop_wait_deadline=values[':deadline'])
         elif kw['UpdateExpression'].startswith('SET recovery_id'):
             assert self.item['generation'] == values[':old']
             if ':previous_rid' in values:

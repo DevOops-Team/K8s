@@ -28,6 +28,13 @@ class PolicyTests(unittest.TestCase):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_vpn_requires_contract_confirmation_and_authenticated_worker_api(self):
+        from main import validate_config
+        base = dict(schema_version=1, mode='observe', event_source='disabled', execution_enabled=False)
+        for settings in ({'enabled': True}, {'enabled': True, 'contracts_confirmed': True}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                validate_config(dict(base, vpn_hold=settings))
+
     def test_disabled_backend_setting_remains_compatible(self):
         from main import validate_config
         config = dict(schema_version=1, mode='observe', event_source='disabled',

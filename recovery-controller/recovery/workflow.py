@@ -36,7 +36,9 @@ def validate_event(event):
 
 
 class Workflow:
-    def __init__(self, store, executor, execute=False, evidence_policy=None, clock=time.time, straggler_capacity=None, tracer=None):
+    def __init__(self, store, executor, execute=False, evidence_policy=None, clock=time.time, straggler_capacity=None, tracer=None, vpn_policy=None):
+        from recovery.vpn_hold import config as vpn_config
+        self.vpn_policy = vpn_config(vpn_policy)
         self.tracer = tracer
         self.straggler_capacity = straggler_capacity
         self.store, self.executor, self.execute = store, executor, execute
@@ -218,6 +220,8 @@ class Workflow:
         rid = e['event_id']
         decision = plan(e)
         action = decision['suggested_action']
+        if record.get('vpn_resume_approved') is True:
+            action = 'RETRY_GROUP'
         state = record.get('state', 'RECEIVED')
         if state in ('CLAIMED', 'FENCED', 'REQUESTED', 'SUBMITTED', 'RESUMING'):
             action = self.recovery_action(record)

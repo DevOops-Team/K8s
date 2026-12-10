@@ -65,7 +65,7 @@ def _run(config, stop, health, tracer):
     from integrations.relocation import straggler_capacity
     capacity = straggler_capacity(config, execute)
     workflow = Workflow(store, executor, execute, evidence_policy=config.get('evidence_policy'),
-                        straggler_capacity=capacity, tracer=tracer)
+                        straggler_capacity=capacity, tracer=tracer, vpn_policy=config.get('vpn_hold'))
     watchdog_config = config.get('watchdog', {})
     guard = Watchdog(store, watchdog_config['url'],
                      watchdog_config.get('timeout_seconds', 300),

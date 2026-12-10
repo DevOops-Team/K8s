@@ -30,6 +30,8 @@ def retirement_reason(record, job):
 def recheckable(record, now):
     if record.get('hold_recheck_retired'):
         return False
+    if record.get('vpn_stop_pending'):
+        return True
     if record.get('init_stop_requested') and record.get('init_cleanup_state') != 'STOP_CONFIRMED':
         return True
     from recovery.hold_correlation import linked_init

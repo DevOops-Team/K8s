@@ -22,7 +22,8 @@ IDENTITY = re.compile(r'^[A-Za-z0-9][A-Za-z0-9:_.-]{0,191}$')
 UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 WATCH = ('state','reason','event','hold_diagnostic','stopped_stage','waiting_phase','stage','budget_stage',
  'hold_recheck_request','hold_recheck_consumed','hold_recheck_retired','relocation_request','relocation_cancelled',
- 'related_init_failure','init_stop_pending','init_stop_requested','init_stop_generation','init_cleanup_state')
+ 'related_init_failure','init_stop_pending','init_stop_requested','init_stop_generation','init_cleanup_state',
+ 'vpn_stop_pending','vpn_stop_requested','vpn_recovery_event_id','vpn_resume_approved')
 
 def iso(now):
  return datetime.fromtimestamp(float(now),timezone.utc).isoformat().replace('+00:00','Z')
