@@ -129,12 +129,28 @@ class RelocationClient:
             'annotations': {key: value}}})
         return True
 
-    def refresh(self, event, name):
+    def stop_for_hold(self, event):
+        """Use the existing stop barrier, withholding its ACK until repair approval."""
+        return self.submit(event, 'restartInPlace')
+
+    def refresh_for_hold(self, event, name):
+        self.refresh(event, name, allow_submission=False)
+        # Self-fencing proves trainer termination, not Kubernetes GPU release.
+        # Require every old worker JobSet/Workload/Pod to be absent separately.
+        _, request = self._owned(event, name)
+        return (self.worker_stop_input is not None
+                and self.worker_stop_input.cleanup_confirmed(event, request))
+
+    def refresh(self, event, name, *, allow_submission=True):
         """Project RR status into fencing, then acknowledge the stop barrier (ADR-36 order)."""
         if self.status_input is None:
             return
         path, existing = self._owned(event, name)
         annotations = existing.get('metadata', {}).get('annotations') or {}
+        if (not allow_submission and (annotations.get(STOP_RECORDED_ANNOTATION) == 'true'
+                or existing.get('status', {}).get('recoveryProgress', {}).get('phase') == 'NEW_RUN_SUBMITTED')):
+            from integrations.dynamodb import RecoveryBlocked
+            raise RecoveryBlocked('init HOLD request already authorized submission')
         if (existing.get('status', {}).get('phase') in ('Cancelled', 'Duplicate', 'Failed')
                 or annotations.get(CANCEL_ANNOTATION)):
             return
@@ -164,6 +180,10 @@ class RelocationClient:
         if (self.status_input(event, existing)
                 and existing.get('status', {}).get('phase') not in ('Cancelled', 'Duplicate', 'Failed')
                 and not annotations.get(CANCEL_ANNOTATION)):
+            # A stopped init HOLD records verified termination but deliberately
+            # withholds the first ACK, so relocator cannot create a replacement.
+            if not allow_submission:
+                return
             # OLD_RUN_STOPPED is now in fencing: relocator may submit the new generation.
             changed = self._annotate(path, existing, STOP_RECORDED_ANNOTATION, 'true')
             if existing.get('status', {}).get('recoveryProgress', {}).get('phase') != 'NEW_RUN_SUBMITTED':

@@ -162,6 +162,28 @@ class WorkerStopInput:
         except (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError):
             return False
 
+    def cleanup_confirmed(self, event, request):
+        """Read-only Pod/resource absence after trusted stop; never extend a deadline."""
+        scope, clusters = identity(event, request), checked_clusters(event, request)
+        if scope is None or clusters is None:
+            return False
+        before = self.store.fencing_record(event['job_id'])
+        if (not deadline(event, request, before) or before.get('recovery_phase') != 'OLD_RUN_STOPPED'
+                or not before.get('old_run_stop_evidence')):
+            return False
+        try:
+            versions = ({c: self.api.credential_version(c) for c in clusters}
+                        if isinstance(self.api, WorkerAPI) else None)
+            gone = all(self._gone(c, scope['namespace'], scope['jobset_name']) for c in clusters)
+            if versions is not None and any(self.api.credential_version(c) != versions[c] for c in clusters):
+                return False
+        except (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError):
+            return False
+        after = self.store.fencing_record(event['job_id'])
+        return (gone and all(before.get(k) == after.get(k) for k in (
+            'generation', 'recovery_id', 'recovery_from_gen', 'recovery_to_gen',
+            'recovery_phase', 'old_run_stop_evidence', 'stop_wait_deadline')))
+
     def __call__(self, event, request):
         status = request.get('status', {})
         if status.get('phase') != 'WaitingForStop' or status.get('recoveryProgress') is not None:

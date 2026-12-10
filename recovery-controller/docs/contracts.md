@@ -224,7 +224,7 @@ Pod Running, owner 선점, RR Done, heartbeat만으로 COMPLETED로 처리하지
 | 2 | GENERATION_MISMATCH | HOLD. 현재 실행 세대와 다르면 STALE. 세대/owner 선점 강행 안 함 |
 | 3 | OWNER_CONFLICT | HOLD. owner를 지우거나 덮어쓰지 않음 |
 | 4 | TRANSIENT_CONNECTION / INIT_NON_TRANSIENT_FAILURE / INIT_FAILURE_DETAIL_INVALID | transient=true 또는 힌트 미제공인 기존 생산자는 현재 JobSet 동일성 확인 후 제한된 RETRY_GROUP. 명시적 false 또는 형식 오류는 HOLD |
-| 5 | CONFIG_MISMATCH | HOLD. 자동 재제출 안 함 |
+| 5 | CONFIG_MISMATCH | 신원 검증 후 세대 +1·owner 해제·HOLD. 자동 재제출 안 함 |
 | 6 | REGISTRATION_MISSING | HOLD. fencing 항목을 생성하지 않음 |
 | 7 | CHECKPOINT_CORRUPT | 손상 승인본 격리 → prev_approved 복원, 없거나 손상 시 처음부터 학습. 기존 재시도 한도 유지 |
 
@@ -246,8 +246,9 @@ Pod Running, owner 선점, RR Done, heartbeat만으로 COMPLETED로 처리하지
   `INIT_IDENTITY_UNVERIFIED/HOLD`다. 첫 실행에서는 fencing.owner가 같아도 배치 cluster 불일치를 무시하지 않는다.
   배치 생산자 신뢰는 기존 Kafka 인증/접근 계약에 의존하며 문자열 source만으로 인증됐다고 보지 않는다.
 - 코드 4의 `payload.detail.transient`가 명시적인 JSON boolean `false`이면
-  `INIT_NON_TRANSIENT_FAILURE/HOLD`로 권한·설정 확인을 요청한다. 세대·owner·승인본·retry_count를
-  바꾸거나 RR을 생성하지 않는다. S3 403을 단순 연결 재시도로 반복하지 않는다.
+  `INIT_NON_TRANSIENT_FAILURE/HOLD`로 권한·설정 확인을 요청한다. 현재 실행 신원이 검증되면
+  세대를 한 번 올리고 owner를 해제해 기존 사이드카의 STOP을 유도한다. 승인본·retry_count는
+  유지하고 RR은 생성하지 않는다. S3 403을 단순 연결 재시도로 반복하지 않는다.
 - `true`는 기존 제한된 그룹 재시도와 UID 검증을 유지한다. `detail` 또는 `transient`가 없으면
   기존 생산자 호환을 위해 코드 4 정책을 유지한다. 제공했는데 null/문자열/숫자 등 잘못된 형식이면
   `INIT_FAILURE_DETAIL_INVALID/HOLD`다. 형식 오류도 저장 후 offset을 커밋하므로 파티션을 막지 않는다.
@@ -499,7 +500,7 @@ job-watcher의 세대 1 `job.placed`에서 이름·UID·클러스터를 job 항�
 실제 배치가 아직 없을 때 대조에 사용한다. 수신된 실패 이벤트에 UID가 없으면
 등록된 UID를 대신 채우지 않는다.
 
-코드 4의 `detail.transient=false`는 분류기 대기를 건너뛰고 HOLD한다. 필요한
+코드 4의 `detail.transient=false`와 code 5 설정 불일치는 분류기 대기를 건너뛰고 HOLD한다. 신원 검증 후에는 아래 stop-only 펜싱을 수행한다. 필요한
 신원이 검증되지 않으면 신원 미확인으로 HOLD하고, 비교값이 늦게 등록되면 같은
 사건을 다시 대조한다. 개별 실패를 위임하거나 재시작하지 않는다. 뒤따르는 같은
 작업·세대·클러스터의 분류기 재시작 제안은 이미 받은 비일시적 보고 때문에 HOLD하며
@@ -522,7 +523,7 @@ HOLD 결과인 `recovery.action`의 `recovery.held`는 `reason`, `reason_code`,
 부모에는 `related_hold_event_ids`를 남긴다. 이미 발행된 알림/지표를 소급 취소하지 않는다.
 
 분류기가 먼저 온 경우에도 검증된 init 근거를 부모에 별도로 보존하므로 환경 수정 후의
-명시적 운영자 재검토 경로는 유지된다. 근거 연결만으로 HOLD를 풀거나 세대를 올리지 않는다.
+명시적 운영자 재검토 경로는 유지된다. 근거 연결만으로 HOLD를 풀거나 재제출하지 않는다. 검증된 비일시 init 근거가 연결되면 부모 HOLD ID로 아래 stop-only 펜싱을 수행한다.
 새 작업·세대·클러스터, 서로 다른 것으로 명시된 Pod/JobSet/노드, 신원 미확인 init,
 다른 종류의 HOLD, 이미 재개·종료·은퇴한 HOLD는 합치지 않는다. 기존 이력이 여럿이라
 연결 대상을 특정할 수 없는 경우에도 별도 판단한다.
@@ -531,3 +532,36 @@ HOLD 결과인 `recovery.action`의 `recovery.held`는 `reason`, `reason_code`,
 조건부 anchor 쓰기로 최초 HOLD를 직렬화하고, 부모의 열린 HOLD 상태와 자식의 현재 상태를
 트랜잭션으로 확인한 뒤 연결한다. 읽기 실패·경합을 '연관 없음'으로 해석해 중복 HOLD로
 전환하지 않는다. 연결 이후의 HOLD polling에는 inbox 전체 스캔을 추가하지 않는다.
+
+### 영구 init 실패의 중단 전용 펜싱
+
+- 대상: 신원이 검증된 `ckpt-init` code 4 + JSON `detail.transient=false`, 또는 code 5 설정 불일치.
+  code 2/3(세대·owner 충돌), code 6(등록 없음), 신원 누락·미확인 사건은 다른 실행을 멈추지 않는다.
+- 현재 generation·owner 및 기존 복구 잠금을 CAS로 검사하고 `generation=old+1`, owner 해제,
+  `recovery_phase=GENERATION_ADVANCED`, `init_failure_stop`을 한 번에 기록한다. 현재 새 실행의
+  init 실패라면 `NEW_RUN_SUBMITTED/RESUMING`과 해당 JobSet UID가 맞을 때만 이전 복구에서 넘겨받는다.
+  이미 같은 세대에서 진행 중인 다른 복구는 덮어쓰지 않는다.
+- 이 단계는 `HOLD`와 retry_count·승인본을 유지한다. 기존 `restartInPlace` RR을 생성해 옛
+  관리 JobSet/Workload 정리를 요청하되, 복컨은 첫 `recovery-stop-recorded` ACK를 보류한다.
+  재배치기는 기존 첫 ACK 장벽에서 대기하므로 새 JobSet을 만들 수 없다. 별도 action이나
+  사용자 취소 의미를 추가하지 않으며, RR 원본·배치 검증 실패는 정리 대기로 남긴다.
+  사이드카가 세대 불일치를 확인해 STOP 파일을 쓰는 기존 경로를 사용한다. **쓰기 성공은
+  실제 trainer 종료·Pod 삭제·OLD_RUN_STOPPED 증거가 아니다.** step 정체나 DynamoDB 단절은
+  즉시 종료를 보장하지 않는다. 재배치기의 종료 status를 검증·DB 기록한 뒤에도 ACK는 보내지 않는다.
+  `worker_stop_input`의 읽기 전용 API로 source/seen 클러스터 전체에서 옛 JobSet·Workload·Pod가
+  사라졌는지 별도로 확인해야 `init_cleanup_state=STOP_CONFIRMED`로 기록한다. 자기 펜싱만으로
+  GPU 예약 반환을 확정하지 않는다. 워커 조회 실패/잔여 Pod는 계속 HOLD하고 재검토를 노출하지 않는다.
+  종료 마감은 최초 중단 요청 때 고정하며, 만료 뒤 일반 종료 증거 생성 제한을 우회하지 않는다.
+- HOLD를 먼저 영속화하고 `init_stop_pending`으로 중단 요청을 복구한다. DB 쓰기 후 응답 유실에도
+  동일 실행의 `init_failure_stop`을 대조해 세대를 추가로 증가시키지 않는다. 분류기 먼저 도착 시
+  연결된 init의 UID를 검증하고 첫 HOLD ID를 사용한다. 기존 중복 알림 억제는 유지한다.
+- 실제 학습 역할로 S3 접근/설정 수정을 검증한 운영자의 기존 재검토 승인 및 전체 자원 정리 확인,
+  승인 체크포인트 존재가 모두 충족된 뒤에만 재제출을 허용한다. 승인본이 없으면 scratch로 우회하지 않는다.
+  중단 때 올린 세대를 재사용하고, 기존 복구 한도를 검사해 재시도 1회를 조건부로 소비한다.
+  RR의 옛 실행 종료 확인·첫 ACK·제출 기록·두 번째 ACK·복원 및 첫 step 검증은 생략하지 않는다.
+  한도가 소진돼도 중단 요청은 수행하지만 재제출은 차단한다.
+
+운영 적용 전 재배치기의 첫 ACK 전 정리·재제출 차단 계약 및 MultiKueue의 워커 복사본 삭제 전파를
+공동 확인한다. 물리 GPU 예약 반환과 디스패처의 복구 자리 예약은 별개이며, 기존 디스패처는
+진행 중 RR의 자리를 설정된 TTL 동안 지킬 수 있다. 수정 대기 중 논리적 자리 예약까지 즉시
+해제하려면 스케줄링 담당과 별도 연계가 필요하다. 이 변경은 워커 API에 삭제 권한을 추가하지 않는다.

@@ -116,8 +116,9 @@ class InboxTests(unittest.TestCase):
         result = workflow.tick(record)
         self.assertEqual(result['state'], 'HOLD')
         self.assertEqual(result['failure_class'], 'INIT_NON_TRANSIENT_FAILURE')
-        self.assertEqual(store.fencing.item, before)
-        self.assertEqual(store.fencing.calls, [])
+        self.assertEqual(store.fencing.item['generation'], before['generation'] + 1)
+        self.assertNotIn('owner', store.fencing.item)
+        self.assertEqual(len(store.fencing.calls), 1)
         self.assertEqual(requests.calls, [])
 
     def test_invalid_init_transient_hints_are_durable_hold_not_partition_blockers(self):

@@ -46,11 +46,21 @@ class ConnectedStore(MemoryStore):
         self.table = QuarantineTable()
         self.fencing = FencingTable()
         self.adapter = Store(self.table, self.fencing)
+        self.adapter.get = self.get
+        self.adapter.placement = self.placement
         self.nodes.update(placement_generation=1, jobset_uid='initial-uid')
     def fencing_record(self, job_id):
         return self.adapter.fencing_record(job_id)
+    def context(self, signal, recovering=False):
+        return self.adapter.context(signal, recovering=recovering)
+    def stop_init_execution(self, signal):
+        return self.adapter.stop_init_execution(signal)
     def claim(self, signal):
         return self.adapter.claim(signal)
+    def require_restart_policy(self, metadata, resume_gen):
+        return self.adapter.require_restart_policy(metadata, resume_gen)
+    def require_usable_checkpoint(self, job_id, generation, step):
+        return self.adapter.require_usable_checkpoint(job_id, generation, step)
     def block_checkpoint(self, signal):
         return self.adapter.block_checkpoint(signal)
 
@@ -108,8 +118,8 @@ class InitPolicyTests(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertEqual(plan(event(code, suggested_action='fence_evacuate'))['suggested_action'], action)
 
-    def test_authority_and_configuration_errors_never_advance(self):
-        for code in (2, 3, 5, 6):
+    def test_authority_errors_never_advance(self):
+        for code in (2, 3, 6):
             result = self.process(event(code, event_id='code-'+str(code)))
             self.assertEqual((result['state'], result['action']), ('HOLD', 'HOLD'))
             self.assertEqual(result['exit_code'], code)
@@ -135,17 +145,25 @@ class InitPolicyTests(unittest.TestCase):
         self.flow.tick(self.store.get(signal['event_id']))
         self.assertEqual(self.store.fencing.item['retry_count'], 1)
 
-    def test_non_transient_connection_failure_holds_without_any_recovery_side_effect(self):
-        before = copy.deepcopy(self.store.fencing.item)
+    def test_non_transient_failure_fences_once_without_new_request(self):
         signal = event(4, detail={'transient': False})
         result = self.process(signal)
-        self.assertEqual(result['state'], 'HOLD')
-        self.assertEqual(result['failure_class'], 'INIT_NON_TRANSIENT_FAILURE')
-        self.assertEqual(self.store.fencing.item, before)
-        self.assertEqual(self.store.fencing.calls, [])
-        self.assertEqual(self.store.table.blocks, {})
+        self.assertEqual((result['state'], result['failure_class']), ('HOLD', 'INIT_NON_TRANSIENT_FAILURE'))
+        self.assertEqual(self.store.fencing.item['generation'], 2)
+        self.assertNotIn('owner', self.store.fencing.item)
+        self.assertNotIn('retry_count', self.store.fencing.item)
+        self.assertEqual(self.store.fencing.item['approved_step'], 1000)
+        self.assertEqual(len(self.store.fencing.calls), 1)
         self.assertEqual(self.requests.calls, [])
-        self.assertEqual(self.flow.tick(self.store.get(signal['event_id']))['state'], 'HOLD')
+        self.flow.tick(self.store.get(signal['event_id']))
+        self.assertEqual(len(self.store.fencing.calls), 1)
+
+    def test_config_mismatch_fences_without_classifier_wait(self):
+        result = self.process(event(5))
+        self.assertEqual(result['state'], 'HOLD')
+        self.assertTrue(result['init_stop_requested'])
+        self.assertEqual(self.store.fencing.item['generation'], 2)
+        self.assertEqual(self.requests.calls, [])
 
     def test_explicit_transient_failure_keeps_bounded_group_retry(self):
         signal = event(4, detail={'transient': True})

@@ -141,6 +141,30 @@ class StatusTests(unittest.TestCase):
         self.input(EVENT, request())
         self.assertEqual(self.fence.item['recovery_phase'], 'NEW_RUN_SUBMITTED')
 
+    def test_init_hold_records_stop_but_withholds_both_submission_acks(self):
+        rr = request()
+        rr['status']['recoveryProgress']['phase'] = 'OLD_RUN_STOPPED'
+        rr['status']['recoveryProgress'].pop('newJobSet')
+        transport = Mock(return_value=rr)
+        client = RelocationClient('training', transport, status_input=self.input)
+        client.refresh_for_hold(EVENT, 'rr')
+        self.assertEqual(self.fence.item['recovery_phase'], 'OLD_RUN_STOPPED')
+        self.assertEqual([call.args[0] for call in transport.call_args_list], ['GET', 'GET'])
+        client.refresh_for_hold(EVENT, 'rr')
+        self.assertEqual(len(self.fence.calls), 1)
+        client.refresh(EVENT, 'rr')
+        self.assertEqual(transport.call_args.args[0], 'PATCH')
+        self.assertEqual(transport.call_args.args[2]['metadata']['annotations'],
+                         {'devoops/recovery-stop-recorded': 'true'})
+
+    def test_init_hold_rejects_a_request_that_has_already_released_submission(self):
+        rr = request()
+        transport = Mock(return_value=rr)
+        client = RelocationClient('training', transport, status_input=self.input)
+        with self.assertRaises(RecoveryBlocked):
+            client.refresh_for_hold(EVENT, 'rr')
+        self.assertEqual(self.fence.calls, [])
+
     def test_stale_authority_and_closed_recovery_never_write(self):
         for change in (dict(recovery_id='another'), dict(generation=3),
                        dict(recovery_phase='COMPLETED'), dict(recovery_from_gen=0)):
