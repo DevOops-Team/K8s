@@ -14,6 +14,9 @@ action:
   moveToSpare      spec.sourceCluster의 spec.excludeNodes cordon·taint -> 복구 우선순위로 재제출, 원래 클러스터 우선·부족하면 다른 곳
                    펜싱 안 함: 그 클러스터의 다른 잡·새 잡은 그대로 받는다
   evacuateCluster  (AZ·클러스터 장애) spec.excludeClusters 펜싱 -> 그 클러스터를 빼고 재제출 (디스패처가 다른 곳을 고름)
+  stopAndRelease   (권한·설정 오류 HOLD, GPU-410) 격리 없이 옛 잡만 내려 GPU를 돌려준다. 복구 컨트롤러는 수정·재검토 승인
+                   전까지 첫 ACK(devoops/recovery-stop-recorded)를 주지 않으므로 그동안 재제출하지 않는다.
+                   ACK가 오면 같은 요청으로 재제출(원래 클러스터 선호 없음). 디스패처 자리 지키기 대상이 아니다
 
 대상 클러스터·노드는 복구 컨트롤러가 spec(sourceCluster·nodes·excludeNodes·excludeClusters)으로 준다 (GPU-295).
 relocator는 Workload·워커 Pod를 보고 대상을 정하지 않는다. 받은 값으로 실행할 수 없으면 판단하지 않고 Failed
@@ -682,6 +685,8 @@ def resubmit(x: Ctx):
     # 컨트롤러가 펜싱 표에 OLD_RUN_STOPPED를 기록했다는 확인이 와야 새 세대를 낸다 (ADR-36 순서: 종료 기록 -> 재제출)
     if x.ann(K.ANN_STOP_RECORDED) != "true":
         msg = "복구 컨트롤러의 OLD_RUN_STOPPED 기록 확인 대기"
+        if x.spec["action"] == R.STOP_AND_RELEASE:
+            msg = "옛 실행 정리 끝, 수정 대기 (stopAndRelease) -> 복구 컨트롤러가 재개를 승인(첫 ACK)할 때까지 재제출 안 함"
         if x.st.get("message") != msg:
             x.save(message=msg)
             log.info("%s: %s", x.name, msg)
@@ -836,7 +841,7 @@ def jobset_exists(x: Ctx, ns, name):
 
 def step(x: Ctx, all_rrs):
     action = x.spec.get("action")
-    if action not in (*R.PREFER_SOURCE, "evacuateCluster"):
+    if action not in R.ACTIONS:
         raise PermissionError(f"지원하지 않는 재배치 action: {action}")
     if x.ann(K.ANN_CANCEL):   # 어느 단계에서든 취소가 먼저
         return cancel(x)

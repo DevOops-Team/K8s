@@ -37,6 +37,10 @@ import re
 import keys as K
 
 PREFER_SOURCE = {"restartInPlace", "moveToSpare"}
+# 권한·설정 오류 HOLD (GPU-410): 옛 실행을 내려 GPU를 돌려주고, 복구 컨트롤러가 수정 뒤 첫 ACK를 줄 때까지 재제출하지 않는다.
+# 노드·클러스터 문제가 아니라 격리하지 않고, 원래 클러스터도 선호하지 않는다
+STOP_AND_RELEASE = "stopAndRelease"
+ACTIONS = PREFER_SOURCE | {"evacuateCluster", STOP_AND_RELEASE}
 SPARE_TOLERATION = {"key": K.TAINT_SPARE, "operator": "Equal", "value": "true", "effect": "NoSchedule"}
 HOSTNAME = "kubernetes.io/hostname"
 # 노드 선호 가중치: 옛 노드(restartInPlace) > 예비 노드 > 학습 노드(0). 예비 노드그룹에만 devoops/spare=true 라벨이 있다.
