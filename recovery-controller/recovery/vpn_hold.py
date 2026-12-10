@@ -220,11 +220,16 @@ def _reconcile(workflow, record, now):
     # Newer contradictory evidence invalidates readiness, even when the linked
     # normalization was delivered late. Inbox scans are consistent/paginated.
     recovered_at = timestamp(normalization['event']['site_evidence']['observed_at'])
-    if any(other['event'].get('event_id') != event['event_id']
-           and all(other['event'].get(k) == event.get(k) for k in ('job_id', 'generation', 'cluster'))
-           and down(other['event'], now)
-           and timestamp(other['event']['site_evidence']['observed_at']) > recovered_at
-           for other in workflow.store.records()):
+    related = [other['event'] for other in workflow.store.records()
+               if other['event'].get('event_id') != event['event_id']
+               and all(other['event'].get(k) == event.get(k) for k in ('job_id', 'generation', 'cluster'))]
+    from recovery.init_failure import stop_required
+    if any(other.get('suggested_action') == 'refuse' or (
+            stop_required(other) and other.get('jobset_uid') == record['vpn_stop_event']['jobset_uid'])
+           for other in related):
+        return workflow.store.save(event['event_id'], vpn_blocked='separate code/configuration failure requires repair')
+    if any(down(other, now) and timestamp(other['site_evidence']['observed_at']) > recovered_at
+           for other in related):
         return workflow.store.save(event['event_id'], vpn_stable_since=None, vpn_blocked='VPN went down again')
     return transition(workflow.store, record, state='CLAIMED', action='RETRY_GROUP', recovery_action='RETRY_GROUP',
         vpn_resume_approved=True, vpn_stop_pending=False, reason='VPN recovered and worker connection verified',

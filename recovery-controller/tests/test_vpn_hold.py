@@ -248,6 +248,18 @@ class VPNTests(unittest.TestCase):
             self.assertEqual(self.store.fencing.item['generation'], 1)
             self.assertEqual(self.requests.calls, [])
 
+    def test_vpn_recovery_does_not_override_a_related_code_or_init_failure(self):
+        for changes in (dict(suggested_action='refuse', category='app', source='pod'),
+                        dict(component='ckpt-init', exit_code=4, detail={'transient':False},
+                             jobset_uid='initial-uid', pod_uid='pod-uid')):
+            self.setUp()
+            self.receive(outage())
+            self.restore()
+            signal = dict(outage('another-failure'), **changes)
+            self.flow.accept(signal)
+            self.assertEqual(self.step(now=NOW+90)['state'], 'HOLD')
+            self.assertEqual(self.requests.calls, [])
+
 
 if __name__ == '__main__':
     unittest.main()
