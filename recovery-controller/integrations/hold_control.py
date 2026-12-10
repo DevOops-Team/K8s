@@ -23,7 +23,7 @@ UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 WATCH = ('state','reason','event','hold_diagnostic','stopped_stage','waiting_phase','stage','budget_stage',
  'hold_recheck_request','hold_recheck_consumed','hold_recheck_retired','relocation_request','relocation_cancelled',
  'related_init_failure','init_stop_pending','init_stop_requested','init_stop_generation','init_cleanup_state',
- 'vpn_stop_pending','vpn_stop_requested','vpn_recovery_event_id','vpn_resume_approved')
+ 'vpn_stop_pending','vpn_stop_requested','vpn_recovery_event_id','vpn_resume_approved','finalized')
 
 def iso(now):
  return datetime.fromtimestamp(float(now),timezone.utc).isoformat().replace('+00:00','Z')
@@ -51,11 +51,19 @@ def snapshot(record):
   if linked_init(record):action=REPAIR
   if action and not (reason in CAPACITY and record.get('relocation_request')):allowed=[action]
   if record.get('init_stop_requested') and record.get('init_cleanup_state')!='STOP_CONFIRMED':allowed=[]
- return dict(sourceEventId=event['event_id'],jobId=event.get('job_id') or '',cluster=event.get('cluster') or '',
+ result = dict(sourceEventId=event['event_id'],jobId=event.get('job_id') or '',cluster=event.get('cluster') or '',
   generation=int(event.get('generation') or 0),state=record['state'],stage=record.get('stopped_stage') or record.get('stage') or record.get('waiting_phase') or record.get('budget_stage') or record['state'],
   reasonCode=reason,holdRecordedAt=int(diagnostic.get('recorded_at') or 0),
   blockingEvidence=diagnostic.get('blocking_evidence') or '',lastCheck=str(diagnostic.get('last_check') or ''),
   relocationRequest=record.get('relocation_request') or '',availableActions=allowed)
+ evidence=event.get('site_evidence') or {}
+ if (event.get('source')=='site' and event.get('category')=='network'
+     and event.get('suggested_action')=='hold' and isinstance(evidence,dict)
+     and evidence.get('state')=='down' and evidence.get('cause')=='management_path'):
+  result['serviceInterruption']=dict(kind='vpn',blocked=(record['state'] in (
+   'RECEIVED','HOLD','CLAIMED','FENCED','REQUESTED','SUBMITTED','RESUMING')
+   or (record['state']=='RECOVERED' and record.get('finalized') is not True)))
+ return result
 
 def condition(record, fields):
  names={};values={};clauses=['attribute_exists(pk)']

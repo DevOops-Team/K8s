@@ -1,6 +1,7 @@
 import copy
 import unittest
 from datetime import datetime, timezone
+from decimal import Decimal
 from unittest.mock import Mock
 
 from integrations.dynamodb import RecoveryBlocked, RetryLimitReached
@@ -119,6 +120,38 @@ class VPNTests(unittest.TestCase):
         self.assertEqual(self.store.fencing.item, before)
         self.assertEqual(self.requests.calls, [])
 
+    def test_already_ignored_historical_normalization_closes_only_legacy_hold(self):
+        self.flow.vpn_policy = config()
+        self.receive(outage())
+        self.flow.accept(normalization())
+        self.store.save('vpn-up', state='IGNORED', action='NONE', reason='NONE')
+        # The old version already consumed none; no new signal or approval arrives.
+        before = copy.deepcopy(self.store.fencing.item)
+        self.assertTrue(recheckable(self.store.get('vpn-down'), NOW + 10000))
+        result = self.step(now=NOW + 10000)
+        self.assertEqual(result['state'], 'IGNORED')
+        self.assertEqual(result['vpn_recovery_event_id'], 'vpn-up')
+        self.assertTrue(result['hold_recheck_retired'])
+        self.assertEqual(self.store.fencing.item, before)
+        self.assertEqual(self.requests.calls, [])
+
+    def test_historical_normalization_never_releases_stop_hold_or_wrong_execution(self):
+        for wrong in ({'generation': 2}, {'cluster': 'eks-b'}, {'job_id': 'other'}):
+            self.setUp()
+            self.flow.vpn_policy = config()
+            self.receive(outage())
+            event = normalization()
+            event.update(wrong)
+            self.flow.accept(event)
+            self.store.save('vpn-up', state='IGNORED', action='NONE', reason='NONE')
+            self.assertEqual(self.step(now=NOW + 10000)['state'], 'HOLD')
+        self.setUp()
+        self.receive(outage())  # This policy stopped the old run: history closure is insufficient.
+        self.flow.accept(normalization())
+        self.store.save('vpn-up', state='IGNORED', action='NONE', reason='NONE')
+        self.assertEqual(self.step(now=NOW + 10000)['state'], 'HOLD')
+        self.assertFalse(self.store.get('vpn-down').get('hold_recheck_retired', False))
+
     def test_unrelated_s3_hold_not_closed_by_normalization(self):
         self.flow.accept(outage())
         self.store.save('vpn-down', state='HOLD', reason='init failure is not transient; verify permissions and configuration before retry')
@@ -168,6 +201,19 @@ class VPNTests(unittest.TestCase):
         self.store.save('vpn-down', state='HOLD', reason='vpn_management_path_down', vpn_stop_pending=True)
         self.assertTrue(self.step()['vpn_stop_requested'])
         self.assertEqual(len(self.store.fencing.calls), 1)
+
+    def test_dynamodb_integral_decimal_site_counts_are_valid_but_bool_and_fraction_are_not(self):
+        signal = outage()
+        for key in ('vpn_tunnels_up', 'vpn_tunnels_total', 'instances_running', 'instances_impaired'):
+            signal['site_evidence'][key] = Decimal(signal['site_evidence'][key])
+        self.assertTrue(down(signal, NOW))
+        restored = normalization()
+        for key in ('vpn_tunnels_up', 'vpn_tunnels_total', 'instances_running', 'instances_impaired'):
+            restored['site_evidence'][key] = Decimal(restored['site_evidence'][key])
+        self.assertTrue(recovered(restored, signal, NOW + 60))
+        for invalid in (True, Decimal('0.5'), '2'):
+            restored['site_evidence']['vpn_tunnels_up'] = invalid
+            self.assertFalse(recovered(restored, signal, NOW + 60))
 
     def test_evidence_and_config_fail_closed(self):
         self.assertFalse(config()['enabled'])

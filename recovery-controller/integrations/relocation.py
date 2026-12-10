@@ -38,7 +38,7 @@ class RelocationClient:
             return json.load(response)
 
     def submit(self, event, action):
-        if action not in ('restartInPlace', 'moveToSpare', 'evacuateCluster'):
+        if action not in ('restartInPlace', 'moveToSpare', 'evacuateCluster', 'stopAndRelease'):
             raise ValueError(f'unsupported relocation action: {action}')
         # Stable across response loss and leader failover. No mutable status is consulted.
         name = 'recovery-' + hashlib.sha256(event['event_id'].encode()).hexdigest()[:40]
@@ -130,8 +130,28 @@ class RelocationClient:
         return True
 
     def stop_for_hold(self, event):
-        """Use the existing stop barrier, withholding its ACK until repair approval."""
-        return self.submit(event, 'restartInPlace')
+        """Clean old resources without reserving GPUs; preserve any existing RR."""
+        name = 'recovery-' + hashlib.sha256(event['event_id'].encode()).hexdigest()[:40]
+        try:
+            _, existing = self._owned(event, name)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+        else:
+            # Older controller versions used restartInPlace here. Its spec and
+            # deadline are immutable: never convert or extend an existing RR.
+            spec = existing.get('spec', {})
+            if (spec.get('action') not in ('restartInPlace', 'stopAndRelease')
+                    or type(spec.get('toGeneration')) is not int
+                    or spec['toGeneration'] != event['generation'] + 1):
+                raise ValueError('existing HOLD cleanup request identity/action mismatch')
+            return name
+        prepare = getattr(self.inputs, 'prepare_stop_request', None)
+        if not callable(prepare):
+            from integrations.dynamodb import RecoveryBlocked
+            raise RecoveryBlocked('controller-owned cleanup request deadline preparation required')
+        prepare(event)
+        return self.submit(event, 'stopAndRelease')
 
     def vpn_worker_ready(self, event):
         return self.worker_stop_input.connection_ready(event, self.namespace) if self.worker_stop_input else None
@@ -165,7 +185,15 @@ class RelocationClient:
                 annotations = existing.get('metadata', {}).get('annotations') or {}
                 if annotations.get(CANCEL_ANNOTATION) or existing.get('status', {}).get('phase') in ('Cancelled', 'Duplicate', 'Failed'):
                     return
-        if self.self_fence_input:
+        # Stop reports made before a delayed/new RR are not this RR's proof.
+        # Use authenticated worker absence checks for stop-only cleanup and VPN
+        # resumption. A signed verified-stop input remains available for Held.
+        from recovery.init_failure import stop_required
+        site = event.get('site_evidence') or {}
+        worker_only = (existing.get('spec', {}).get('action') == 'stopAndRelease' or stop_required(event)
+                       or (event.get('source') == 'site' and event.get('category') == 'network'
+                           and site.get('cause') == 'management_path'))
+        if self.self_fence_input and not worker_only:
             from integrations.self_fence import ANNOTATION
             value = self.self_fence_input(event, existing)
             if value and self._annotate(path, existing, ANNOTATION, value):

@@ -682,6 +682,43 @@ class Store:
                     raise
         raise AssertionError('unreachable')
 
+    def prepare_init_cleanup_request(self, event):
+        """Start a new immutable RR stop window, not the earlier STOP-request clock.
+
+        Called only after the deterministic RR name returned NotFound. Persist
+        before POST so response loss never extends the deadline on a retry.
+        """
+        for attempt in range(2):
+            current = self.fencing_record(event['job_id'])
+            marker = current.get('init_failure_stop') or {}
+            rid, old = event['event_id'], event['generation']
+            if (current.get('recovery_id') != rid or current.get('generation') != old + 1
+                    or current.get('recovery_from_gen') != old or current.get('recovery_to_gen') != old + 1
+                    or marker.get('event_id') != rid or marker.get('from_generation') != old
+                    or marker.get('jobset_uid') != event.get('jobset_uid') or marker.get('cluster') != event['cluster']):
+                raise RecoveryBlocked('init cleanup request identity mismatch')
+            if current.get('recovery_phase') != 'GENERATION_ADVANCED':
+                raise RecoveryBlocked('init cleanup request requires unconfirmed old-run stop')
+            if current.get('init_cleanup_rr_request_id') == rid:
+                return  # Same unsubmitted/response-lost request: never renew it.
+            started = int(self.clock())
+            try:
+                self.fencing.update_item(Key={'job_id': event['job_id']},
+                    UpdateExpression=('SET init_cleanup_rr_request_id = :rid, '
+                        'stop_wait_started_at = :started, stop_wait_deadline = :deadline'),
+                    ConditionExpression=('generation = :new AND recovery_id = :rid '
+                        'AND recovery_from_gen = :old AND recovery_to_gen = :new '
+                        'AND recovery_phase = :phase AND init_failure_stop = :marker AND attribute_not_exists(#owner) '
+                        'AND (attribute_not_exists(init_cleanup_rr_request_id) OR init_cleanup_rr_request_id <> :rid)'),
+                    ExpressionAttributeNames={'#owner': 'owner'},
+                    ExpressionAttributeValues={':new': old + 1, ':old': old, ':rid': rid,
+                        ':phase': 'GENERATION_ADVANCED', ':marker': marker,
+                        ':started': started, ':deadline': started + self.stop_timeout_seconds})
+                return
+            except Exception as exc:
+                if not self._conditional_failed(exc) or attempt:
+                    raise
+
     def authorize_vpn_stop_retry(self, event, current):
         marker = current.get('vpn_failure_stop') or {}
         if not marker or marker.get('event_id') != current.get('recovery_id') or current.get('vpn_resume_authorized') is True:

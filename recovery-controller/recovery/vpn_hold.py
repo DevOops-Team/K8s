@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import copy
 from integrations.dynamodb import RecoveryBlocked
+from recovery.evidence import whole
 
 
 def config(value=None):
@@ -32,7 +33,7 @@ def fresh(evidence, now):
 
 def counts(evidence):
     keys = ('vpn_tunnels_up', 'vpn_tunnels_total', 'instances_running', 'instances_impaired')
-    if any(type(evidence.get(k)) is not int or evidence[k] < 0 for k in keys):
+    if any(not whole(evidence.get(k)) or evidence[k] < 0 for k in keys):
         return False
     return (evidence['vpn_tunnels_total'] > 0
             and evidence['vpn_tunnels_up'] <= evidence['vpn_tunnels_total']
@@ -81,6 +82,51 @@ def transition(store, record, **values):
     return resume(record, **values) if resume else store.save(record['event']['event_id'], **values)
 
 
+def legacy_hold(record):
+    """Only the old no-authority VPN HOLD may close as restored history."""
+    event = record.get('event') or {}
+    evidence = event.get('site_evidence') or {}
+    return (record.get('state') == 'HOLD' and not record.get('relocation_request')
+            and not record.get('vpn_stop_pending') and not record.get('vpn_stop_requested')
+            and not record.get('explicit_cancel_request') and record.get('relocation_cancelled') is None
+            and record.get('reason') in ('collector_unhealthy', 'HOLD', 'classifier_reclassified_hold')
+            and event.get('source') == 'site' and event.get('category') == 'network'
+            and event.get('suggested_action') == 'hold' and bool(event.get('job_id'))
+            and type(event.get('generation')) is int and event['generation'] > 0
+            and isinstance(evidence, dict) and evidence.get('state') == 'down'
+            and evidence.get('cause') == 'management_path')
+
+
+def close_legacy(store, original, recovery_id):
+    return transition(store, original, state='IGNORED', action='NONE',
+        reason='management_path_recovered_without_restart', vpn_recovery_event_id=recovery_id,
+        hold_recheck_retired=True, published=False, publish_next_at=0,
+        result_sequence=int(original.get('result_sequence', 0)) + 1)
+
+
+def reconcile_legacy(workflow, record, now):
+    """Backfill an already-consumed none event without granting execution authority.
+
+    Validate evidence at its observation time for history closure only. Live
+    stop/resume still requires fresh evidence against the current clock.
+    """
+    if not workflow.execute or not legacy_hold(record):
+        return None
+    candidates = []
+    for other in workflow.store.records():
+        event = other.get('event') or {}
+        evidence = event.get('site_evidence') or {}
+        if not isinstance(evidence, dict) or evidence.get('recovers_event_id') != record['event']['event_id']:
+            continue
+        at = timestamp(evidence.get('observed_at'))
+        if (at is not None and at <= now + 30 and other.get('state') in ('RECEIVED', 'IGNORED')
+                and recovered(event, record['event'], at)):
+            candidates.append((at, event['event_id']))
+    if not candidates:
+        return record
+    return close_legacy(workflow.store, record, max(candidates)[1])
+
+
 def receive_recovery(workflow, record, now):
     event = record['event']
     evidence = event.get('site_evidence')
@@ -113,14 +159,8 @@ def receive_recovery(workflow, record, now):
     if original.get('state') == 'HOLD':
         if original.get('vpn_stop_requested'):
             workflow.store.save(original_id, vpn_recovery_event_id=rid)
-        elif not original.get('relocation_request') and original.get('reason') in (
-                'collector_unhealthy', 'HOLD', 'classifier_reclassified_hold'):
-            # Legacy hold never acquired authority: close only its history. Do
-            # not mark the current run recovered or alter another recovery lock.
-            transition(workflow.store, original, state='IGNORED', action='NONE',
-                reason='management_path_recovered_without_restart', vpn_recovery_event_id=rid,
-                hold_recheck_retired=True, published=False, publish_next_at=0,
-                result_sequence=int(original.get('result_sequence', 0)) + 1)
+        elif legacy_hold(original):
+            close_legacy(workflow.store, original, rid)
     return workflow.store.save(rid, state='IGNORED', action='NONE',
                                reason='vpn_recovery_linked', related_event_id=original_id)
 
@@ -162,6 +202,9 @@ def _reconcile(workflow, record, now):
     linked = receive_recovery(workflow, record, now)
     if linked is not None:
         return linked
+    legacy = reconcile_legacy(workflow, record, now)
+    if legacy is not None:
+        return legacy
     settings = getattr(workflow, 'vpn_policy', config())
     if not settings['enabled'] or not workflow.execute:
         return None
