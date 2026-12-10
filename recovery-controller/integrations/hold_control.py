@@ -32,11 +32,13 @@ def config(value=None):
  value={} if value is None else value
  if not isinstance(value,dict) or set(value)-{'enabled','request_topic','result_topic','snapshot_seconds'}:
   raise ValueError('invalid hold_control configuration')
- out=dict(dict(enabled=False,request_topic=REQUEST_TOPIC,result_topic=RESULT_TOPIC,snapshot_seconds=30),**value)
+ out=dict(dict(enabled=True,request_topic=REQUEST_TOPIC,result_topic=RESULT_TOPIC,snapshot_seconds=30),**value)
  if type(out['enabled']) is not bool or type(out['snapshot_seconds']) is not int or not 5<=out['snapshot_seconds']<=60:
   raise ValueError('invalid hold_control timing or enabled flag')
  if any(not isinstance(out[k],str) or not out[k].strip() for k in ('request_topic','result_topic')) or out['request_topic']==out['result_topic']:
   raise ValueError('HOLD request/result topics must be distinct')
+ # Accept legacy configuration without allowing it to disable this runtime.
+ out['enabled']=True
  return out
 
 def snapshot(record):
@@ -78,7 +80,6 @@ class HoldControl:
  def __init__(self,store,producer,result_topic,settings,execute=True,signing_key=None):
   self.store,self.producer,self.topic,self.settings,self.execute=store,producer,result_topic,config(settings),execute
   self.signing_key=signing_key or os.environ.get('HOLD_COMMAND_SIGNING_KEY','')
-  if len(self.signing_key)<32:raise ValueError('HOLD command signing key required')
   self.sent={}
  def _emit(self,topic,key,event):
   errors=[]
@@ -130,6 +131,7 @@ class HoldControl:
   p=envelope.get('payload',{})
   if not isinstance(p,dict):raise ValueError('invalid HOLD payload')
   if p.get('action')!=REPAIR:return  # Classifier retains the read-only evidence request contract.
+  if len(self.signing_key)<32:raise ValueError('HOLD command signing key required')
   if (envelope.get('schema_version')!=1 or envelope.get('source')!='backend'
       or not isinstance(p,dict) or not UUID.fullmatch(str(p.get('request_id','')))
       or not IDENTITY.fullmatch(str(p.get('source_event_id','')))

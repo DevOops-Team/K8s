@@ -72,6 +72,9 @@ def _run(config, stop, health, tracer):
                      watchdog_config.get('poll_seconds', 30)) if watchdog_config.get('enabled') else None
     guard_lock = threading.Lock()
     consumer, producer = create_clients(config)
+    from integrations.hold_control import HoldControl
+    hold_control = HoldControl(store, producer, config['result_topic'],
+                               config.get('hold_control'), execute=execute)
     runner = Runner(store, workflow, producer, config['result_topic'], config.get('retry_policy'))
     from runtime.scheduling import Schedule
     schedule = Schedule()
@@ -132,14 +135,19 @@ def _run(config, stop, health, tracer):
             stop.wait(config.get('reconcile_seconds',5))
     thread=threading.Thread(target=worker,daemon=True)
     thread.start()
+    hold_thread = threading.Thread(target=hold_control.snapshot_loop, args=(stop,), daemon=True)
+    hold_thread.start()
     consumer.list_topics(topic=config['fault_topic'],timeout=10)
     health['kafka_connected']=True
-    consumer.subscribe([config['fault_topic'], JOB_LIFECYCLE_TOPIC])
+    consumer.subscribe([config['fault_topic'], JOB_LIFECYCLE_TOPIC, hold_control.settings['request_topic']])
     try:
         while not stop.is_set():
             msg=consumer.poll(1)
             if msg is None: continue
             if msg.error(): raise RuntimeError('Kafka poll failed')
+            if msg.topic() == hold_control.settings['request_topic']:
+                accept_hold_message(consumer, hold_control, msg)
+                continue
             # Unknown fault clusters are durable HOLD inputs. Malformed stop inputs
             # are rejected at intake, while storage failures stay uncommitted.
             received_fault = accept_message(consumer, workflow, msg, registry)
@@ -151,4 +159,20 @@ def _run(config, stop, health, tracer):
         stop.set()
         consumer.close()
         thread.join(timeout=15)
+        hold_thread.join(timeout=15)
 
+
+
+def accept_hold_message(consumer, control, msg):
+    """Commit durable commands and invalid inputs; retry infrastructure failures."""
+    try:
+        envelope = json.loads(msg.value())
+        if not isinstance(envelope, dict):
+            raise ValueError('HOLD envelope must be an object')
+        key = msg.key()
+        key = key.decode('utf-8') if isinstance(key, bytes) else key
+        control.receive(envelope, key)
+    except (ValueError, UnicodeDecodeError) as exc:
+        print(json.dumps(dict(component='hold-control-intake', result='rejected',
+                              reason=str(exc))), flush=True)
+    consumer.commit(message=msg, asynchronous=False)

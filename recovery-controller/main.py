@@ -46,6 +46,11 @@ def validate_config(config):
             if not isinstance(namespace, str) or not re.fullmatch('[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?', namespace):
                 raise ValueError('invalid job_namespace')
 
+    from integrations.hold_control import config as hold_config
+    hold = hold_config(config.get('hold_control'))
+    if source == 'kafka' and len({config['fault_topic'], config['result_topic'],
+                                  'job.lifecycle', hold['request_topic'], hold['result_topic']}) != 5:
+        raise ValueError('HOLD request/result and controller topics must differ')
     from integrations.fencing_input import input_config
     from integrations.relocation_status import status_config
     relocation_status = status_config(config.get('relocation_status_input'))
