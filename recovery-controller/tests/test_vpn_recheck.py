@@ -338,4 +338,3 @@ class VPNNormalizationIntegrationTests(unittest.TestCase):
         self.assertEqual(case.store.fencing.item['generation'], 2)
         self.assertEqual(case.requests.calls[0][1], 'restartInPlace')
         self.assertEqual(case.store.fencing.item['retry_count'], 1)
-
