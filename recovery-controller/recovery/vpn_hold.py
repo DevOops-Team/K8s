@@ -51,7 +51,9 @@ def down(event, now):
 def recovered(event, original, now):
     evidence = event.get('site_evidence') or {}
     previous = original.get('site_evidence') or {}
-    return (event.get('source') == 'site' and event.get('category') == 'site'
+    return (original.get('source') == 'site' and original.get('category') == 'network'
+            and original.get('suggested_action') == 'hold'
+            and event.get('source') == 'site' and event.get('category') == 'site'
             and event.get('suggested_action') == 'none' and event.get('collector_healthy') is True
             and evidence.get('state') == 'recovered' and counts(evidence)
             and evidence['vpn_tunnels_up'] > 0 and fresh(evidence, now)
@@ -152,6 +154,8 @@ def receive_recovery(workflow, record, now):
         return workflow.store.save(rid, state='IGNORED', action='NONE', reason='vpn_recovery_evidence_invalid')
     from integrations.vpn_recheck import event_problem
     problem = event_problem(workflow.store, event, now)
+    if problem == 'vpn_recheck_request_pending':
+        return workflow.store.save(rid, vpn_link_next_at=now + 5)
     if problem:
         return workflow.store.save(rid, state='IGNORED', action='NONE', reason=problem)
     if event.get('recheck_request_id') is not None:
@@ -251,9 +255,12 @@ def _reconcile(workflow, record, now):
         return record
     placement = workflow.store.placement(event['job_id'])
     terminal = placement.get('terminal_execution') or {}
-    if placement.get('user_stop_generation') == event['generation'] or (
-            terminal.get('generation') == event['generation'] and terminal.get('type') in ('job.completed', 'job.cancelled')):
+    stopped_generations = {event['generation'], event['generation'] + 1}
+    if placement.get('user_stop_generation') in stopped_generations or (
+            terminal.get('generation') in stopped_generations and terminal.get('type') in ('job.completed', 'job.cancelled', 'job.stopped')):
         return workflow.store.save(event['event_id'], vpn_blocked='execution intentionally ended')
+    if whole(placement.get('placement_generation')) and placement['placement_generation'] > event['generation']:
+        return workflow.store.save(event['event_id'], vpn_blocked='new execution placement already observed')
     fence = workflow.store.fencing_record(event['job_id'])
     if (fence.get('recovery_id') != event['event_id'] or fence.get('generation') != event['generation'] + 1
             or fence.get('recovery_phase') != 'GENERATION_ADVANCED'):

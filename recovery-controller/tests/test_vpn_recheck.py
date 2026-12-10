@@ -125,13 +125,13 @@ class VPNRecheckTests(unittest.TestCase):
             record['event'].update(change)
             self.assertNotIn(vpn.ACTION, snapshot(record)['availableActions'])
 
-    def test_signed_request_recovers_forgotten_original_scope_without_changing_execution(self):
+    def test_backend_request_is_verified_without_classifier_republication(self):
         item = self.accept()
         self.assertEqual(item['state'], 'accepted')
-        dispatch = item['vpn_dispatch']
-        self.assertEqual(dispatch['type'], vpn.FORWARD_TYPE)
-        self.assertEqual(dispatch['payload']['source_event']['event_id'], 'vpn-down')
-        self.assertNotIn('signature', dispatch['payload'])
+        self.assertEqual(item['command']['type'], vpn.REQUEST_TYPE)
+        self.assertEqual(item['command']['payload']['action'], 'recheck_vpn')
+        self.assertNotIn('vpn_dispatch', item)
+        self.assertFalse(any(topic == 'recovery.evidence.request' for topic, _, _ in self.messages))
         self.assertTrue(self.current()['vpn_recheck_request']['pending'])
         self.assertEqual(self.current()['state'], 'HOLD')
         self.store.claim.assert_not_called()
@@ -156,28 +156,27 @@ class VPNRecheckTests(unittest.TestCase):
             self.assertEqual(feedback['resultCode'], 'hold_changed')
             self.assertFalse(feedback['pending'])
 
-    def test_duplicate_request_has_same_dispatch_and_conflicting_uuid_is_rejected(self):
+    def test_duplicate_request_never_republishes_and_conflicting_uuid_is_rejected(self):
         first = self.accept()
         self.control.receive(self.command(), 'j1')
         self.control.process(self.item(), NOW+1)
-        forwards = [e for _, _, e in self.messages if e['type'] == vpn.FORWARD_TYPE]
-        self.assertEqual(len(forwards), 1)
-        self.assertEqual(forwards[0], first['vpn_dispatch'])
+        self.assertEqual(self.item()['command'], first['command'])
+        self.assertFalse(any(topic == 'recovery.evidence.request' for topic, _, _ in self.messages))
         command = self.command()
         command['cluster'] = 'eks-b'
         with self.assertRaisesRegex(ValueError, 'different scope'):
             self.control.receive(self.sign(command), 'j1')
 
-    def test_kafka_failure_retries_persisted_dispatch_after_restart(self):
-        self.control.receive(self.command(), 'j1')
+    def test_kafka_feedback_failure_retries_same_receipt_without_duplicate_query(self):
+        item = self.accept()
         self.producer.flush.return_value = 1
         with self.assertRaises(RuntimeError):
-            self.control.process(self.item(), NOW)
-        dispatch = self.item()['vpn_dispatch']
+            self.control.deliver(item)
+        self.assertFalse(self.item()['published'])
         self.producer.flush.return_value = 0
-        result = self.control.process(self.item(), NOW+1)
-        self.assertTrue(result['vpn_forwarded'])
-        self.assertEqual(result['vpn_dispatch'], dispatch)
+        self.control.deliver(self.control.process(self.item(), NOW+1))
+        self.assertTrue(self.item()['published'])
+        self.assertFalse(any(topic == 'recovery.evidence.request' for topic, _, _ in self.messages))
         self.assertEqual(self.current()['state'], 'HOLD')
 
     def test_terminal_or_changed_execution_cannot_forward(self):
@@ -203,7 +202,7 @@ class VPNRecheckTests(unittest.TestCase):
         self.control.receive(self.sign(command), 'j1')
         item = self.control.process(self.item(), NOW)
         self.assertEqual(item['state'], 'accepted')
-        self.assertEqual(item['vpn_dispatch']['generation'], 1)
+        self.assertEqual(item['command']['generation'], 1)
         self.assertEqual(self.store.fencing_record('j1')['generation'], 2)
         self.store.claim.assert_not_called()
 
@@ -290,6 +289,54 @@ class VPNRecheckTests(unittest.TestCase):
         self.assertEqual(self.current()['vpn_recheck_request']['id'], RID)
         self.assertTrue(self.current()['vpn_recheck_request']['pending'])
 
+    def test_result_before_request_is_durable_and_consumed_after_authentication(self):
+        vpn.receive_result(self.control, self.result('still_down'), 'j1', NOW)
+        self.assertNotIn('hold-command#'+RID, self.table.items)
+        self.assertIn('vpn-result#'+RID, self.table.items)
+        self.assertNotIn('vpn_recheck_request', self.current())
+        item = self.accept()
+        self.assertEqual(item['state'], 'consumed')
+        self.assertEqual(item['result_code'], 'still_down')
+        self.assertFalse(self.current()['vpn_recheck_request']['pending'])
+        self.assertEqual(self.current()['state'], 'HOLD')
+
+    def test_result_before_request_processing_survives_consumer_restart(self):
+        self.control.receive(self.command(), 'j1')
+        vpn.receive_result(self.control, self.result(), 'j1', NOW+1)
+        self.assertEqual(self.item()['state'], 'pending')
+        restarted = HoldControl(self.store, self.producer, 'recovery.action', {}, signing_key=KEY)
+        self.assertEqual(restarted.process(self.item(), NOW+2)['state'], 'consumed')
+        self.assertEqual(self.item()['vpn_result']['new_event_id'], 'vpn-up')
+
+    def test_published_result_completes_query_after_normalization_closed_history(self):
+        self.accept()
+        self.table.items['event#vpn-down']['state'] = 'IGNORED'
+        vpn.receive_result(self.control, self.result(), 'j1', NOW+60)
+        self.assertEqual(self.item()['state'], 'consumed')
+        self.assertEqual(self.current()['state'], 'IGNORED')
+
+    def test_no_result_after_expiry_releases_query_without_changing_hold(self):
+        self.accept()
+        self.assertEqual(self.control.process(self.item(), NOW+900)['state'], 'expired')
+        self.assertFalse(self.current()['vpn_recheck_request']['pending'])
+        self.assertEqual(self.current()['state'], 'HOLD')
+
+    def test_concurrent_snapshot_and_result_intake_are_idempotent(self):
+        self.accept()
+        original = self.table.update_item
+        raced = False
+        def update(**kwargs):
+            nonlocal raced
+            if kwargs['UpdateExpression'].startswith('SET vpn_result=') and not raced:
+                raced = True
+                original(**kwargs)
+                raise ClientError({'Error': {'Code': 'ConditionalCheckFailedException'}}, 'UpdateItem')
+            return original(**kwargs)
+        self.table.update_item = update
+        vpn.receive_result(self.control, self.result(), 'j1', NOW+1)
+        self.assertEqual(self.item()['state'], 'consumed')
+        self.assertFalse(self.current()['vpn_recheck_request']['pending'])
+
 
 class VPNNormalizationIntegrationTests(unittest.TestCase):
     def flow(self, stopped=False):
@@ -303,7 +350,7 @@ class VPNNormalizationIntegrationTests(unittest.TestCase):
         command = dict(job_id='j1', generation=1, cluster='eks-a', payload=dict(
             action=vpn.ACTION, source_event_id='vpn-down', request_id=RID,
             requested_at=NOW, expires_at=NOW+900))
-        receipt = dict(state='accepted', vpn_dispatch={'type': vpn.FORWARD_TYPE}, command=command)
+        receipt = dict(state='accepted', command=command)
         case.store.table = Mock()
         case.store.table.get_item.return_value = {'Item': receipt}
         return case, receipt
@@ -338,3 +385,46 @@ class VPNNormalizationIntegrationTests(unittest.TestCase):
         self.assertEqual(case.store.fencing.item['generation'], 2)
         self.assertEqual(case.requests.calls[0][1], 'restartInPlace')
         self.assertEqual(case.store.fencing.item['retry_count'], 1)
+
+    def test_contract_normalization_needs_no_additional_request_tags(self):
+        case, _ = self.flow(stopped=True)
+        case.now = NOW+60
+        event = normalization()
+        self.assertNotIn('recheck_request_id', event)
+        self.assertEqual(case.receive(event)['reason'], 'vpn_recovery_linked')
+        case.step()
+        self.assertEqual(case.step(now=NOW+90)['state'], 'REQUESTED')
+        self.assertEqual(case.store.fencing.item['generation'], 2)
+
+    def test_no_new_submission_while_vpn_has_no_normalization(self):
+        case, _ = self.flow(stopped=True)
+        for elapsed in (30, 300, 3600, 7200):
+            self.assertEqual(case.step(now=NOW+elapsed)['state'], 'HOLD')
+            self.assertEqual(case.requests.calls, [])
+            self.assertEqual(case.store.fencing.item['generation'], 2)
+
+    def test_cancel_of_fenced_generation_blocks_resume_even_if_normalization_arrives(self):
+        for field in ('user_stop_generation', 'terminal_execution'):
+            case, _ = self.flow(stopped=True)
+            case.now = NOW+60
+            case.receive(normalization())
+            if field == 'user_stop_generation':
+                case.store.nodes[field] = 2
+            else:
+                case.store.nodes[field] = dict(generation=2, type='job.cancelled')
+            self.assertEqual(case.step(now=NOW+90)['state'], 'HOLD')
+            self.assertEqual(case.requests.calls, [])
+
+    def test_new_actual_placement_blocks_resume_without_relying_on_classifier_lifecycle(self):
+        case, _ = self.flow(stopped=True)
+        case.now = NOW+60
+        case.receive(normalization())
+        case.store.nodes.update(placement_generation=2, jobset_uid='another-new-run')
+        self.assertEqual(case.step(now=NOW+90)['state'], 'HOLD')
+        self.assertEqual(case.requests.calls, [])
+
+    def test_original_must_be_an_actual_site_network_hold(self):
+        from recovery.vpn_hold import recovered
+        for changes in ({'source':'pod'}, {'category':'infra'}, {'suggested_action':'restart_in_place'}):
+            original = dict(outage(), **changes)
+            self.assertFalse(recovered(normalization(), original, NOW+60))

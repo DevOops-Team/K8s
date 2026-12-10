@@ -2,9 +2,9 @@
 from recovery.evidence import whole
 
 ACTION = 'recheck_vpn'
-FORWARD_TYPE = 'recovery.vpn_recheck_requested'
+REQUEST_TYPE = 'recovery.evidence_recheck_requested'
 RESULT_TYPE = 'recovery.evidence_recheck_result'
-CODES = frozenset({'published', 'still_down', 'lookup_failed', 'no_evidence', 'cancelled', 'superseded', 'execution_inactive'})
+CODES = frozenset({'published', 'still_down', 'lookup_failed', 'execution_inactive'})
 
 
 def target(record):
@@ -35,6 +35,8 @@ def scope_problem(store, record):
             terminal.get('generation') in generations and terminal.get('type') in (
                 'job.completed', 'job.cancelled', 'job.stopped')):
         return 'execution_ended'
+    if whole(placement.get('placement_generation')) and placement['placement_generation'] > old:
+        return 'execution_changed'
     fence = store.fencing_record(event['job_id'])
     if fence.get('rejected_generation') in generations:
         return 'execution_ended'
@@ -50,19 +52,6 @@ def scope_problem(store, record):
           or fence.get('recovery_id') not in (None, '')):
         return 'execution_changed'
     return None
-
-
-def _source(event):
-    # Allowlist: no logs, credentials, arbitrary raw payload or operator signature.
-    result = {key: event[key] for key in (
-        'event_id', 'job_id', 'generation', 'cluster', 'source', 'category', 'suggested_action')}
-    evidence = event.get('site_evidence') or {}
-    result['site_evidence'] = {key: (int(value) if whole(value) else value)
-        for key in ('state', 'cause', 'observed_at', 'aws_observed_at', 'vpn_tunnels_up',
-                    'vpn_tunnels_total', 'instances_running', 'instances_impaired')
-        if (value := evidence.get(key)) is not None}
-    result['generation'] = int(result['generation'])
-    return result
 
 
 def release_latch(control, item, code, now):
@@ -110,6 +99,11 @@ def process(control, item, current, now):
         # Repair a crash after receipt completion but before its UI latch update.
         release_latch(control, item, item.get('result_code', item['state']), now)
         return item
+    if item['state'] == 'accepted' and now < p['expires_at']:
+        result = pending_result(control, item)
+        if result:
+            apply_result(control, item, result, now)
+            return control.store.table.get_item(Key={'pk': item['pk']}, ConsistentRead=True)['Item']
     if not control.execute:
         return finish(control, item, 'rejected', 'execute_mode_required', now)
     if now >= p['expires_at'] or p['requested_at'] > now + 30:
@@ -147,34 +141,20 @@ def process(control, item, current, now):
         item = control._decision(item, 'accepted', 'vpn_recheck_accepted', now)
     elif prior.get('id') != p['request_id'] or not prior.get('pending'):
         return finish(control, item, 'rejected', 'hold_changed', now)
-    if not item.get('vpn_dispatch'):
-        # Persist the exact outbound message before Kafka. Redelivery is expected;
-        # classifier deduplicates (source_event_id, request_id).
-        dispatch = dict(schema_version=1, type=FORWARD_TYPE, source='recovery-controller',
-            event_id='vpn-recheck/' + p['request_id'], occurred_at=control_iso(p['requested_at']),
-            job_id=command['job_id'], generation=int(command['generation']), cluster=command['cluster'],
-            payload=dict(action=ACTION, request_id=p['request_id'], source_event_id=p['source_event_id'],
-                requested_at=int(p['requested_at']), expires_at=int(p['expires_at']),
-                source_event=_source(event)))
-        control.store.table.update_item(Key={'pk': item['pk']},
-            UpdateExpression='SET vpn_dispatch=:dispatch',
-            ConditionExpression='#s=:accepted AND attribute_not_exists(vpn_dispatch)',
-            ExpressionAttributeNames={'#s': 'state'},
-            ExpressionAttributeValues={':dispatch': dispatch, ':accepted': 'accepted'})
-        item = dict(item, vpn_dispatch=dispatch)
-    if not item.get('vpn_forwarded'):
-        control._emit(control.settings['request_topic'], command['job_id'], item['vpn_dispatch'])
-        control.store.table.update_item(Key={'pk': item['pk']},
-            UpdateExpression='SET vpn_forwarded=:true', ConditionExpression='#s=:accepted',
-            ExpressionAttributeNames={'#s': 'state'},
-            ExpressionAttributeValues={':true': True, ':accepted': 'accepted'})
-        item = dict(item, vpn_forwarded=True)
+    # Backend already published the classifier's exact request envelope. Never
+    # re-publish a second type/message: both consumers read the same request.
+    result = pending_result(control, item)
+    if result:
+        apply_result(control, item, result, now)
+        return control.store.table.get_item(Key={'pk': item['pk']}, ConsistentRead=True)['Item']
     return item
 
 
-def control_iso(now):
-    from integrations.hold_control import iso
-    return iso(now)
+def pending_result(control, item):
+    p = item['command']['payload']
+    raw = control.store.table.get_item(Key={'pk': 'vpn-result#' + p['request_id']},
+                                      ConsistentRead=True).get('Item')
+    return raw.get('result') if raw else None
 
 
 def finish(control, item, state, code, now):
@@ -195,19 +175,40 @@ def receive_result(control, envelope, key, now):
             or not UUID.fullmatch(str(p.get('request_id', '')))
             or not IDENTITY.fullmatch(str(p.get('source_event_id', '')))
             or p.get('result_code') not in CODES or key != envelope.get('job_id')
+            or not isinstance(key, str) or not key
+            or not whole(envelope.get('generation')) or envelope['generation'] < 1
+            or envelope.get('cluster') not in ('eks-a', 'eks-b', 'eks-c')
             or envelope.get('event_id') != 'hold-recheck-result/' + p['source_event_id'] + '/' + p['request_id']
             or (p['result_code'] == 'published' and not IDENTITY.fullmatch(str(p.get('new_event_id', ''))))
             or (p['result_code'] != 'published' and 'new_event_id' in p)):
         raise ValueError('invalid VPN recheck result')
-    pk = 'hold-command#' + p['request_id']
-    item = control.store.table.get_item(Key={'pk': pk}, ConsistentRead=True).get('Item')
-    if not item:
-        return  # Another consumer's result, never create authority from it.
+    # The classifier consumes Backend's request directly and can finish before
+    # this consumer even sees that request. Preserve its narrow result inbox;
+    # only a matching authenticated receipt can consume it later.
+    result = {k: envelope.get(k) for k in ('schema_version', 'source', 'type', 'event_id',
+                                        'job_id', 'generation', 'cluster', 'payload')}
+    pk = 'vpn-result#' + p['request_id']
+    try:
+        control.store.table.put_item(Item=dict(pk=pk, kind='vpn-recheck-result', result=result),
+                                     ConditionExpression='attribute_not_exists(pk)')
+    except Exception as exc:
+        if not control.store._conditional_failed(exc):
+            raise
+        old = control.store.table.get_item(Key={'pk': pk}, ConsistentRead=True)['Item']
+        if old.get('result') != result:
+            raise ValueError('conflicting VPN recheck result')
+    item = control.store.table.get_item(Key={'pk': 'hold-command#' + p['request_id']},
+                                      ConsistentRead=True).get('Item')
+    if item and item['state'] != 'pending':
+        apply_result(control, item, result, now)
+
+
+def apply_result(control, item, envelope, now):
+    p = envelope['payload']
     command = item['command']
     expected = command['payload']
     if (expected['action'] != ACTION or expected['source_event_id'] != p['source_event_id']
-            or any(envelope.get(k) != command.get(k) for k in ('job_id', 'generation', 'cluster'))
-            or not item.get('vpn_dispatch')):
+            or any(envelope.get(k) != command.get(k) for k in ('job_id', 'generation', 'cluster'))):
         raise ValueError('VPN recheck result scope mismatch')
     if item['state'] != 'accepted':
         if item.get('vpn_result') is not None and item['vpn_result'] != p:
@@ -216,12 +217,23 @@ def receive_result(control, envelope, key, now):
     if now >= expected['expires_at']:
         finish(control, item, 'expired', 'request_expired', now)
         return
-    control.store.table.update_item(Key={'pk': pk},
-        UpdateExpression='SET vpn_result=:result, #s=:done, result_code=:code, result_at=:now, published=:false',
-        ConditionExpression='#s=:accepted AND attribute_not_exists(vpn_result)',
-        ExpressionAttributeNames={'#s': 'state'},
-        ExpressionAttributeValues={':result': p, ':done': 'consumed', ':code': p['result_code'],
-            ':now': now, ':false': False, ':accepted': 'accepted'})
+    try:
+        control.store.table.update_item(Key={'pk': item['pk']},
+            UpdateExpression='SET vpn_result=:result, #s=:done, result_code=:code, result_at=:now, published=:false',
+            ConditionExpression='#s=:accepted AND attribute_not_exists(vpn_result)',
+            ExpressionAttributeNames={'#s': 'state'},
+            ExpressionAttributeValues={':result': p, ':done': 'consumed', ':code': p['result_code'],
+                ':now': now, ':false': False, ':accepted': 'accepted'})
+    except Exception as exc:
+        if not control.store._conditional_failed(exc):
+            raise
+        latest = control.store.table.get_item(Key={'pk': item['pk']}, ConsistentRead=True).get('Item') or {}
+        if latest.get('state') == 'consumed' and latest.get('vpn_result') == p:
+            release_latch(control, latest, p['result_code'], now)
+            return
+        if latest.get('state') in ('rejected', 'expired'):
+            return
+        raise
     release_latch(control, item, p['result_code'], now)
 
 
@@ -234,8 +246,10 @@ def event_problem(store, event, now):
     if not isinstance(request, str) or not UUID.fullmatch(request) or not isinstance(source, str):
         return 'vpn_recheck_identity_invalid'
     item = store.table.get_item(Key={'pk': 'hold-command#' + request}, ConsistentRead=True).get('Item')
-    if not item or not item.get('vpn_dispatch') or item.get('state') not in ('accepted', 'consumed'):
+    if not item or item.get('state') not in ('pending', 'accepted', 'consumed'):
         return 'vpn_recheck_request_missing'
+    if item['state'] == 'pending':
+        return 'vpn_recheck_request_pending'
     command = item['command']
     p = command['payload']
     if (p.get('action') != ACTION or p.get('source_event_id') != source
