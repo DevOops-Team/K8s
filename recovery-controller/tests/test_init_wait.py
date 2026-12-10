@@ -65,7 +65,8 @@ class InitClassifierWaitTests(unittest.TestCase):
         signal = self.fault()
         blocked = self.runner.operation(self.store.get(signal['event_id']), 1050, False)
         self.assertEqual((blocked['state'], blocked['related_event_id']), ('HOLD', 'e1'))
-        self.assertEqual(self.store.fencing.calls, [])
+        self.assertEqual(len(self.store.fencing.calls), 1)
+        self.assertEqual(self.store.fencing.item['generation'], 2)
         self.assertEqual(self.requests.calls, [])
 
     def test_late_job_placed_verifies_uid_without_restarting(self):

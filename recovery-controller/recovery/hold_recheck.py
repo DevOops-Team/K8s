@@ -105,6 +105,23 @@ def inspect(workflow, record, now):
                     action=workflow.recovery_action(record), generation=old,
                     basis='independent current-generation heartbeat expired; not stop proof')
     approved = approval(record, now)
+    if record.get('init_stop_requested'):
+        # Repair approval is not stop proof and must never release the first
+        # ACK while cleanup is incomplete. Keep this ahead of generic RR resume.
+        if (not approved or not own or record.get('init_cleanup_state') != 'STOP_CONFIRMED'
+                or fence.get('recovery_phase') != 'OLD_RUN_STOPPED'
+                or not fence.get('old_run_stop_evidence')
+                or fence.get('recovery_resume_gen') is None):
+            return None
+        job = workflow.store.context(event, recovering=True)
+        if not job:
+            return None
+        workflow.store.require_restart_policy(job, fence['recovery_resume_gen'])
+        workflow.store.require_usable_checkpoint(event['job_id'], fence['recovery_resume_gen'],
+                                               fence.get('recovery_resume_step', 0))
+        return dict(state='CLAIMED', phase='CLAIMED', action='RETRY_GROUP', generation=old + 1,
+                    basis='operator requested policy recheck after verified init cleanup',
+                    configuration_retry=True)
     refreshed = reason in CAPACITY_HOLDS and fresh_source(record, now)
     if record.get('relocation_request'):
         # Existing stop-barrier handling remains authoritative. A timeout is not proof.

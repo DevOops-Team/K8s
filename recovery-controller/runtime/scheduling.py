@@ -30,6 +30,11 @@ def retirement_reason(record, job):
 def recheckable(record, now):
     if record.get('hold_recheck_retired'):
         return False
+    if record.get('init_stop_requested') and record.get('init_cleanup_state') != 'STOP_CONFIRMED':
+        return True
+    from recovery.hold_correlation import linked_init
+    if record.get('init_stop_pending') or (record.get('event') and linked_init(record) and not record.get('init_stop_requested')):
+        return True
     reason = record.get('reason', '')
     if reason in SITE_HOLDS and not record.get('relocation_request'):
         return True

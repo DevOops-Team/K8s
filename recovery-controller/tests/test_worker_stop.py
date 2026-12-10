@@ -39,6 +39,20 @@ class WorkerStopTests(unittest.TestCase):
             schemaVersion=1, requestId='fault-1', jobId='j1', fromGeneration=2, toGeneration=3,
             phase='OLD_RUN_STOPPED', oldRunStopEvidence=evidence)
 
+    def test_cleanup_needs_trusted_stop_and_all_worker_resources_absent(self):
+        self.assertFalse(self.input.cleanup_confirmed(self.event, self.request))
+        self.fence.update(recovery_phase='OLD_RUN_STOPPED', old_run_stop_evidence='trusted')
+        self.assertTrue(self.input.cleanup_confirmed(self.event, self.request))
+        self.api.get.side_effect = lambda cluster, path: (200, dict(kind='PodList', metadata={}, items=[{}]))
+        self.assertFalse(self.input.cleanup_confirmed(self.event, self.request))
+        self.api.get.side_effect = TimeoutError
+        self.assertFalse(self.input.cleanup_confirmed(self.event, self.request))
+
+    def test_cleanup_does_not_accept_authority_change_during_worker_reads(self):
+        before = dict(self.fence, recovery_phase='OLD_RUN_STOPPED', old_run_stop_evidence='trusted')
+        self.store.fencing_record.side_effect = [before, dict(before, recovery_id='other')]
+        self.assertFalse(self.input.cleanup_confirmed(self.event, self.request))
+
     def test_publishes_worker_evidence_then_only_acks_echoed_status_after_storage(self):
         patches = []
 

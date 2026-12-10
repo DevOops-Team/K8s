@@ -591,6 +591,99 @@ class Store:
                 self.require_execution_not_rejected(event, self.fencing_record(event['job_id']))
             raise
 
+    def stop_init_execution(self, event):
+        """Revoke the verified failed generation once, without submitting a new run.
+
+        This is a STOP request, never proof of process/Pod termination. Preserve
+        checkpoints and retry budget; explicit repair approval is needed to retry.
+        """
+        from recovery.init_failure import stop_required, decision, verified_identity
+        if not stop_required(event) or decision(event)['failure_class'] not in (
+                'INIT_NON_TRANSIENT_FAILURE', 'CONFIG_MISMATCH'):
+            raise RecoveryBlocked('identified permanent init failure required')
+        old, rid = event['generation'], event['event_id']
+        for attempt in range(2):
+            current = self.fencing_record(event['job_id'])
+            marker = current.get('init_failure_stop') or {}
+            if (marker.get('from_generation') == old and marker.get('jobset_uid') == event['jobset_uid']
+                    and marker.get('cluster') == event['cluster'] and current.get('generation') == old + 1):
+                return dict(generation=old + 1, stop_event_id=marker['event_id'])
+            if not verified_identity(event, current, self.placement(event['job_id'])):
+                raise RecoveryBlocked('verified current init JobSet identity required')
+            previous = current.get('recovery_id')
+            if previous and not (current.get('recovery_from_gen', old) < old
+                    and current.get('recovery_phase') in ('NEW_RUN_SUBMITTED', 'RESUMING')
+                    and current.get('new_jobset_uid') == event['jobset_uid']):
+                raise RecoveryBlocked('another recovery holds job lock')
+            values = {':old': old, ':new': old + 1, ':rid': rid, ':source': event['cluster'],
+                      ':phase': 'GENERATION_ADVANCED', ':now': int(self.clock()),
+                      ':deadline': int(self.clock()) + self.stop_timeout_seconds,
+                      ':resume_gen': current.get('approved_gen'), ':resume': current.get('approved_step', 0),
+                      ':marker': dict(event_id=rid, from_generation=old, jobset_uid=event['jobset_uid'],
+                                      cluster=event['cluster'], requested_at=int(self.clock()))}
+            lock = 'attribute_not_exists(recovery_id)'
+            if previous:
+                values.update({':previous': previous, ':previous_phase': current['recovery_phase'],
+                               ':uid': current['new_jobset_uid']})
+                lock = 'recovery_id = :previous AND recovery_phase = :previous_phase AND new_jobset_uid = :uid'
+            # Identity may change between validation and the write: include its
+            # authoritative fencing fields in this CAS. Placement UID is checked
+            # above; a competing claim changes recovery_id on this same item.
+            owner = 'attribute_not_exists(#owner)'
+            if 'owner' in current:
+                owner = '#owner = :source'
+            else:
+                values.pop(':source')
+            try:
+                self.fencing.update_item(Key={'job_id': event['job_id']},
+                    UpdateExpression=('SET generation = :new, recovery_id = :rid, recovery_from_gen = :old, '
+                        'recovery_to_gen = :new, recovery_phase = :phase, recovery_updated_at = :now, '
+                        'recovery_resume_gen = :resume_gen, recovery_resume_step = :resume, '
+                        'init_failure_stop = :marker, stop_wait_started_at = :now, stop_wait_deadline = :deadline '
+                        'REMOVE #owner, new_jobset_uid, init_failure_resume_authorized'),
+                    ConditionExpression='generation = :old AND (' + owner + ') AND (' + lock + ')',
+                    ExpressionAttributeNames={'#owner': 'owner'}, ExpressionAttributeValues=values)
+                return dict(generation=old + 1, stop_event_id=rid)
+            except Exception as exc:
+                if not self._conditional_failed(exc) or attempt:
+                    raise
+        raise AssertionError('unreachable')
+
+    def authorize_init_stop_retry(self, event, current):
+        """Consume one retry only after the existing scoped repair approval."""
+        marker = current.get('init_failure_stop') or {}
+        if not marker or current.get('init_failure_resume_authorized') is True:
+            return current
+        record = self.get(event['event_id'])
+        if (marker.get('event_id') != event['event_id'] or marker.get('from_generation') != event['generation']
+                or marker.get('jobset_uid') != event.get('jobset_uid')
+                or record.get('hold_configuration_retry') is not True):
+            raise RecoveryBlocked('init failure stop requires explicit repair recheck')
+        if (current.get('recovery_phase') != 'OLD_RUN_STOPPED'
+                or not current.get('old_run_stop_evidence')
+                or record.get('init_cleanup_state') != 'STOP_CONFIRMED'):
+            raise RecoveryBlocked('init failure cleanup must be confirmed before repair retry')
+        if current.get('recovery_resume_gen') is None:
+            raise RecoveryBlocked('init failure repair requires an approved checkpoint')
+        if int(current.get('retry_count', 0)) >= self.max_recovery_attempts:
+            raise RetryLimitReached(f'automatic recovery limit reached ({self.max_recovery_attempts})')
+        # Keep normal checkpoint policy/validation in claim(). No new generation
+        # is consumed here: the stop-only advance already revoked the old run.
+        self.fencing.update_item(Key={'job_id': event['job_id']},
+            UpdateExpression=('SET init_failure_resume_authorized = :yes, '
+                'retry_count = if_not_exists(retry_count, :zero) + :one, '
+                'recovery_attempts_total = if_not_exists(recovery_attempts_total, :count) + :one'),
+            ConditionExpression=('generation = :new AND recovery_id = :rid AND recovery_phase = :phase '
+                'AND init_failure_stop = :marker AND attribute_not_exists(init_failure_resume_authorized) '
+                'AND old_run_stop_evidence = :stop '
+                'AND attribute_not_exists(#owner) '
+                'AND (attribute_not_exists(retry_count) OR retry_count < :limit)'),
+            ExpressionAttributeNames={'#owner': 'owner'},
+            ExpressionAttributeValues={':yes': True, ':zero': 0, ':one': 1, ':count': current.get('retry_count', 0),
+                ':new': event['generation'] + 1, ':rid': event['event_id'], ':phase': 'OLD_RUN_STOPPED',
+                ':marker': marker, ':stop': current['old_run_stop_evidence'], ':limit': self.max_recovery_attempts})
+        return self.fencing_record(event['job_id'])
+
     def claim(self, event):
         key = {'job_id':event['job_id']}
         from recovery.site_guard import applies
@@ -619,6 +712,7 @@ class Store:
         if current.get('recovery_id') == event['event_id']:
             self.require_restart_policy(metadata, current.get('recovery_resume_gen', current.get('approved_gen')))
             self.require_usable_checkpoint(event['job_id'], current.get('recovery_resume_gen'), current.get('recovery_resume_step', 0))
+            current = self.authorize_init_stop_retry(event, current)
             phase = current.get('recovery_phase')
             if phase == 'CLAIMED':
                 return self.advance_generation(event, metadata, current)

@@ -27,7 +27,19 @@ class FencingTable:
     def update_item(self,**kw):
         self.calls.append(kw)
         values=kw['ExpressionAttributeValues']
-        if kw['UpdateExpression'].startswith('SET recovery_id'):
+        if 'init_failure_stop = :marker' in kw['UpdateExpression']:
+            assert self.item['generation'] == values[':old']
+            self.item.update(generation=values[':new'], recovery_id=values[':rid'],
+                recovery_from_gen=values[':old'], recovery_to_gen=values[':new'],
+                recovery_phase=values[':phase'], recovery_resume_gen=values[':resume_gen'],
+                recovery_resume_step=values[':resume'], init_failure_stop=values[':marker'])
+            self.item.update(stop_wait_started_at=values[':now'], stop_wait_deadline=values[':deadline'])
+            for key in ('owner', 'new_jobset_uid', 'init_failure_resume_authorized'):
+                self.item.pop(key, None)
+        elif 'init_failure_resume_authorized = :yes' in kw['UpdateExpression']:
+            self.item.update(init_failure_resume_authorized=True,
+                retry_count=self.item.get('retry_count', 0)+1)
+        elif kw['UpdateExpression'].startswith('SET recovery_id'):
             assert self.item['generation'] == values[':old']
             if ':previous_rid' in values:
                 assert self.item['recovery_id'] == values[':previous_rid']

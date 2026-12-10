@@ -48,7 +48,14 @@ class Workflow:
         if not (refresh and record.get('relocation_request')):
             return None
         try:
-            refresh(record['event'], record['relocation_request'])
+            event = record['event']
+            fence = self.store.fencing_record(event['job_id']) if record.get('init_stop_requested') else {}
+            if record.get('init_stop_requested') and fence.get('init_failure_resume_authorized') is not True:
+                from recovery.hold_correlation import linked_init
+                event = dict(linked_init(record) or event, event_id=event['event_id'])
+                self.executor.refresh_for_hold(event, record['relocation_request'])
+            else:
+                refresh(event, record['relocation_request'])
         except RecoveryBlocked:
             if not self.authority_lost(record):
                 raise
@@ -264,10 +271,14 @@ class Workflow:
                            failure_class=init['failure_class'],
                            retry_count=int(fence['retry_count']) if 'retry_count' in fence else None)
             record = self.store.save(rid, **context)
-            own_replay = e['exit_code'] in (4, 7) and fence.get('recovery_id') == rid
+            own_replay = (e['exit_code'] in (4, 7) or fence.get('init_failure_stop')) and fence.get('recovery_id') == rid
             if fence and not own_replay and int(fence.get('generation', 0)) != e['generation']:
                 return self.store.save(rid, state='STALE', action='NONE', reason='stale init generation')
             if init['action'] == 'HOLD':
+                from recovery.init_failure import stop_required
+                if stop_required(e):
+                    from recovery.init_stop import hold
+                    return hold(self, record, init)
                 return self.store.save(rid, state='HOLD', action='HOLD', reason=init['reason'])
             if (e['exit_code'] in (4, 7) or record.get('hold_configuration_retry') is True) and not own_replay:
                 placement = self.store.placement(e['job_id'])

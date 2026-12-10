@@ -59,6 +59,14 @@ class Requests:
     def __init__(self):
         self.calls = []
         self.fail = False
+        self.stop_calls = []
+    def stop_for_hold(self, event):
+        self.stop_calls.append(event.copy())
+        if self.fail:
+            raise TimeoutError()
+        return 'recovery-stable'
+    def refresh_for_hold(self, event, name):
+        pass
     def submit(self, event, action):
         self.calls.append((event.copy(), action))
         if self.fail:

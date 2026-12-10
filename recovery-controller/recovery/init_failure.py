@@ -35,6 +35,15 @@ def nontransient(event):
             and isinstance(detail, dict) and detail.get('transient') is False)
 
 
+def stop_required(event):
+    """Stop only identified non-transient connection failures or config mismatch.
+
+    Authority/registration errors (2/3/6) must never fence a different execution.
+    """
+    return (event.get('component') == 'ckpt-init' and
+            (nontransient(event) or event.get('exit_code') == 5))
+
+
 def verified_identity(event, fence, placement):
     generation, cluster = event['generation'], event['cluster']
     if (not fence or fence.get('generation') != generation
