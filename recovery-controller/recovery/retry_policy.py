@@ -225,8 +225,10 @@ class Runner:
                                      'InternalServerError', 'ServiceUnavailable')
                          or getattr(exc, 'code', 0) in (408, 409, 429, 500, 502, 503, 504))
             if not transient or attempts + 1 >= self.policy['api_attempts']:
+                from recovery.operation_error import capture
                 return self.hold(record, ('API attempt budget exhausted: ' if transient else 'operation error: ')
-                                 + stage + ' (' + type(exc).__name__ + ')')
+                                 + stage + ' (' + type(exc).__name__ + ')',
+                                 operation_error=capture(exc, stage, now))
             return self.store.save(rid, last_api_error=type(exc).__name__)
         # Successful status polling is not an error retry and does not slide the deadline.
         changes = dict(api_attempts=0)
