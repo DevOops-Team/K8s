@@ -943,6 +943,47 @@ class RelocationHolds(unittest.TestCase):
         self.assertEqual(self.holds([rr(phase="Accepted", isolatedAt=None)]), {})
         self.assertEqual(self.holds([rr(sourceCluster="")]), {})
 
+    @staticmethod
+    def running_old(name="job-a-g0001", gpus=3, cluster="worker1"):
+        w = wl(name, gpus, "T0")
+        w["status"]["clusterName"] = cluster
+        return w
+
+    @staticmethod
+    def new_rr(action="moveToSpare", created=None, phase=None, **spec):
+        """복구 컨트롤러가 막 만든 요청 (relocator가 아직 격리 전)"""
+        spec = {"action": action, "jobRef": "training/job-a-g0001", "sourceCluster": "worker1", "toGeneration": 2,
+                **spec}
+        return {"metadata": {"creationTimestamp": created or D.kube.now_rfc3339()},
+                "spec": {k: v for k, v in spec.items() if v is not None},
+                "status": {"phase": phase} if phase else {}}
+
+    def test_running_job_held_from_request_creation(self):
+        # GPU-415: 스트래글러 이전은 옛 실행이 도는 중에 요청이 온다. 접수·격리 전부터 옛 잡 크기만큼 지킨다
+        self.assertEqual(self.holds([self.new_rr()], [self.running_old()]), {"job-a-g0002": ("worker1", 3)})
+        self.assertEqual(self.holds([self.new_rr(phase="Accepted")], [self.running_old()]),
+                         {"job-a-g0002": ("worker1", 3)})
+        self.assertEqual(self.holds([self.new_rr("restartInPlace")], [self.running_old()]),
+                         {"job-a-g0002": ("worker1", 3)})
+
+    def test_request_hold_needs_running_old_job_and_spec(self):
+        self.assertEqual(self.holds([self.new_rr()]), {})   # 옛 잡이 이미 없음
+        gone = self.running_old()
+        gone["metadata"]["deletionTimestamp"] = D.kube.now_rfc3339()
+        self.assertEqual(self.holds([self.new_rr()], [gone]), {})
+        for bad in (self.new_rr(sourceCluster=None), self.new_rr(toGeneration=None), self.new_rr(toGeneration="2"),
+                    self.new_rr(jobRef="training/not-a-job"), self.new_rr("evacuateCluster"),
+                    self.new_rr(phase="Failed"), self.new_rr(created="2020-01-01T00:00:00Z")):
+            self.assertEqual(self.holds([bad], [self.running_old()]), {}, bad)
+
+    def test_request_hold_released_when_new_job_placed(self):
+        wls = [self.running_old(), wl("job-a-g0002", 3, "T1", nominated=["worker1"])]
+        self.assertEqual(self.holds([self.new_rr()], wls), {})
+
+    def test_failed_old_job_is_not_held_twice(self):
+        # 이미 실패로 끝난 잡은 실패한 잡 자리 지키기가 옛 이름으로 지킨다. 새 이름으로 또 빼지 않는다
+        self.assertEqual(self.holds([self.new_rr()], [failed("job-a-g0001", 3)]), {"job-a-g0001": ("worker1", 3)})
+
     def test_released_when_new_job_is_placed(self):
         self.assertEqual(self.holds([rr()], [wl("job-a-g0002", 4, "T1", nominated=["worker1"])]), {})
         self.assertEqual(self.holds([rr()], [wl("job-a-g0002", 4, "T1")]), {"job-a-g0002": ("worker1", 4)})   # 대기 중
@@ -1338,10 +1379,15 @@ class RecoveryCapacity(unittest.TestCase):
         r = self.ask({"w1": (1, 1), "w2": (4, 1)})
         self.assertEqual((r["available"], r["cluster"]), (True, "w1"))
 
-    def test_source_without_spare_falls_back_to_other_worker(self):
+    def test_source_without_spare_uses_normal_nodes(self):
+        # GPU-415: 예비를 복구 잡이 쓰는 중이어도 일반 노드에 자리가 있으면 원래 클러스터 (12/10 eks-b)
         r = self.ask({"w1": (4, 0), "w2": (1, 1)})
-        self.assertEqual((r["available"], r["cluster"]), (True, "w2"))
+        self.assertEqual((r["available"], r["cluster"]), (True, "w1"))
         self.assertEqual((r["spare_free"], r["normal_free_after_stop"]), (0, 4))   # 원래 클러스터 값
+
+    def test_source_without_spare_too_small_falls_back(self):
+        r = self.ask({"w1": (1, 0), "w2": (1, 1)})
+        self.assertEqual((r["available"], r["cluster"]), (True, "w2"))
 
     def test_source_too_small_falls_back(self):
         r = self.ask({"w1": (0, 1), "w2": (2, 0)})
