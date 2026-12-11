@@ -5,7 +5,8 @@
 init_non_transient_failure로 저장한다. 최초 사건 ID·원본 event·HOLD 시각·이력은 유지한다.
 분류기 선도착인 경우 이전 사유는 previous_hold_reason에도 남긴다. 추가 HOLD 알림을
 만들지 않는다. 기존에 검증된 related_init_failure가 남아 있는 classifier HOLD도 상태
-스캔에서 CAS로 보정한다. 이미 재개·RR·운영자 재검토가 진행 중인 건은 덮어쓰지 않는다.
+스캔에서 CAS로 보정한다. 이미 재개·일반 RR·운영자 재검토가 진행 중인 건은 덮어쓰지 않는다. init 정리 요청만
+진행 중인 HOLD는 원인 정규화가 가능하며 정리/ACK 상태는 바꾸지 않는다.
 
 init detail은 transient와 허용된 error_code만 저장하고 원문 error·URL·자격증명·실수형
 SDK 상세는 저장/발행하지 않는다. download_failed의 AccessDenied/403, 인증 오류,

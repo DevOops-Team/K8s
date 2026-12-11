@@ -75,7 +75,8 @@ def retry_event(record, event):
 def canonical_init_hold(record):
     """Prefer verified non-transient init evidence, retaining the original incident."""
     source = linked_init(record)
-    if (not source or record.get('state') != 'HOLD' or record.get('relocation_request')
+    if (not source or record.get('state') != 'HOLD'
+            or (record.get('relocation_request') and not record.get('init_stop_requested'))
             or record.get('hold_configuration_retry') or record.get('hold_recheck_retired')
             or record.get('reason') not in ('HOLD', 'classifier_hold')):
         return {}

@@ -54,3 +54,11 @@ class InitDiagnosticTests(unittest.TestCase):
   for change in ({'job_id':'other'},{'generation':2},{'detail':{'transient':True}}):
    source=init();source.update(change)
    self.assertEqual(canonical_init_hold(dict(state='HOLD',reason='HOLD',event=classifier(),related_init_failure=source)),{})
+
+ def test_existing_init_cleanup_can_normalize_but_normal_rr_cannot(self):
+  from recovery.hold_correlation import canonical_init_hold
+  from test_hold_correlation import init,classifier
+  record=dict(state='HOLD',reason='HOLD',event=classifier(),related_init_failure=init(),relocation_request='rr')
+  self.assertEqual(canonical_init_hold(record),{})
+  self.assertEqual(canonical_init_hold(dict(record,init_stop_requested=True))['hold_reason_code'],'init_non_transient_failure')
+  self.assertEqual(canonical_init_hold(dict(record,init_stop_requested=True,hold_configuration_retry=True)),{})
