@@ -361,9 +361,18 @@ class Workflow:
             return self.store.save(rid, state='HOLD', action='HOLD', reason=str(exc),
                                    retry_count=self.store.fencing_record(e['job_id']).get('retry_count'))
         except RecoveryBlocked as exc:
+            from recovery.event_disposition import LOCK_REASON, disposition
+            if str(exc) == LOCK_REASON:
+                closed = disposition(self.store, record)
+                if closed:
+                    return self.store.save(rid, **closed)
             return self.store.save(rid, state='HOLD', action='HOLD', reason=str(exc),
                                    retry_count=self.store.fencing_record(e['job_id']).get('retry_count'))
         if job is None:
+            from recovery.event_disposition import disposition
+            closed = disposition(self.store, record)
+            if closed:
+                return self.store.save(rid, **closed)
             return self.store.save(rid, state='STALE')
         record = self.store.save(rid, recovery_action=action,
                                  routing_reason=record.get('routing_reason') or (decision.get('reason', 'classifier_recommendation')

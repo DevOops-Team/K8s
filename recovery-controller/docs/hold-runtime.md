@@ -11,7 +11,19 @@ HOLD_COMMAND_SIGNING_KEY로 서명을 검증하고, execute 모드·상태 버�
 
 운영 반영에는 이 코드의 이미지 배포가 필요하다. 데이터 DB 021/023 및 수집기 구독이
 준비된 뒤 첫 recovery.state와 v_recovery_hold_state, v_recovery_hold_requests를 확인한다.
-현재 발행 간격은 기존 snapshot_seconds(기본 30초)를 유지한다.
+상태 내용 변경은 다음 스캔(기본 5초)에서 버전을 올려 발행한다. Kafka 발행 실패는
+다음 스캔에서 재시도하며 성공 전에는 전달 완료로 기억하지 않는다. 재시작·리더 교체
+시 기존 스냅샷도 처음 한 번 재발행하여 미전달 상태를 보정한다.
+
+진행 중·HOLD·REVIEW·최종 확정 전 RECOVERED는 snapshot_seconds(기본 30초,
+최대 60초)로 신선도를 갱신한다. Backend의 90초 기준을 유지할 수 있다.
+IGNORED·STALE·REJECTED·OBSERVED·finalized=true RECOVERED는 변경 없으면
+30초 재발행을 하지 않는다. resync_seconds(기본 900초, 300..86400초)마다 다시
+발행하여 PostgreSQL 투영의 누락을 보정한다. 같은 내용의 재발행은 버전을 올리지 않는다.
+
+이 최적화는 Kafka 발행량을 줄인다. 변경 감지·명령 처리를 위한 기존 5초 DynamoDB
+스캔은 유지하며, DynamoDB 읽기 비용을 줄이거나 Streams를 도입하는 변경은 아니다.
+전체 대조는 보존된 스냅샷의 재발행이며 삭제/TTL tombstone 동기화는 포함하지 않는다.
 
 관리자 VPN 상태 재확인은 기존 결과 토픽도 구독한다. 요청·결과만으로 재개하지 않으며,
 계약과 다른 파트 연결 범위는 [VPN 재확인](vpn-recheck.md)을 따른다.

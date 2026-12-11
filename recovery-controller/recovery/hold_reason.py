@@ -1,5 +1,8 @@
 """Finite HOLD reason labels; raw errors and identifiers never become Prometheus labels."""
 _CODES = {
+    'existing_recovery_linked': 'existing_recovery_linked',
+    'execution_generation_superseded': 'execution_generation_superseded',
+    'another recovery holds job lock': 'recovery_lock_unresolved',
     'vpn_management_path_down': 'vpn_management_path_down',
     'vpn_execution_identity_missing': 'vpn_execution_identity_missing',
     'restart blocked by non-transient init failure': 'init_non_transient_failure',

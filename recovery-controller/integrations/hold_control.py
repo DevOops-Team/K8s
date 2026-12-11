@@ -21,7 +21,7 @@ ACTIONS = {
 CAPACITY = {'straggler_capacity_insufficient','straggler_capacity_unknown'}
 IDENTITY = re.compile(r'^[A-Za-z0-9][A-Za-z0-9:_.-]{0,191}$')
 UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
-WATCH = ('state','reason','event','hold_diagnostic','stopped_stage','waiting_phase','stage','budget_stage',
+WATCH = ('state','reason','related_event_id','event','hold_diagnostic','stopped_stage','waiting_phase','stage','budget_stage',
  'hold_recheck_request','hold_recheck_consumed','hold_recheck_retired','relocation_request','relocation_cancelled',
  'related_init_failure','init_stop_pending','init_stop_requested','init_stop_generation','init_cleanup_state',
  'vpn_stop_pending','vpn_stop_requested','vpn_recovery_event_id','vpn_resume_approved','finalized','vpn_recheck_request')
@@ -31,11 +31,13 @@ def iso(now):
 
 def config(value=None):
  value={} if value is None else value
- if not isinstance(value,dict) or set(value)-{'enabled','request_topic','result_topic','snapshot_seconds'}:
+ if not isinstance(value,dict) or set(value)-{'enabled','request_topic','result_topic','snapshot_seconds','resync_seconds'}:
   raise ValueError('invalid hold_control configuration')
- out=dict(dict(enabled=True,request_topic=REQUEST_TOPIC,result_topic=RESULT_TOPIC,snapshot_seconds=30),**value)
+ out=dict(dict(enabled=True,request_topic=REQUEST_TOPIC,result_topic=RESULT_TOPIC,snapshot_seconds=30,resync_seconds=900),**value)
  if type(out['enabled']) is not bool or type(out['snapshot_seconds']) is not int or not 5<=out['snapshot_seconds']<=60:
   raise ValueError('invalid hold_control timing or enabled flag')
+ if type(out['resync_seconds']) is not int or not 300<=out['resync_seconds']<=86400:
+  raise ValueError('hold_control.resync_seconds must be 300..86400')
  if any(not isinstance(out[k],str) or not out[k].strip() for k in ('request_topic','result_topic')) or out['request_topic']==out['result_topic']:
   raise ValueError('HOLD request/result topics must be distinct')
  # Accept legacy configuration without allowing it to disable this runtime.
@@ -61,6 +63,8 @@ def snapshot(record):
   reasonCode=reason,holdRecordedAt=int(diagnostic.get('recorded_at') or 0),
   blockingEvidence=diagnostic.get('blocking_evidence') or '',lastCheck=str(diagnostic.get('last_check') or ''),
   relocationRequest=record.get('relocation_request') or '',availableActions=allowed)
+ if record['state']=='RECOVERED':result['finalized']=record.get('finalized') is True
+ if record.get('related_event_id'):result['relatedEventId']=record['related_event_id']
  evidence=event.get('site_evidence') or {}
  if (event.get('source')=='site' and event.get('category')=='network'
      and event.get('suggested_action')=='hold' and isinstance(evidence,dict)
@@ -104,14 +108,22 @@ class HoldControl:
     ConditionExpression=expected,ExpressionAttributeNames=names,ExpressionAttributeValues=values)
   else:version=int(record.get('hold_control_version',0))
   if version<1:return
-  if self.sent.get(rid)==(version,int(now)//self.settings['snapshot_seconds']):return
+  last=self.sent.get(rid)
+  # Active states retain freshness heartbeats. Immutable final states only need
+  # a slower anti-entropy replay; a changed version always bypasses the timer.
+  terminal=(record['state'] in ('IGNORED','STALE','REJECTED','OBSERVED')
+            or (record['state']=='RECOVERED' and record.get('finalized') is True))
+  interval=self.settings['resync_seconds'] if terminal else self.settings['snapshot_seconds']
+  if last and last[0]==version and 0<=now-last[1]<interval:return
   payload=dict(state,stateVersion=version,observedAt=iso(now))
   envelope=dict(event_id=rid+':control:'+str(version)+':'+str(int(now)//self.settings['snapshot_seconds']),
    schema_version=1,type='recovery.state',source='recovery-controller',occurred_at=iso(now),
    job_id=state['jobId'] or None,generation=state['generation'] or None,cluster=state['cluster'] or None,
    payload=payload)
   self._emit(self.topic,state['jobId'] or rid,envelope)
-  self.sent[rid]=(version,int(now)//self.settings['snapshot_seconds'])
+  # Advance delivery memory only after confirmed Kafka delivery. Failure leaves
+  # this version eligible on the next scan, including after a leader restart.
+  self.sent[rid]=(version,now)
  def snapshot_loop(self,stop):
   # Separate from urgent recovery operations: a slow Kafka projection never delays STOP/ACK.
   while not stop.is_set():
