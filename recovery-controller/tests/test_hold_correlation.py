@@ -80,6 +80,8 @@ class Table:
                                'CancellationReasons': [{'Code': 'ConditionalCheckFailed'}, {'Code': 'None'}]}, 'TransactWriteItems')
         owner.setdefault('related_hold_event_ids', set()).update(pv[':ids'])
         if ':init' in pv: owner['related_init_failure'] = copy.deepcopy(pv[':init'])
+        for name,field in parent['ExpressionAttributeNames'].items():
+            if name.startswith('#primary'):owner[field]=copy.deepcopy(pv[':'+name[1:]])
         for name, key in child['ExpressionAttributeNames'].items():
             if name != '#state': incoming[key] = copy.deepcopy(cv[':' + name[1:]])
 
@@ -100,7 +102,7 @@ class HoldCorrelationTests(unittest.TestCase):
                 reason='init failure is not transient; verify permissions and configuration before retry')
         return self.store.save(rid, state='HOLD', action='HOLD', reason='HOLD')
 
-    def test_both_orders_keep_first_reason_and_count_once(self):
+    def test_both_orders_prefer_init_reason_and_count_once(self):
         for first, second in [('init', 'classifier'), ('classifier', 'init')]:
             with self.subTest(first=first):
                 self.setUp()
@@ -108,8 +110,8 @@ class HoldCorrelationTests(unittest.TestCase):
                 follower = self.hold(second)
                 root = self.store.get(first)
                 self.assertEqual((follower['state'], follower['related_event_id']), ('IGNORED', first))
-                self.assertEqual(root['reason'], before['reason'])
-                self.assertEqual(root['hold_diagnostic'], before['hold_diagnostic'])
+                self.assertEqual(root['hold_reason_code'], 'init_non_transient_failure')
+                self.assertEqual(root['hold_diagnostic']['recorded_at'], before['hold_diagnostic']['recorded_at'])
                 self.assertEqual(root['related_hold_event_ids'], {second})
                 self.assertEqual(self.metrics.record_hold.call_count, 1)
                 self.assertEqual(self.store.get(second)['event']['event_id'], second)
@@ -178,7 +180,7 @@ class HoldCorrelationTests(unittest.TestCase):
         self.hold('classifier')
         self.hold('init')
         root = self.store.get('classifier')
-        self.assertEqual(root['reason'], 'HOLD')
+        self.assertEqual(root['hold_reason_code'], 'init_non_transient_failure')
         self.assertEqual(snapshot(root)['availableActions'], ['recheck_after_repair'])
         self.assertNotEqual(effective_event(root).get('component'), 'ckpt-init')
         root['hold_configuration_retry'] = True

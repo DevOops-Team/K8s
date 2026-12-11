@@ -418,7 +418,7 @@ class PodAdapterTests(unittest.TestCase):
             'exit_code': 4, 'reason': 'download_failed',
             'detail': {'transient': False, 'elapsed': 1.5, 'error': 'AccessDenied'}})
         signal = self.collect(pod)
-        self.assertEqual(signal['detail'], {'transient': False})
+        self.assertEqual(signal['detail'], {'transient': False, 'error_code': 'access_denied'})
         self.assertEqual(decision(signal)['action'], 'HOLD')
 
     def test_bad_report_never_uses_legacy_checkpoint(self):

@@ -70,3 +70,23 @@ def retry_event(record, event):
         # evidence into a retry. Preserve the incident/recovery ID and raw event.
         event = dict(source, event_id=event['event_id'])
     return event
+
+
+def canonical_init_hold(record):
+    """Prefer verified non-transient init evidence, retaining the original incident."""
+    source = linked_init(record)
+    if (not source or record.get('state') != 'HOLD' or record.get('relocation_request')
+            or record.get('hold_configuration_retry') or record.get('hold_recheck_retired')
+            or record.get('reason') not in ('HOLD', 'classifier_hold')):
+        return {}
+    from recovery.init_failure import decision
+    init = decision(source)
+    if init['failure_class'] != 'INIT_NON_TRANSIENT_FAILURE':
+        return {}
+    changes = dict(reason=init['reason'], hold_reason_code='init_non_transient_failure',
+                   failure_class=init['failure_class'], init_failure_class=init['failure_class'],
+                   stopped_stage='CKPT_INIT', previous_hold_reason=record.get('reason'))
+    if isinstance(record.get('hold_diagnostic'), dict):
+        changes['hold_diagnostic'] = dict(record['hold_diagnostic'], reason_code='init_non_transient_failure',
+                                         last_check='init_non_transient_failure', stage='CKPT_INIT')
+    return changes
