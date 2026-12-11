@@ -56,6 +56,10 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(s.operations([record('unknown',reason_override='ignored')],{},1000,False),[])
         records=[dict(record('x'),reason='configuration invalid'),record('done','RECOVERED',finalized=True)]
         self.assertEqual(s.operations(records,{},1000,True),[])
+    def test_legacy_ambiguous_job_failure_is_rechecked_in_bounded_background(self):
+        r=record('old');r['reason']='ambiguous_job_failure';r['event']['lifecycle_type']='job.failed'
+        self.assertEqual(Schedule().operations([r],{},1000,True)[0][0],r)
+
     def test_api_backoff_is_respected(self):
         r=record('h',hold_poll_next_at=1300)
         self.assertEqual(Schedule().operations([r],{},1000,True),[])

@@ -17,6 +17,30 @@ def matches(fault, failure, window):
             and fault_at < failure.get('job_failed_deadline', failed_at + window))
 
 
+def ordered_candidates(records, failure, window):
+    # DynamoDB scan order is undefined; durable first receipt, then event ID.
+    return sorted((other for other in records if matches(other, failure, window)),
+                  key=lambda other: (other['created_at'], other['event']['event_id']))
+
+
+def recheck_ambiguous(workflow, record):
+    if (record.get('state') != 'HOLD' or record.get('reason') != 'ambiguous_job_failure'
+            or record['event'].get('lifecycle_type') != 'job.failed'
+            or not whole(record.get('job_failed_deadline'))):
+        return None
+    window = record['job_failed_deadline'] - record['created_at']
+    if window <= 0:
+        return None
+    candidates = ordered_candidates(list(workflow.store.records()), record, window)
+    if not candidates:
+        return None
+    # Historical HOLDs have their own published result. Preserve their event ID
+    # and history, closing via the regular HOLD result outbox rather than hiding
+    # the row as a new receipt or claiming execution authority.
+    return dict(disposition=dict(state='IGNORED', action='NONE', reason='existing_recovery_linked',
+                                 related_event_id=candidates[0]['event']['event_id']))
+
+
 def reconcile(runner, record, now):
     store, event = runner.store, record['event']
     rid = event['event_id']
@@ -34,14 +58,11 @@ def reconcile(runner, record, now):
         record = store.save(rid, expected_state='RECEIVED', job_failed_deadline=int(received) + window,
                             stage='WAITING_FOR_FAULT', action='NONE')
     records = list(store.records())  # Complete, consistent pagination before choosing a match.
-    candidates = [other for other in records if matches(other, record, window)]
-    if len(candidates) == 1 and store.link_job_failure(candidates[0], record):
+    candidates = ordered_candidates(records, record, window)
+    if candidates and store.link_job_failure(candidates[0], record):
         return store.get(rid)
     if now < record['job_failed_deadline']:
         return record
-    if len(candidates) > 1:
-        return store.save(rid, expected_state='RECEIVED', state='HOLD', action='HOLD',
-                          reason='ambiguous_job_failure', stopped_stage='WAITING_FOR_FAULT')
     fence = store.fencing_record(event['job_id'])
     if whole(fence.get('generation')) and fence['generation'] > event['generation']:
         return store.save(rid, expected_state='RECEIVED', state='STALE', action='NONE',

@@ -16,12 +16,12 @@ ACTIONS = {
  'old_placement_mismatch':'recheck_fault', 'unclassified_job_failure':'recheck_fault',
  'init_non_transient_failure':REPAIR, 'config_mismatch':REPAIR, 'registration_missing':REPAIR,
  'api_attempts_exhausted':REPAIR, 'operation_error':REPAIR,
- 'straggler_capacity_insufficient':REPAIR, 'straggler_capacity_unknown':REPAIR,
+ 'straggler_capacity_insufficient':REPAIR, 'straggler_capacity_unknown':REPAIR, 'stage_timeout':REPAIR,
 }
 CAPACITY = {'straggler_capacity_insufficient','straggler_capacity_unknown'}
 IDENTITY = re.compile(r'^[A-Za-z0-9][A-Za-z0-9:_.-]{0,191}$')
 UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
-WATCH = ('state','reason','related_event_id','event','hold_diagnostic','stopped_stage','waiting_phase','stage','budget_stage',
+WATCH = ('operation_error','state','reason','related_event_id','event','hold_diagnostic','stopped_stage','waiting_phase','stage','budget_stage',
  'hold_recheck_request','hold_recheck_consumed','hold_recheck_retired','relocation_request','relocation_cancelled',
  'related_init_failure','init_stop_pending','init_stop_requested','init_stop_generation','init_cleanup_state',
  'vpn_stop_pending','vpn_stop_requested','vpn_recovery_event_id','vpn_resume_approved','finalized','vpn_recheck_request')
@@ -48,14 +48,16 @@ def snapshot(record):
  event=record['event'];diagnostic=record.get('hold_diagnostic') or {}
  reason=hold_reason_code(record.get('reason',''))
  allowed=[]
- if (record.get('state')=='HOLD' and record.get('relocation_cancelled') is None
-     and not record.get('hold_recheck_retired') and event.get('job_id') and event.get('cluster')
+ if (record.get('state')=='HOLD' and event.get('job_id') and event.get('cluster')
      and type(event.get('generation')) is int and event['generation']>0 and diagnostic.get('recorded_at')):
-  action=ACTIONS.get(reason)
+  action=ACTIONS.get(reason,'recheck_fault')
   from recovery.hold_correlation import linked_init
   if linked_init(record):action=REPAIR
-  if action and not (reason in CAPACITY and record.get('relocation_request')):allowed=[action]
-  if record.get('init_stop_requested') and record.get('init_cleanup_state')!='STOP_CONFIRMED':allowed=[]
+  if (record.get('relocation_cancelled') is not None or record.get('hold_recheck_retired')
+      or (reason in CAPACITY and record.get('relocation_request'))
+      or (record.get('init_stop_requested') and record.get('init_cleanup_state')!='STOP_CONFIRMED')):
+   action='recheck_fault'  # Read-only evidence lookup cannot bypass a stop/cancel barrier.
+  allowed=[action]
   from integrations.vpn_recheck import target
   if target(record):allowed=[] if (record.get('vpn_recheck_request') or {}).get('pending') else [VPN_RECHECK]
  result = dict(sourceEventId=event['event_id'],jobId=event.get('job_id') or '',cluster=event.get('cluster') or '',
@@ -63,6 +65,9 @@ def snapshot(record):
   reasonCode=reason,holdRecordedAt=int(diagnostic.get('recorded_at') or 0),
   blockingEvidence=diagnostic.get('blocking_evidence') or '',lastCheck=str(diagnostic.get('last_check') or ''),
   relocationRequest=record.get('relocation_request') or '',availableActions=allowed)
+ from recovery.operation_error import public
+ error=public(record.get('operation_error'))
+ if error:result['operationError']=error
  from recovery.init_failure import record_diagnostic_code
  init_code=record_diagnostic_code(record)
  if init_code:

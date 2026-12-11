@@ -39,6 +39,8 @@ def recheckable(record, now):
     if record.get('init_stop_pending') or (record.get('event') and linked_init(record) and not record.get('init_stop_requested')):
         return True
     reason = record.get('reason', '')
+    if reason=='ambiguous_job_failure' and record['event'].get('lifecycle_type')=='job.failed':
+        return True
     if reason in SITE_HOLDS and not record.get('relocation_request'):
         return True
     if approval(record, now) or (reason in CAPACITY_HOLDS and fresh_source(record, now)):

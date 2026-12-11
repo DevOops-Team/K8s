@@ -74,6 +74,10 @@ def approval(record, now):
 def inspect(workflow, record, now):
     if not workflow.execute or record.get('relocation_cancelled') is not None:
         return None
+    from recovery.job_failed import recheck_ambiguous
+    linked_failure = recheck_ambiguous(workflow, record)
+    if linked_failure:
+        return linked_failure
     from recovery.event_disposition import LOCK_REASON, disposition
     if record.get('reason') == LOCK_REASON:
         closed = disposition(workflow.store, record)

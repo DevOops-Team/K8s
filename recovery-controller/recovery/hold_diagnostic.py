@@ -65,4 +65,9 @@ def kafka_fields(record):
     diagnostic = project(record.get('hold_diagnostic'))
     history = record.get('hold_history')
     entries = [entry for item in history if (entry := project(item))] if isinstance(history, list) else []
-    return dict(hold_diagnostic=diagnostic, hold_history=entries or ([diagnostic] if diagnostic else []))
+    fields = dict(hold_diagnostic=diagnostic, hold_history=entries or ([diagnostic] if diagnostic else []))
+    from recovery.operation_error import public
+    error = public(record.get('operation_error'))
+    if error:
+        fields['operation_error'] = error
+    return fields
