@@ -74,6 +74,11 @@ def approval(record, now):
 def inspect(workflow, record, now):
     if not workflow.execute or record.get('relocation_cancelled') is not None:
         return None
+    from recovery.event_disposition import LOCK_REASON, disposition
+    if record.get('reason') == LOCK_REASON:
+        closed = disposition(workflow.store, record)
+        if closed:
+            return dict(disposition=closed)
     from recovery.straggler_recheck import effective_event, fresh_source, CAPACITY_HOLDS
     event = effective_event(record)
     if not event.get('job_id') or type(event.get('generation')) is not int:

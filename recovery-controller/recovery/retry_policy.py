@@ -65,6 +65,11 @@ class Runner:
             snapshot = copy.deepcopy(record)
             snapshot.pop('pending_results', None)
             pending.append(snapshot)
+        closed = progress.get('disposition')
+        if closed:
+            return save(**closed, pending_results=pending, published=False, publish_attempts=0,
+                        publish_next_at=0, result_occurred_at=None,
+                        result_sequence=int(record.get('result_sequence', 0)) + 1)
         replacement = progress.get('replacement_recovery_id')
         if progress.get('placement_conflict') or replacement:
             # Preserve an unpublished HOLD result before recording the new decision.
