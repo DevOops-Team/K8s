@@ -17,6 +17,7 @@
     그 클러스터의 빈 GPU에서 재제출 잡이 쓸 수만큼만 빼 둔다 (남는 GPU에는 다른 잡을 보냄, GPU-354).
     재배치 실행기는 옛 잡을 먼저 내리고 새 잡을 넣는데, 그 사이 풀린 자리를 쿼터를 쥐고 기다리던 학습 잡이
     가져가면 복구 잡이 들어갈 곳이 없어진다. 새 잡이 지명되거나 RELOCATION_HOLD_SECONDS가 지나면 푼다.
+    옛 실행이 아직 돌면(스트래글러 이전) relocator 격리 전, 요청이 생긴 때부터 지킨다 (GPU-415).
   - 실패한 잡 자리 지키기: 돌던 잡이 실패로 끝나면 복구 요청이 접수될 때까지 그 클러스터에서 그 잡의 GPU 수만큼 빼 둔다.
     잡이 예고 없이 죽으면 복구 요청보다 먼저 자리가 풀려 대기 잡이 가져간다 (GPU-354). 원인은 가리지 않고,
     요청이 접수되면 재배치 자리 지키기가 이어받는다. 요청이 안 생기면 FAILED_HOLD_SECONDS 뒤 푼다.
@@ -396,7 +397,8 @@ def csv(s):
 
 
 def relocation_holds(mgr, all_wls, clusters=None) -> dict:
-    """진행 중인 재배치가 지켜야 할 자리: {재제출 JobSet 이름: (원래 클러스터, GPU 수)}. 먼저 격리한 순.
+    """진행 중인 재배치가 지켜야 할 자리: {재제출 JobSet 이름: (원래 클러스터, GPU 수)}. 먼저 격리한(접수 전이면 만든) 순.
+    옛 실행이 아직 돌고 있으면 relocator가 접수·격리하기 전, 요청이 생긴 때부터 지킨다 (GPU-415, 아래 _started_hold).
     뒤에 실패로 끝난 잡의 자리(failed_holds)를 붙인다: 복구 요청이 접수되기 전 구간.
     요청 status는 재배치 실행기만 쓴다 (admission-policy.yaml). 조회가 안 되면 지키기 없이 계속한다"""
     try:
@@ -404,30 +406,59 @@ def relocation_holds(mgr, all_wls, clusters=None) -> dict:
     except Exception as e:  # noqa: BLE001  CRD 없음·권한 없음·끊김
         log.warning("재배치 요청 조회 실패 -> 이번 루프는 재배치 자리 지키기 없음: %s", e)
         return {}
+    failed = failed_holds(all_wls, rrs, mgr, clusters)
     placed = {kube.workload_owner(w)[1] for w in all_wls
               if (w.get("status") or {}).get("clusterName") or (w.get("status") or {}).get("nominatedClusterNames")}
+    running = {kube.workload_owner(w)[1] for w in all_wls
+               if not kube.is_true(w, "Finished") and not w["metadata"].get("deletionTimestamp")}
     out, held = {}, {}   # held: 클러스터 -> 앞 재배치들이 지킨 GPU 합
     by_name = {c.name: c for c in clusters or []}
     new_sizes = {kube.workload_owner(w)[1]: sum(kube.workload_pods(w)) for w in all_wls}
-    for rr in sorted(rrs, key=lambda r: (r.get("status") or {}).get("isolatedAt") or ""):
+    for rr in sorted(rrs, key=lambda r: (r.get("status") or {}).get("isolatedAt")
+                     or (r.get("metadata") or {}).get("creationTimestamp") or ""):
         st, spec = rr.get("status") or {}, rr.get("spec") or {}
         if st.get("phase") in RR_ENDED or spec.get("action") not in IN_PLACE:   # 취소된 요청도 끝난 것: 새 잡이 오지 않는다
             continue
-        src, job_id, gen = st.get("sourceCluster"), st.get("jobId"), st.get("toGeneration")
-        since_at = st.get("stoppedAt") or st.get("isolatedAt")
+        old_size = None
+        if st.get("stoppedAt") or st.get("isolatedAt"):
+            src, job_id, gen = st.get("sourceCluster"), st.get("jobId"), st.get("toGeneration")
+            since_at = st.get("stoppedAt") or st.get("isolatedAt")
+        else:
+            started = _started_hold(rr, failed, running)
+            if not started:
+                continue
+            src, job_id, gen, since_at, old = started
+            old_size = new_sizes.get(old)
         if not (src and job_id and gen and since_at) or kube.since(since_at) > RELOCATION_HOLD_SECONDS:
             continue
         new = R.jobset_name(job_id, int(gen))
         if new in placed:   # 새 잡이 지명·입장했으면 그 자리는 이미 계산에 들어가 있음
             continue
-        gpus = new_sizes.get(new) or st.get("gpus") or MAX_JOB_GPUS
+        gpus = new_sizes.get(new) or st.get("gpus") or old_size or MAX_JOB_GPUS
         # 제출본이 생긴 뒤에는 부족한 원래 워커를 막지 않는다. 옛 실행 종료 전의 자리 보호는 유지한다.
         if new in new_sizes and src in by_name and by_name[src].free_for(True) - held.get(src, 0) < gpus:
             continue
         out[new] = (src, gpus)
         held[src] = held.get(src, 0) + gpus
-    out.update(failed_holds(all_wls, rrs, mgr, clusters))
+    out.update(failed)
     return out
+
+
+def _started_hold(rr, failed, running):
+    """relocator가 아직 격리하지 않은 요청을 지금부터 지킬지: (원래 클러스터, 잡 ID, 새 세대, 지키기 시작 시각, 옛 JobSet) 또는 None.
+    옛 실행이 아직 돌 때만 지킨다 (스트래글러 이전처럼 멈추기 전에 요청이 오는 경우, GPU-415).
+    복구 컨트롤러가 디스패처에 자리를 확인한 뒤 요청을 만들므로, 그때부터 지켜야 확인한 빈자리를 학습 잡이 먼저 가져가지 않는다.
+    이미 실패로 끝난 잡은 failed_holds가 옛 이름으로 지키므로 여기서 또 지키지 않는다 (같은 자리를 두 번 빼지 않게).
+    값은 복구 컨트롤러가 만들 때 정한 spec에서 읽는다 (status는 relocator가 접수할 때 쓴다)"""
+    spec, meta = rr.get("spec") or {}, rr.get("metadata") or {}
+    old = (spec.get("jobRef") or "").rpartition("/")[2]
+    if not old or old in failed or old not in running:
+        return None
+    job_id = R.parse_name(old)[0]
+    gen = spec.get("toGeneration")
+    if not job_id or type(gen) is not int:
+        return None
+    return spec.get("sourceCluster"), job_id, gen, meta.get("creationTimestamp"), old
 
 
 _failed_hold_logged = set()   # 지키기 시작을 한 번만 남기려고 (루프마다 반복 방지)
@@ -1103,8 +1134,10 @@ def recovery_capacity(mgr, workers, payload):
     source = Cluster(cluster)
     fill_node_capacity(source, worker, excluded_node=node, released_job=(namespace, jobset))
     result = {'spare_free': source.spare_free, 'normal_free_after_stop': source.node_free}
-    # 1) 원래 클러스터: 예비 1장 이상 + 잡 전체 수용
-    if source.spare_free > 0 and source.nodes_for(True) >= count:
+    # 1) 원래 클러스터: 일반 + 예비로 잡 전체 수용. 예비가 0이어도 된다 (GPU-415): moveToSpare로 예비를 복구 잡이 쓰는 동안
+    #    검사를 통과해 돌아온 노드는 일반 노드로 비어 있다. 일반 빈자리는 학습 잡도 쓸 수 있으므로
+    #    복구 요청이 생긴 때부터 재배치 자리 지키기가 지킨다 (relocation_holds)
+    if source.nodes_for(True) >= count:
         return {'available': True, 'cluster': cluster, **result}
     # 2) 원래 클러스터에 자리가 없으면 다른 워커 (ADR-38과 같은 기준: Active·펜싱 아님·exclude 아님).
     #    exclude 조회 실패는 예외 그대로 → 503 → 복구 컨트롤러 HOLD
