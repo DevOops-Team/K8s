@@ -47,6 +47,7 @@ class InitDiagnosticTests(unittest.TestCase):
   self.assertEqual(row['event'],original)
   self.assertEqual(row['previous_hold_reason'],'HOLD')
   self.assertEqual(row['hold_control_snapshot']['initFailureCode'],'init_s3_access_denied')
+  self.assertEqual(row['hold_control_snapshot']['initFailureSourceEventId'],'init')
   self.assertEqual(row['hold_control_snapshot']['reasonCode'],'init_non_transient_failure')
  def test_unrelated_or_transient_init_does_not_override_classifier_reason(self):
   from recovery.hold_correlation import canonical_init_hold

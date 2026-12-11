@@ -65,7 +65,10 @@ def snapshot(record):
   relocationRequest=record.get('relocation_request') or '',availableActions=allowed)
  from recovery.init_failure import record_diagnostic_code
  init_code=record_diagnostic_code(record)
- if init_code:result['initFailureCode']=init_code
+ if init_code:
+  result['initFailureCode']=init_code
+  from recovery.hold_correlation import linked_init
+  result['initFailureSourceEventId']=(linked_init(record) or record['event'])['event_id']
  if record['state']=='RECOVERED':result['finalized']=record.get('finalized') is True
  if record.get('related_event_id'):result['relatedEventId']=record['related_event_id']
  evidence=event.get('site_evidence') or {}
