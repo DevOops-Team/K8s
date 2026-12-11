@@ -335,17 +335,26 @@ class Store:
         if 'updated_at' in owner:
             parent_condition += ' AND updated_at = :updated'
             parent_values[':updated'] = owner['updated_at']
+        parent_names = {'#state': 'state'}
         parent_update = 'ADD related_hold_event_ids :ids'
         from recovery.hold_correlation import family
         if family(current['event']) == 'init':
             parent_values[':init'] = dynamo_value(current['event'])
-            parent_update = 'SET related_init_failure = :init ' + parent_update
+            from recovery.hold_correlation import canonical_init_hold
+            changes = canonical_init_hold(dict(owner, related_init_failure=current['event']))
+            assignments = ['related_init_failure = :init']
+            for i, (field, value) in enumerate(changes.items()):
+                name, marker = '#primary'+str(i), ':primary'+str(i)
+                parent_names[name] = field
+                parent_values[marker] = dynamo_value(value)
+                assignments.append(name+' = '+marker)
+            parent_update = 'SET '+', '.join(assignments)+' '+parent_update
         try:
             self.table.meta.client.transact_write_items(TransactItems=[
                 {'Update': dict(TableName=self.table.name, Key={'pk': 'event#' + owner_id},
                     UpdateExpression=parent_update,
                     ConditionExpression=parent_condition,
-                    ExpressionAttributeNames={'#state': 'state'}, ExpressionAttributeValues=parent_values)},
+                    ExpressionAttributeNames=parent_names, ExpressionAttributeValues=parent_values)},
                 {'Update': dict(TableName=self.table.name, Key={'pk': 'event#' + rid},
                     UpdateExpression='SET ' + ', '.join(f'#{i} = :{i}' for i in range(len(linked))),
                     ConditionExpression='#state = :prior',

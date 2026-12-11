@@ -63,6 +63,12 @@ def snapshot(record):
   reasonCode=reason,holdRecordedAt=int(diagnostic.get('recorded_at') or 0),
   blockingEvidence=diagnostic.get('blocking_evidence') or '',lastCheck=str(diagnostic.get('last_check') or ''),
   relocationRequest=record.get('relocation_request') or '',availableActions=allowed)
+ from recovery.init_failure import record_diagnostic_code
+ init_code=record_diagnostic_code(record)
+ if init_code:
+  result['initFailureCode']=init_code
+  from recovery.hold_correlation import linked_init
+  result['initFailureSourceEventId']=(linked_init(record) or record['event'])['event_id']
  if record['state']=='RECOVERED':result['finalized']=record.get('finalized') is True
  if record.get('related_event_id'):result['relatedEventId']=record['related_event_id']
  evidence=event.get('site_evidence') or {}
@@ -98,6 +104,17 @@ class HoldControl:
   if self.producer.flush(2) or not errors or errors[0]:raise RuntimeError('HOLD Kafka delivery unconfirmed')
  def publish_snapshot(self,record,now):
   rid=record['event']['event_id']
+  from recovery.hold_correlation import canonical_init_hold
+  changes=canonical_init_hold(record)
+  if changes:
+   expected,names,values=condition(record,WATCH+('hold_configuration_retry',))
+   updates=[]
+   for i,(field,value) in enumerate(changes.items()):
+    name,marker='#primary'+str(i),':primary'+str(i)
+    names[name]=field;values[marker]=value;updates.append(name+'='+marker)
+   self.store.table.update_item(Key={'pk':'event#'+rid},UpdateExpression='SET '+','.join(updates),
+    ConditionExpression=expected,ExpressionAttributeNames=names,ExpressionAttributeValues=values)
+   record=dict(record,**changes)
   state=snapshot(record)
   if record.get('hold_control_snapshot')!=state:
    expected,names,values=condition(record,WATCH+('hold_control_version',))

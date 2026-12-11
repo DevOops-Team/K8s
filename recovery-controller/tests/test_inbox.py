@@ -112,7 +112,7 @@ class InboxTests(unittest.TestCase):
         self.assertFalse(accept_message(consumer, workflow, message))
         consumer.commit.assert_called_once()
         record = store.events['s3-permission-denied']
-        self.assertEqual(record['event']['detail'], {'transient': False})
+        self.assertEqual(record['event']['detail'], {'transient': False, 'error_code': 'access_denied'})
         result = workflow.tick(record)
         self.assertEqual(result['state'], 'HOLD')
         self.assertEqual(result['failure_class'], 'INIT_NON_TRANSIENT_FAILURE')

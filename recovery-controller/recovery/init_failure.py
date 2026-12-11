@@ -1,6 +1,7 @@
 """ckpt-init failure adapter and conservative recovery decisions (no worker API calls)."""
 import hashlib
 import json
+import re
 from decimal import Decimal
 
 POLICY = {
@@ -20,13 +21,65 @@ def _integer(value):
 
 
 def failure_detail(value):
-    """Keep only the typed retry hint; arbitrary SDK details may contain DynamoDB-invalid floats."""
+    """Preserve retry hints and allowlisted display codes, never raw SDK error text."""
     if not isinstance(value, dict):
         return None
-    if 'transient' not in value:
-        return {}
-    hint = value['transient']
-    return {'transient': hint if type(hint) is bool else None}
+    result = {}
+    if 'transient' in value:
+        hint = value['transient']
+        result['transient'] = hint if type(hint) is bool else None
+    codes = {
+        'access_denied': r'AccessDenied|Forbidden|(?<![0-9])403(?![0-9])',
+        'credentials_invalid': r'ExpiredToken|InvalidAccessKeyId|SignatureDoesNotMatch',
+        'object_missing': r'NoSuchKey|NoSuchBucket|(?<![0-9])404(?![0-9])',
+        'connection_failed': r'EndpointConnectionError|ConnectTimeoutError|ReadTimeoutError|ConnectionClosedError',
+    }
+    raw = value.get('error')
+    for code, pattern in codes.items():
+        if value.get('error_code') == code or (isinstance(raw, str) and re.search(pattern, raw[:4096])):
+            result['error_code'] = code
+            break
+    return result
+
+
+def diagnostic_code(event):
+    """Display-only facts. Never changes retry/stop decisions."""
+    if event.get('component') != 'ckpt-init':
+        return None
+    reason = event.get('init_reason')
+    exact = {'world_size_mismatch': (5, 'init_world_size_mismatch'),
+             'config_mismatch': (5, 'init_config_mismatch'),
+             'no_item': (6, 'init_registration_missing'),
+             'ddb_unreachable': (4, 'init_ddb_connection_failed'),
+             'generation_mismatch': (2, 'init_generation_mismatch'),
+             'owner_claim_failed': (3, 'init_owner_conflict'),
+             'download_stalled': (4, 'init_download_stalled'),
+             'download_too_slow': (4, 'init_download_too_slow'),
+             'corrupt': (7, 'init_checkpoint_corrupt')}
+    if reason in exact and event.get('exit_code') == exact[reason][0]:
+        return exact[reason][1]
+    if event.get('exit_code') != 4:
+        return None
+    detail = event.get('detail') or {}
+    if not isinstance(detail, dict):
+        return None
+    if reason == 'download_failed':
+        code = {'access_denied': 'init_s3_access_denied',
+                'credentials_invalid': 'init_s3_credentials_invalid',
+                'object_missing': 'init_s3_object_missing',
+                'connection_failed': 'init_s3_connection_failed'}.get(detail.get('error_code'))
+        if code:
+            return code
+        if detail.get('transient') is True:
+            return 'init_download_transient'
+    if nontransient(event):
+        return 'init_nontransient_unknown'
+    return None
+
+
+def record_diagnostic_code(record):
+    from recovery.hold_correlation import linked_init
+    return diagnostic_code(linked_init(record) or record['event'])
 
 
 def nontransient(event):

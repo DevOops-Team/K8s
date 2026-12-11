@@ -27,8 +27,13 @@ def traceparent(value):
 
 
 def business_event(event):
-    return {k: v for k, v in event.items() if k not in TRACE_FIELDS
-            and k not in ('classification_type', 'classification_occurred_at')}
+    result = {k: v for k, v in event.items() if k not in TRACE_FIELDS
+              and k not in ('classification_type', 'classification_occurred_at')}
+    # New display-only diagnostics must not change the persisted business digest
+    # when Kafka replays an event accepted before this field existed.
+    if event.get('component') == 'ckpt-init' and isinstance(result.get('detail'), dict):
+        result['detail'] = {k:v for k,v in result['detail'].items() if k != 'error_code'}
+    return result
 
 
 def settings(value=None):
