@@ -30,6 +30,9 @@ def retirement_reason(record, job):
 def recheckable(record, now):
     if record.get('hold_recheck_retired'):
         return False
+    from recovery.legacy_init_hold import eligible
+    if eligible(record):
+        return True
     from recovery.vpn_hold import legacy_hold
     if record.get('vpn_stop_pending') or legacy_hold(record):
         return True
