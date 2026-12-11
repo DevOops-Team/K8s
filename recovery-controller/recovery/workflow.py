@@ -330,6 +330,13 @@ class Workflow:
                 and fence.get('rejected_generation') == e['generation']):
             return self.store.save(rid, state='IGNORED', action='NONE',
                                    reason='execution_already_rejected')
+        if state == 'RECEIVED':
+            # The existing workflow may already own this entire old training group.
+            # Resolve that before per-node input preparation can create another HOLD.
+            from recovery.event_disposition import LINKED, disposition
+            closed = disposition(self.store, record)
+            if closed and closed['reason'] == LINKED:
+                return self.store.save(rid, **closed)
         # Inside Runner's retry/deadline budget, including held stop-progress polling.
         lost = self.refresh_relocation_inputs(record)
         if lost is not None:
