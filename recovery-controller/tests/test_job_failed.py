@@ -128,12 +128,38 @@ class JobFailedTests(unittest.TestCase):
         self.assertEqual(envelope['payload']['recovery_id'], 'fault')
         self.assertEqual(self.store.get(self.rid)['state'], 'LINKED')
 
-    def test_ambiguous_faults_do_not_claim_failure(self):
-        self.fault(1022)
-        self.fault(1051, 'another-fault')
-        self.assertEqual(self.tick(1052)['state'], 'RECEIVED')
-        self.assertEqual(self.tick(1300)['reason'], 'ambiguous_job_failure')
-        self.assertNotIn('job_failed_event_id', self.store.get('fault'))
+    def test_multiple_faults_choose_first_durable_receipt_without_claiming(self):
+        self.fault(1051, 'a-later')
+        self.fault(1022, 'z-first')
+        result=self.tick(1052)
+        self.assertEqual((result['state'],result['related_event_id']),('LINKED','z-first'))
+        self.assertEqual(self.store.get('z-first')['job_failed_event_id'],self.rid)
+        self.assertNotIn('job_failed_event_id',self.store.get('a-later'))
+        self.assertEqual(self.executor.calls,[])
+
+    def test_same_receipt_time_is_ordered_by_event_id_after_restart(self):
+        self.fault(1022,'z')
+        self.fault(1022,'a')
+        self.runner=Runner(self.store,self.workflow,Mock(),'recovery.action')
+        self.assertEqual(self.tick(1030)['related_event_id'],'a')
+
+    def test_published_first_fault_does_not_fall_through_to_a_later_candidate(self):
+        self.fault(1022,'first',published=True)
+        self.fault(1023,'second')
+        result=self.tick(1300)
+        self.assertEqual((result['state'],result['related_event_id']),('IGNORED','first'))
+        self.assertNotIn('job_failed_event_id',self.store.get('second'))
+
+    def test_existing_ambiguous_hold_closes_through_normal_outbox(self):
+        self.tick(1000)
+        self.store.save(self.rid,state='HOLD',reason='ambiguous_job_failure',published=True)
+        self.fault(1051,'later')
+        self.fault(1022,'first')
+        result=self.tick(1400)
+        self.assertEqual((result['state'],result['reason'],result['related_event_id']),
+                         ('IGNORED','existing_recovery_linked','first'))
+        self.assertFalse(result['published'])
+        self.assertEqual(self.executor.calls,[])
 
     def test_init_failure_suppresses_hold_without_pairing(self):
         self.store.events['init'] = dict(state='RECEIVED', event=dict(
