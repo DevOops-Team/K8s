@@ -42,6 +42,11 @@ def recheckable(record, now):
     if record.get('init_stop_pending') or (record.get('event') and linked_init(record) and not record.get('init_stop_requested')):
         return True
     reason = record.get('reason', '')
+    from recovery.event_disposition import LOCK_REASON
+    if (reason == LOCK_REASON and not record.get('relocation_request')
+            and record.get('relocation_cancelled') is None
+            and not record.get('explicit_cancel_request')):
+        return True  # Re-run existing evidence-based linking; never claim a new recovery here.
     if reason=='ambiguous_job_failure' and record['event'].get('lifecycle_type')=='job.failed':
         return True
     if reason in SITE_HOLDS and not record.get('relocation_request'):

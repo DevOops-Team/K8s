@@ -120,3 +120,67 @@ class DispositionTests(unittest.TestCase):
         result=Runner(self.store,self.flow,Producer(),'recovery.action').poll_held(self.store.get('second'),1000,False)
         self.assertEqual(result['reason'],LINKED)
         self.assertEqual(self.store.fence,before)
+
+class ScheduledLockHoldTests(unittest.TestCase):
+    setUp = DispositionTests.setUp
+    group_recovery = DispositionTests.group_recovery
+
+    def held(self):
+        return self.store.save('second', state='HOLD', action='HOLD', reason=LOCK_REASON, published=True)
+
+    def test_scheduler_links_covered_group_without_new_execution(self):
+        from runtime.scheduling import Schedule
+        self.group_recovery(advanced=True)
+        held = self.held()
+        before = copy.deepcopy(self.store.fence)
+        schedule = Schedule()
+        selected = schedule.operations([held], {}, 1000, True)
+        self.assertEqual(len(selected), 1)
+        result = Runner(self.store, self.flow, Producer(), 'recovery.action').operation(selected[0][0], 1000, False)
+        self.assertEqual((result['state'], result['reason'], result['related_event_id']), ('IGNORED', LINKED, 'first'))
+        self.assertEqual(result['result_sequence'], 1)
+        self.assertEqual(self.store.fence, before)
+        self.assertEqual(self.flow.executor.calls, [])
+        self.assertEqual(schedule.operations([result], {}, 1030, True), [])
+
+    def test_unknown_relation_stays_hold_and_rechecks_after_cooldown(self):
+        from runtime.scheduling import Schedule
+        self.store.events['first']['event']['node'] = 'different'
+        held = self.held()
+        schedule = Schedule()
+        self.assertEqual(len(schedule.operations([held], {}, 1000, True)), 1)
+        result = Runner(self.store, self.flow, Producer(), 'recovery.action').poll_held(held, 1000, False)
+        self.assertEqual(result['state'], 'HOLD')
+        self.assertEqual(schedule.operations([result], {}, 1029, True), [])
+        self.assertEqual(len(schedule.operations([result], {}, 1030, True)), 1)
+        self.assertEqual(self.flow.executor.calls, [])
+
+    def test_lookup_failure_backs_off_without_closing_hold(self):
+        from runtime.scheduling import Schedule
+        held = self.held()
+        self.store.fencing_record = Mock(side_effect=TimeoutError())
+        result = Runner(self.store, self.flow, Producer(), 'recovery.action').poll_held(held, 1000, False)
+        self.assertEqual(result['state'], 'HOLD')
+        self.assertEqual(result['hold_poll_error'], 'TimeoutError')
+        self.assertGreater(result['hold_poll_next_at'], 1000)
+        self.assertEqual(Schedule().operations([result], {}, 1000, True), [])
+        self.assertEqual(self.flow.executor.calls, [])
+
+    def test_old_generation_closes_stale_without_releasing_authority(self):
+        self.store.fence['generation'] += 1
+        before = copy.deepcopy(self.store.fence)
+        result = Runner(self.store, self.flow, Producer(), 'recovery.action').poll_held(self.held(), 1000, False)
+        self.assertEqual((result['state'], result['reason']), ('STALE', STALE))
+        self.assertEqual(self.store.fence, before)
+
+    def test_backlog_is_bounded_and_observe_and_retired_do_not_poll(self):
+        from runtime.scheduling import Schedule
+        held = self.held()
+        backlog = [dict(held, event=dict(held['event'], event_id='h'+str(i))) for i in range(50)]
+        new = dict(held, state='RECEIVED', event=dict(held['event'], event_id='new'))
+        active = dict(held, state='REQUESTED', event=dict(held['event'], event_id='active'))
+        selected = Schedule().operations(backlog+[active,new], {}, 1000, True)
+        self.assertEqual([r['event']['event_id'] for r,_ in selected[:2]], ['new','active'])
+        self.assertEqual(len(selected), 3)
+        self.assertEqual(Schedule().operations(backlog, {}, 1000, False), [])
+        self.assertEqual(Schedule().operations([dict(held,hold_recheck_retired=True)], {}, 1000, True), [])
