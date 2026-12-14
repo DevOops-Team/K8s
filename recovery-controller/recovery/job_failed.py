@@ -23,15 +23,78 @@ def ordered_candidates(records, failure, window):
                   key=lambda other: (other['created_at'], other['event']['event_id']))
 
 
+FAILURE_HOLDS = frozenset({'ambiguous_job_failure', 'unclassified_job_failure'})
+
+
+def rechecked_fault(fault, failure):
+    """Explicit classifier back-reference, independent of the expired join window.
+
+    This only closes a history row. The new fault retains its own normal policy,
+    fencing, stop evidence and retry-budget checks; it gains no authority here.
+    """
+    event, failed = fault['event'], failure['event']
+    request = event.get('recheck_request_id')
+    return (is_fault(event) and fault.get('state') not in ('STALE', 'IGNORED')
+            and event.get('classification_type') in ('fault.detected', 'fault.held', 'fault.reclassified')
+            and event.get('source_event_id') == failed['event_id']
+            and isinstance(request, str) and bool(request.strip()) and len(request) <= 200
+            and all(event.get(key) == failed.get(key) for key in ('job_id', 'generation', 'cluster'))
+            and bool(failed.get('cluster'))
+            and whole(fault.get('created_at')) and whole(failure.get('job_failed_deadline'))
+            and fault['created_at'] >= failure['job_failed_deadline'])
+
+
+def completed_late_fault(fault, failure):
+    """A completed old-group recovery can resolve a no-classification HOLD.
+
+    Use the durable completion snapshot, not today's fencing recovery_id (finish
+    removes it and later recoveries may advance it). RECOVERED alone is not proof:
+    the normal workflow must have verified progress and finalized the recovery.
+    """
+    event, failed = fault['event'], failure['event']
+    return (is_fault(event)
+            and event.get('classification_type') in ('fault.detected', 'fault.reclassified')
+            and event.get('source_event_id') is None and event.get('recheck_request_id') is None
+            and bool(failed.get('cluster'))
+            and all(event.get(key) == failed.get(key) for key in ('job_id', 'generation', 'cluster'))
+            and not (failed.get('jobset_uid') and event.get('jobset_uid')
+                     and failed['jobset_uid'] != event['jobset_uid'])
+            and whole(fault.get('created_at')) and whole(failure.get('job_failed_deadline'))
+            and fault['created_at'] >= failure['job_failed_deadline']
+            and fault.get('state') == 'RECOVERED' and fault.get('stage') == 'COMPLETED'
+            and fault.get('finalized') is True
+            and fault.get('generation') == failed['generation'] + 1
+            and (fault.get('recovery_action') or fault.get('action')) in (
+                'RETRY_GROUP', 'QUARANTINE_AND_RETRY', 'FENCE_AND_EVACUATE')
+            and bool(fault.get('relocation_request'))
+            and fault.get('relocation_cancelled') is None and not fault.get('explicit_cancel_request')
+            and not fault.get('init_stop_requested') and not fault.get('vpn_stop_pending')
+            and fault.get('target_cluster') in ('eks-a', 'eks-b', 'eks-c')
+            and all(isinstance(fault.get(key), str) and bool(fault[key]) for key in (
+                'evidence_jobset_uid', 'evidence_progress_id', 'evidence_placement_id'))
+            and whole(fault.get('evidence_completed_step')) and fault['evidence_completed_step'] > 0)
+
+
 def recheck_ambiguous(workflow, record):
-    if (record.get('state') != 'HOLD' or record.get('reason') != 'ambiguous_job_failure'
+    if (record.get('state') != 'HOLD' or record.get('reason') not in FAILURE_HOLDS
             or record['event'].get('lifecycle_type') != 'job.failed'
+            or record.get('relocation_request') or record.get('explicit_cancel_request')
+            or record.get('relocation_cancelled') is not None
             or not whole(record.get('job_failed_deadline'))):
         return None
     window = record['job_failed_deadline'] - record['created_at']
     if window <= 0:
         return None
-    candidates = ordered_candidates(list(workflow.store.records()), record, window)
+    records = list(workflow.store.records())
+    candidates = sorted((other for other in records if rechecked_fault(other, record)),
+                        key=lambda other: (other['created_at'], other['event']['event_id']))
+    if not candidates and record['reason'] == 'ambiguous_job_failure':
+        candidates = ordered_candidates(records, record, window)
+    if not candidates and record['reason'] == 'unclassified_job_failure':
+        completed = [other for other in records if completed_late_fault(other, record)]
+        # Conflicting successful histories are not resolved by scan order.
+        if len(completed) == 1:
+            candidates = completed
     if not candidates:
         return None
     # Historical HOLDs have their own published result. Preserve their event ID

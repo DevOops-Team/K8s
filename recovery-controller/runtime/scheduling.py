@@ -50,7 +50,8 @@ def recheckable(record, now):
             and record.get('relocation_cancelled') is None
             and not record.get('explicit_cancel_request')):
         return True  # Re-run existing evidence-based linking; never claim a new recovery here.
-    if reason=='ambiguous_job_failure' and record['event'].get('lifecycle_type')=='job.failed':
+    from recovery.job_failed import FAILURE_HOLDS
+    if reason in FAILURE_HOLDS and record['event'].get('lifecycle_type')=='job.failed':
         return True
     if reason in SITE_HOLDS and not record.get('relocation_request'):
         return True
