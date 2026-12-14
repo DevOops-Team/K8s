@@ -94,7 +94,7 @@ def legacy_hold(record):
             and record.get('reason') in ('collector_unhealthy', 'HOLD', 'classifier_reclassified_hold')
             and event.get('source') == 'site' and event.get('category') == 'network'
             and event.get('suggested_action') == 'hold' and bool(event.get('job_id'))
-            and type(event.get('generation')) is int and event['generation'] > 0
+            and whole(event.get('generation')) and event['generation'] > 0
             and isinstance(evidence, dict) and evidence.get('state') == 'down'
             and evidence.get('cause') == 'management_path')
 

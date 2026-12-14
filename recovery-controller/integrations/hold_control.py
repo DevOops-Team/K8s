@@ -22,7 +22,7 @@ CAPACITY = {'straggler_capacity_insufficient','straggler_capacity_unknown'}
 IDENTITY = re.compile(r'^[A-Za-z0-9][A-Za-z0-9:_.-]{0,191}$')
 UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 WATCH = ('operation_error','state','reason','related_event_id','event','hold_diagnostic','stopped_stage','waiting_phase','stage','budget_stage',
- 'hold_recheck_request','hold_recheck_consumed','hold_recheck_retired','relocation_request','relocation_cancelled',
+ 'hold_recheck_request','hold_recheck_consumed','hold_recheck_retired','hold_recheck_retired_reason','relocation_request','relocation_cancelled',
  'related_init_failure','init_stop_pending','init_stop_requested','init_stop_generation','init_cleanup_state',
  'vpn_stop_pending','vpn_stop_requested','vpn_recovery_event_id','vpn_resume_approved','finalized','vpn_recheck_request')
 
@@ -80,9 +80,11 @@ def snapshot(record):
  if (event.get('source')=='site' and event.get('category')=='network'
      and event.get('suggested_action')=='hold' and isinstance(evidence,dict)
      and evidence.get('state')=='down' and evidence.get('cause')=='management_path'):
-  result['serviceInterruption']=dict(kind='vpn',blocked=(record['state'] in (
+  ended=(record.get('hold_recheck_retired') is True and record.get('hold_recheck_retired_reason') in (
+   'job.completed','job.cancelled','user_stop_confirmed'))
+  result['serviceInterruption']=dict(kind='vpn',blocked=(not ended and (record['state'] in (
    'RECEIVED','HOLD','CLAIMED','FENCED','REQUESTED','SUBMITTED','RESUMING')
-   or (record['state']=='RECOVERED' and record.get('finalized') is not True)))
+   or (record['state']=='RECOVERED' and record.get('finalized') is not True))))
  if record.get('vpn_recheck_request'):
   pending=record['vpn_recheck_request']
   result['vpnRecheck']=dict(requestId=pending['id'],pending=bool(pending.get('pending')),
