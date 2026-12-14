@@ -28,6 +28,9 @@ def retirement_reason(record, job):
 
 
 def recheckable(record, now):
+    from recovery.vpn_hold import legacy_hold
+    if legacy_hold(record):
+        return True  # History-only closure is allowed after execution retirement.
     if record.get('hold_recheck_retired'):
         return False
     from recovery.legacy_init_hold import eligible
@@ -96,10 +99,12 @@ class Schedule:
                 fast.append((2,record));continue
             if state != 'HOLD' or not execute:
                 continue
-            if record.get('hold_recheck_retired'):
+            from recovery.vpn_hold import legacy_hold
+            historical_vpn = legacy_hold(record) and record.get('hold_recheck_retired')
+            if record.get('hold_recheck_retired') and not historical_vpn:
                 continue
             job = jobs.get(record['event'].get('job_id'),{})
-            reason = retirement_reason(record,job)
+            reason = None if historical_vpn else retirement_reason(record,job)
             if reason:
                 background.append((record,reason));continue
             if (now >= max(int(record.get('hold_poll_next_at',0)),self.held_next.get(rid,0))

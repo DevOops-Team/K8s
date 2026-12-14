@@ -102,7 +102,9 @@ def _run(config, stop, health, tracer):
                             by_id[rid] = store.save(rid,hold_recheck_retired=True,
                                 hold_recheck_retired_reason=retired,hold_recheck_retired_at=int(time.time()))
                             continue
-                        if execute:
+                        from recovery.vpn_hold import legacy_hold
+                        historical_vpn = record.get('hold_recheck_retired') and legacy_hold(record)
+                        if execute and not historical_vpn:
                             try:
                                 registry.reconcile(record)
                             except Exception as exc:
