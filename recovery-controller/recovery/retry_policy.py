@@ -141,7 +141,8 @@ class Runner:
                 if record['state'] in ('HOLD', 'IGNORED', 'RECEIVED'):
                     return record
         if record['event'].get('lifecycle_type') == 'job.failed':
-            if record['state']=='HOLD' and record.get('reason')=='ambiguous_job_failure':
+            from recovery.job_failed import FAILURE_HOLDS
+            if record['state']=='HOLD' and record.get('reason') in FAILURE_HOLDS:
                 return self.poll_held(record, now, monitoring_hold)
             from recovery.job_failed import reconcile
             return reconcile(self, record, now)

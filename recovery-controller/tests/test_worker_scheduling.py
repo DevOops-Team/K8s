@@ -60,6 +60,13 @@ class ScheduleTests(unittest.TestCase):
         r=record('old');r['reason']='ambiguous_job_failure';r['event']['lifecycle_type']='job.failed'
         self.assertEqual(Schedule().operations([r],{},1000,True)[0][0],r)
 
+    def test_unclassified_job_failure_recheck_is_scheduled_after_new_fault(self):
+        r=record('failed');r['reason']='unclassified_job_failure';r['event']['lifecycle_type']='job.failed'
+        new=record('new','RECEIVED')
+        selected=Schedule().operations([r,new],{},1000,True)
+        self.assertEqual([item['event']['event_id'] for item,_ in selected],['new','failed'])
+        self.assertEqual(Schedule().operations([r],{},1000,False),[])
+
     def test_api_backoff_is_respected(self):
         r=record('h',hold_poll_next_at=1300)
         self.assertEqual(Schedule().operations([r],{},1000,True),[])
