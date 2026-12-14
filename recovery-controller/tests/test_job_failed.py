@@ -309,6 +309,135 @@ class JobFailedTests(unittest.TestCase):
         self.assertIn('#job_failed_deadline=:job_failed_deadline', condition)
         self.assertEqual(call['ExpressionAttributeValues'][':job_failed_deadline'], 1300)
 
+    def completed_late_fault(self, event_id='late', **changes):
+        event = dict(event_id=event_id, job_id='j1', generation=1, cluster='eks-a',
+                     node='worker', source='pod', category='app', suggested_action='restart_in_place',
+                     classification_type='fault.detected')
+        self.workflow.accept(event)
+        record = self.store.events[event_id]
+        record.update(created_at=1400, state='RECOVERED', stage='COMPLETED', finalized=True,
+                      generation=2, action='RETRY_GROUP', relocation_request='rr-'+event_id,
+                      target_cluster='eks-a', evidence_jobset_uid='new-uid-'+event_id,
+                      evidence_progress_id='progress-'+event_id,
+                      evidence_placement_id='placement-'+event_id, evidence_completed_step=1001)
+        record.update(changes)
+        return self.store.get(event_id)
+
+    def test_general_late_completed_recovery_closes_hold_without_new_recovery(self):
+        held = self.tick(1300)
+        self.store.save(self.rid, published=True)
+        late = self.completed_late_fault(published=True)
+        # finish removes recovery_id, and a later recovery may own today's fence.
+        self.store.fence = dict(generation=3, recovery_id='another-recovery')
+        self.runner = Runner(self.store, self.workflow, Mock(), 'recovery.action')
+        result = self.tick(1500)
+        self.assertEqual((result['state'], result['reason'], result['related_event_id']),
+                         ('IGNORED', 'existing_recovery_linked', 'late'))
+        self.assertEqual(result['action'], 'NONE')
+        self.assertEqual(result['job_failed_deadline'], held['job_failed_deadline'])
+        self.assertEqual(self.store.get('late'), late)
+        self.assertEqual(self.store.fence['recovery_id'], 'another-recovery')
+        self.assertEqual(self.executor.calls, [])
+        self.assertEqual(self.store.job['generation'], 1)
+        # Duplicate fault, failure and leader replacement do not reopen or resubmit.
+        self.workflow.accept(late['event'])
+        accept_message(self.consumer, self.workflow, self.message)
+        self.runner = Runner(self.store, self.workflow, Mock(), 'recovery.action')
+        self.assertEqual(self.tick(1600), result)
+        producer = self.runner.producer
+        producer.flush.return_value = 0
+        producer.produce.side_effect = lambda *a, **kw: kw['on_delivery'](None, None)
+        self.runner.deliver(result, 1600)
+        payload = json.loads(producer.produce.call_args.kwargs['value'])['payload']
+        self.assertEqual(payload['related_event_id'], 'late')
+        self.assertEqual(payload['state'], 'IGNORED')
+
+    def test_general_late_fault_waits_for_verified_completion_and_finalization(self):
+        self.tick(1300)
+        self.completed_late_fault(state='RESUMING', finalized=False, stage='RESUMING')
+        self.assertEqual(self.tick(1450)['state'], 'HOLD')
+        self.store.save('late', state='RECOVERED', stage='COMPLETED', finalized=False)
+        self.assertEqual(self.tick(1500)['state'], 'HOLD')
+        self.store.save('late', finalized=True)
+        self.assertEqual(self.tick(1550)['related_event_id'], 'late')
+
+    def test_general_late_fault_rejects_missing_or_failed_completion_snapshot(self):
+        invalid = [dict(state=s) for s in ('RECEIVED', 'HOLD', 'REJECTED', 'IGNORED', 'STALE')]
+        invalid += [dict(finalized=False), dict(stage='RESUMING'), dict(generation=3),
+                    dict(relocation_request=None), dict(action='NONE'),
+                    dict(relocation_cancelled=True), dict(explicit_cancel_request={'id': 'cancel'}),
+                    dict(init_stop_requested=True), dict(vpn_stop_pending=True), dict(target_cluster=None),
+                    dict(evidence_jobset_uid=None), dict(evidence_progress_id=None),
+                    dict(evidence_placement_id=None), dict(evidence_completed_step=None),
+                    dict(evidence_completed_step=0), dict(evidence_completed_step=1.5)]
+        for changes in invalid:
+            with self.subTest(changes=changes):
+                self.setUp()
+                self.tick(1300)
+                self.completed_late_fault(**changes)
+                self.assertEqual(self.tick(1500)['state'], 'HOLD')
+                self.assertEqual(self.executor.calls, [])
+
+    def test_general_late_fault_requires_matching_old_execution_without_other_backreference(self):
+        for changes in (dict(job_id='j2'), dict(generation=2), dict(cluster='eks-b'),
+                        dict(classification_type=None), dict(lifecycle_type='job.failed'),
+                        dict(source_event_id='different-failure'), dict(recheck_request_id='other-request'),
+                        dict(jobset_uid='wrong-old-uid')):
+            with self.subTest(changes=changes):
+                self.setUp()
+                self.tick(1300)
+                self.store.events[self.rid]['event']['jobset_uid'] = 'old-uid'
+                self.completed_late_fault()
+                self.store.events['late']['event'].update(changes)
+                self.assertEqual(self.tick(1500)['state'], 'HOLD')
+
+    def test_general_late_fault_does_not_guess_between_completed_recoveries(self):
+        self.tick(1300)
+        self.completed_late_fault('one')
+        self.completed_late_fault('two')
+        self.assertEqual(self.tick(1500)['state'], 'HOLD')
+
+    def test_general_late_completion_preserves_unpublished_hold(self):
+        self.tick(1300)
+        self.completed_late_fault()
+        result = self.tick(1500)
+        self.assertEqual(result['pending_results'][0]['reason'], 'unclassified_job_failure')
+        self.assertEqual(result['result_sequence'], 1)
+        self.assertFalse(result['published'])
+
+    def test_general_late_fault_before_original_deadline_is_not_late_completion(self):
+        self.tick(1300)
+        self.completed_late_fault(created_at=1299)
+        self.assertEqual(self.tick(1500)['state'], 'HOLD')
+
+    def test_real_workflow_progress_snapshot_is_required_before_general_hold_closure(self):
+        self.tick(1300)
+        event = dict(event_id='late', job_id='j1', generation=1, cluster='eks-a',
+                     source='pod', category='app', node='worker',
+                     suggested_action='restart_in_place', classification_type='fault.detected')
+        self.workflow.accept(event)
+        self.store.save('late', created_at=1400)
+        self.workflow.clock = lambda: 1500
+        requested = self.workflow.tick(self.store.get('late'))
+        self.assertEqual(requested['state'], 'REQUESTED')
+        self.store.fence.update(recovery_phase='NEW_RUN_SUBMITTED', owner='eks-a')
+        self.store.nodes.update(recovery_id='late')
+        self.store.nodes['placement_evidence'].update(observed_at=1500, received_at=1500)
+        self.store.nodes['progress'].update(recovery_id='late', observed_at=1500, received_at=1500,
+                                            completed_step=1000)
+        self.assertEqual(self.workflow.tick(self.store.get('late'))['state'], 'RESUMING')
+        self.assertEqual(self.tick(1500)['state'], 'HOLD')
+        self.store.nodes['progress']['completed_step'] = 1001
+        recovered = self.workflow.tick(self.store.get('late'))
+        self.assertEqual(recovered['state'], 'RECOVERED')
+        self.assertEqual(recovered['evidence_completed_step'], 1001)
+        self.assertEqual(self.tick(1510)['state'], 'HOLD')  # finish has not committed yet
+        self.store.save('late', finalized=True)
+        closed = self.tick(1520)
+        self.assertEqual(closed['related_event_id'], 'late')
+        self.assertEqual(len(self.executor.calls), 1)
+        self.assertEqual(self.store.job['generation'], 2)
+
     def test_hold_uses_existing_result_outbox(self):
         result = self.tick(1300)
         producer = self.runner.producer
