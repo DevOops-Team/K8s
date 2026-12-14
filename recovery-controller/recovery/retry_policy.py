@@ -43,11 +43,16 @@ class Runner:
             return record
         rid = record['event']['event_id']
         try:
-            from recovery.init_stop import enforce
-            record = enforce(self.workflow, record)
-            from recovery.init_cleanup import reconcile as cleanup
-            record = cleanup(self.workflow, record)
-            progress = inspect(record)
+            from recovery.legacy_init_hold import refresh as refresh_legacy_init
+            record, progress = refresh_legacy_init(self.workflow, record, now)
+            if record.get('hold_recheck_retired'):
+                return record
+            if not progress:
+                from recovery.init_stop import enforce
+                record = enforce(self.workflow, record)
+                from recovery.init_cleanup import reconcile as cleanup
+                record = cleanup(self.workflow, record)
+                progress = inspect(record)
             if not progress:
                 from recovery.hold_recheck import inspect as recheck
                 progress = recheck(self.workflow, record, now)
