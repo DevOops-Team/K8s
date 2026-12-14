@@ -23,15 +23,42 @@ def ordered_candidates(records, failure, window):
                   key=lambda other: (other['created_at'], other['event']['event_id']))
 
 
+FAILURE_HOLDS = frozenset({'ambiguous_job_failure', 'unclassified_job_failure'})
+
+
+def rechecked_fault(fault, failure):
+    """Explicit classifier back-reference, independent of the expired join window.
+
+    This only closes a history row. The new fault retains its own normal policy,
+    fencing, stop evidence and retry-budget checks; it gains no authority here.
+    """
+    event, failed = fault['event'], failure['event']
+    request = event.get('recheck_request_id')
+    return (is_fault(event) and fault.get('state') not in ('STALE', 'IGNORED')
+            and event.get('classification_type') in ('fault.detected', 'fault.held', 'fault.reclassified')
+            and event.get('source_event_id') == failed['event_id']
+            and isinstance(request, str) and bool(request.strip()) and len(request) <= 200
+            and all(event.get(key) == failed.get(key) for key in ('job_id', 'generation', 'cluster'))
+            and bool(failed.get('cluster'))
+            and whole(fault.get('created_at')) and whole(failure.get('job_failed_deadline'))
+            and fault['created_at'] >= failure['job_failed_deadline'])
+
+
 def recheck_ambiguous(workflow, record):
-    if (record.get('state') != 'HOLD' or record.get('reason') != 'ambiguous_job_failure'
+    if (record.get('state') != 'HOLD' or record.get('reason') not in FAILURE_HOLDS
             or record['event'].get('lifecycle_type') != 'job.failed'
+            or record.get('relocation_request') or record.get('explicit_cancel_request')
+            or record.get('relocation_cancelled') is not None
             or not whole(record.get('job_failed_deadline'))):
         return None
     window = record['job_failed_deadline'] - record['created_at']
     if window <= 0:
         return None
-    candidates = ordered_candidates(list(workflow.store.records()), record, window)
+    records = list(workflow.store.records())
+    candidates = sorted((other for other in records if rechecked_fault(other, record)),
+                        key=lambda other: (other['created_at'], other['event']['event_id']))
+    if not candidates and record['reason'] == 'ambiguous_job_failure':
+        candidates = ordered_candidates(records, record, window)
     if not candidates:
         return None
     # Historical HOLDs have their own published result. Preserve their event ID

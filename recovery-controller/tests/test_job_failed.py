@@ -202,6 +202,113 @@ class JobFailedTests(unittest.TestCase):
             event_id='fault', job_id='j1', generation=1, cluster='eks-a'))
         self.assertEqual(self.tick(1400)['state'], 'HOLD')
 
+    def recheck_fault(self, at=1400, event_id='rechecked', **changes):
+        event = dict(event_id=event_id, job_id='j1', generation=1, cluster='eks-a',
+                     node='worker', suggested_action='hold',
+                     source_event_id=self.rid, recheck_request_id='request-1',
+                     classification_type='fault.detected')
+        event.update(changes)
+        self.store.events.pop(event_id, None)
+        self.workflow.accept(event)
+        self.store.events[event_id]['created_at'] = at
+        return self.store.get(event_id)
+
+    def test_unclassified_hold_links_recheck_after_window_and_leader_restart(self):
+        held = self.tick(1300)
+        self.store.save(self.rid, published=True)
+        fault = self.recheck_fault()
+        self.store.save('rechecked', state='RECOVERED', finalized=True, published=True)
+        self.runner = Runner(self.store, self.workflow, Mock(), 'recovery.action')
+        result = self.tick(1500)
+        self.assertEqual((result['state'], result['action'], result['reason'], result['related_event_id']),
+                         ('IGNORED', 'NONE', 'existing_recovery_linked', 'rechecked'))
+        self.assertEqual(result['result_sequence'], 1)
+        self.assertEqual(result['job_failed_deadline'], held['job_failed_deadline'])
+        self.assertEqual(self.store.job['generation'], 1)
+        self.assertEqual(self.executor.calls, [])
+        self.assertNotIn('job_failed_event_id', self.store.get('rechecked'))
+        # Duplicate input and another leader do not reopen or create another result.
+        self.workflow.accept(fault['event'])
+        self.runner = Runner(self.store, self.workflow, Mock(), 'recovery.action')
+        self.assertEqual(self.tick(1600), result)
+        producer = self.runner.producer
+        producer.flush.return_value = 0
+        producer.produce.side_effect = lambda *a, **kw: kw['on_delivery'](None, None)
+        self.runner.deliver(result, 1600)
+        envelope = json.loads(producer.produce.call_args.kwargs['value'])
+        self.assertEqual(envelope['type'], 'recovery.decided')
+        self.assertEqual(envelope['event_id'], self.rid + ':result:1')
+        self.assertEqual(envelope['payload']['related_event_id'], 'rechecked')
+        self.assertEqual(envelope['payload']['state'], 'IGNORED')
+
+    def test_recheck_preserves_unpublished_hold_outbox(self):
+        held = self.tick(1300)
+        self.recheck_fault()
+        result = self.tick(1500)
+        self.assertEqual(result['pending_results'][0]['reason'], 'unclassified_job_failure')
+        self.assertEqual(result['pending_results'][0]['event'], held['event'])
+        self.assertEqual(result['state'], 'IGNORED')
+
+    def test_recheck_requires_explicit_backreference_and_same_execution(self):
+        self.tick(1300)
+        for changes in (dict(job_id='j2'), dict(generation=2), dict(cluster='eks-b'),
+                        dict(source_event_id='another-failure'), dict(source_event_id=None),
+                        dict(recheck_request_id=None), dict(recheck_request_id=' '),
+                        dict(classification_type=None), dict(lifecycle_type='job.failed'),
+                        dict(component='ckpt-init', exit_code=4)):
+            with self.subTest(changes=changes):
+                self.recheck_fault(**changes)
+                self.assertEqual(self.tick(1500)['state'], 'HOLD')
+        self.assertEqual(self.executor.calls, [])
+
+    def test_recheck_does_not_link_stale_ignored_or_predeadline_fault(self):
+        self.tick(1300)
+        for state, at in (('STALE', 1400), ('IGNORED', 1400), ('RECEIVED', 1299)):
+            self.recheck_fault(at)
+            self.store.save('rechecked', state=state)
+            self.assertEqual(self.tick(1500)['state'], 'HOLD')
+
+    def test_recheck_link_is_deterministic_without_retrying_refused_fault(self):
+        self.tick(1300)
+        self.recheck_fault(1450, 'later')
+        self.recheck_fault(1400, 'first')
+        self.store.save('first', state='REJECTED', published=True)
+        self.assertEqual(self.tick(1500)['related_event_id'], 'first')
+        self.assertEqual(self.store.get('first')['state'], 'REJECTED')
+        self.assertEqual(self.executor.calls, [])
+
+    def test_recheck_lookup_failure_keeps_hold(self):
+        self.tick(1300)
+        self.store.records = Mock(side_effect=OSError('read failed'))
+        result = self.tick(1400)
+        self.assertEqual(result['state'], 'HOLD')
+        self.assertEqual(result['hold_poll_error'], 'OSError')
+        self.assertNotIn('related_event_id', result)
+
+    def test_recheck_never_closes_hold_with_own_rr_or_cancel(self):
+        for values in (dict(relocation_request='rr'), dict(explicit_cancel_request={'id': 'stop'}),
+                       dict(relocation_cancelled=False)):
+            with self.subTest(values=values):
+                self.setUp()
+                self.tick(1300)
+                self.recheck_fault()
+                self.store.save(self.rid, **values)
+                from recovery.job_failed import recheck_ambiguous
+                self.assertIsNone(recheck_ambiguous(self.workflow, self.store.get(self.rid)))
+
+    def test_recheck_cas_guards_stop_intent_and_original_deadline(self):
+        from integrations.dynamodb import Store
+        held = self.tick(1300)
+        table = Mock()
+        table.update_item.return_value = dict(Attributes=dict(held, state='IGNORED'))
+        Store(table, Mock()).resume_hold(held, state='IGNORED', related_event_id='rechecked')
+        call = table.update_item.call_args.kwargs
+        condition = call['ConditionExpression']
+        for field in ('relocation_request', 'relocation_cancelled', 'explicit_cancel_request'):
+            self.assertIn('attribute_not_exists(' + field + ')', condition)
+        self.assertIn('#job_failed_deadline=:job_failed_deadline', condition)
+        self.assertEqual(call['ExpressionAttributeValues'][':job_failed_deadline'], 1300)
+
     def test_hold_uses_existing_result_outbox(self):
         result = self.tick(1300)
         producer = self.runner.producer

@@ -95,6 +95,8 @@ class Store:
         args = {':held': 'HOLD', ':reason': record.get('reason')}
         condition = '#state=:held AND #reason=:reason'
         fields = ('hold_recheck_request', 'hold_recheck_consumed', 'straggler_recheck_source', 'straggler_recheck_consumed')
+        if record['event'].get('lifecycle_type') == 'job.failed':
+            fields += ('relocation_request', 'relocation_cancelled', 'explicit_cancel_request', 'job_failed_deadline')
         if record.get('vpn_stop_pending'):
             fields += ('vpn_recovery_event_id', 'vpn_latest_down_event_id', 'vpn_stable_since',
                        'vpn_connection_identity', 'vpn_resume_approved', 'explicit_cancel_request')
