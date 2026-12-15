@@ -1,7 +1,7 @@
 """Priority and bounded I/O with a backlog of historical HOLD records."""
 import unittest
 from unittest.mock import Mock
-from runtime.scheduling import Schedule, retirement_reason
+from runtime.scheduling import Schedule, retirement_reason, vpn_resume_wait
 from integrations.dynamodb import Store
 from integrations.job_registration import JobRegistry
 from integrations.kafka import accept_message
@@ -77,6 +77,57 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(scheduler.operations([r],{},1004,True),[])
         self.assertEqual(scheduler.operations([r],{},1005,True)[0][0],r)
         self.assertNotIn('hold_poll_next_at',r)
+
+    def vpn_wait(self):
+        from test_vpn_hold import outage, normalization
+        held = record('z-vpn', generation=2, vpn_stop_pending=True, vpn_stop_requested=True,
+                      vpn_recovery_event_id='vpn-up', vpn_stable_since=1000)
+        held['event'] = outage('z-vpn', at=990)
+        restored = dict(event=normalization(target='z-vpn', at=1000), state='IGNORED')
+        return held, restored
+
+    def test_linked_vpn_wait_keeps_active_lane_after_unchanged_stability_poll(self):
+        held, restored = self.vpn_wait()
+        history = [record('a'+str(i)) for i in range(71)]
+        records = history + [held, restored]
+        scheduler = Schedule()
+        for now in (1000, 1005, 1010, 1030):
+            selected = scheduler.operations(records, {}, now, True)
+            self.assertEqual(selected[0][0], held)
+            self.assertEqual(len(selected), 2)
+        self.assertNotIn('hold_poll_next_at', held)
+
+    def test_vpn_lane_requires_fresh_matching_proof_and_obeys_api_backoff(self):
+        import copy
+        held, restored = self.vpn_wait()
+        for change in ('expired', 'wrong-job', 'no-stop', 'cancelled'):
+            h, up = copy.deepcopy(held), copy.deepcopy(restored)
+            if change == 'expired':
+                up['event']['site_evidence']['observed_at'] = '1970-01-01T00:00:00+00:00'
+            elif change == 'wrong-job':
+                up['event']['job_id'] = 'other'
+            elif change == 'no-stop':
+                h['vpn_stop_requested'] = False
+            else:
+                h['relocation_cancelled'] = True
+            self.assertFalse(vpn_resume_wait(h, {'vpn-up': up}, 1000), change)
+        for field in ('hold_poll_next_at', 'vpn_poll_next_at'):
+            h = dict(held, **{field: 1100})
+            selected = Schedule().operations([record('a'), h, restored], {}, 1000, True)
+            self.assertEqual([r['event']['event_id'] for r, _ in selected], ['a'])
+
+    def test_vpn_and_rr_share_bounded_fair_lane_without_starving_history(self):
+        held, restored = self.vpn_wait()
+        waits = [self.rr_hold('rr'+str(i)) for i in range(4)]
+        history = [record('a'+str(i)) for i in range(4)]
+        scheduler, served = Schedule(), set()
+        for now in (1000, 1005, 1010):
+            selected = scheduler.operations(waits + history + [held, restored], {}, now, True)
+            self.assertEqual(len(selected), 3)
+            self.assertEqual(sum(r in waits or r == held for r, _ in selected), 2)
+            served.update(r['event']['event_id'] for r, _ in selected)
+        self.assertIn('z-vpn', served)
+        self.assertTrue(all(r['event']['event_id'] in served for r in waits))
 
     def test_new_scan_evidence_bypasses_local_cooldown_but_not_api_backoff(self):
         scheduler = Schedule();r = record('r')
