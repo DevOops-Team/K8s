@@ -94,12 +94,13 @@ class Store:
         names = {'#state': 'state', '#reason': 'reason'}
         args = {':held': 'HOLD', ':reason': record.get('reason')}
         condition = '#state=:held AND #reason=:reason'
-        fields = ('hold_recheck_request', 'hold_recheck_consumed', 'straggler_recheck_source', 'straggler_recheck_consumed')
+        fields = ('hold_recheck_request', 'hold_recheck_consumed', 'straggler_recheck_source', 'straggler_recheck_consumed',
+                  'explicit_cancel_request', 'relocation_cancelled', 'hold_recheck_retired')
         if record['event'].get('lifecycle_type') == 'job.failed':
-            fields += ('relocation_request', 'relocation_cancelled', 'explicit_cancel_request', 'job_failed_deadline')
+            fields += ('relocation_request', 'job_failed_deadline')
         if record.get('vpn_stop_pending'):
             fields += ('vpn_recovery_event_id', 'vpn_latest_down_event_id', 'vpn_stable_since',
-                       'vpn_connection_identity', 'vpn_resume_approved', 'explicit_cancel_request')
+                       'vpn_connection_identity', 'vpn_resume_approved')
         for field in fields:
             if field in record:
                 name, value = '#' + field, ':' + field

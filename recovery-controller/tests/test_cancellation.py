@@ -82,6 +82,72 @@ class CancellationTests(unittest.TestCase):
         self.store.queue_explicit_cancel.assert_not_called()
         self.store.remember_user_stop.assert_not_called()
 
+    def unplaced_recovery_cancel(self):
+        self.store.fence.update(recovery_phase='NEW_RUN_SUBMITTED',new_jobset_uid='new-uid')
+        self.store.fence.pop('owner',None)
+        env=envelope(recovery_id='e1')
+        env.update(cluster=None,generation=2)
+        env['payload']['jobset_uid']='new-uid'
+        return env
+
+    def test_watcher_cancel_of_exact_unplaced_new_run_cancels_existing_rr(self):
+        env=self.unplaced_recovery_cancel()
+        msg,consumer,registry=Mock(),Mock(),Mock()
+        msg.topic.return_value='job.lifecycle';msg.value.return_value=json.dumps(env).encode();msg.headers.return_value=[]
+        self.assertFalse(accept_message(consumer,self.flow,msg,registry))
+        consumer.commit.assert_called_once()
+        result=self.runner.operation(self.store.get('stop1'),1000,False)
+        self.assertEqual(result['reason'],'user_stop_linked_to_recovery')
+        target=self.runner.operation(self.store.get('e1'),1001,False)
+        self.assertEqual(target['state'],'IGNORED')
+        self.requests.cancel.assert_called_once_with(EVENT,'recovery-stable','user_stop')
+        self.assertEqual(self.store.fence['generation'],2)
+        self.assertEqual(len(self.requests.calls),1)
+        self.store.remember_user_stop.assert_not_called()
+
+    def test_unplaced_recovery_cancel_rejects_wrong_scope_or_already_placed_run(self):
+        mutations=[lambda e:e['payload'].update(recovery_id='other'),
+                   lambda e:e['payload'].update(jobset_uid='other'),
+                   lambda e:e.update(generation=3),
+                   lambda e:self.store.fence.update(owner='eks-b'),
+                   lambda e:self.store.nodes.update(placement_generation=2),
+                   lambda e:self.store.fence.update(recovery_from_gen=0),
+                   lambda e:self.store.fence.update(recovery_to_gen=3),
+                   lambda e:self.store.fence.update(recovery_phase='OLD_RUN_STOPPED')]
+        for i,change in enumerate(mutations):
+            with self.subTest(case=i):
+                self.setUp();env=self.unplaced_recovery_cancel();change(env)
+                result=self.stop(env)
+                self.assertEqual(result['state'],'STALE')
+                self.store.queue_explicit_cancel.assert_not_called()
+                self.requests.cancel.assert_not_called()
+
+    def test_unplaced_cancel_rechecks_authority_before_cancel_delivery(self):
+        self.stop(self.unplaced_recovery_cancel())
+        self.store.fence['recovery_id']='replacement'
+        self.runner.operation(self.store.get('e1'),1001,False)
+        self.requests.cancel.assert_called_once_with(EVENT,'recovery-stable','recovery authority changed')
+
+    def test_generic_hold_resume_cas_includes_stop_and_retirement_markers(self):
+        from integrations.dynamodb import Store
+        table=Mock()
+        record=dict(event=EVENT,state='HOLD',reason='capacity')
+        table.update_item.return_value={'Attributes':dict(record,kind='event')}
+        Store(table,Mock()).resume_hold(record,state='RECEIVED')
+        condition=table.update_item.call_args.kwargs['ConditionExpression']
+        for field in ('explicit_cancel_request','relocation_cancelled','hold_recheck_retired'):
+            self.assertIn('attribute_not_exists('+field+')',condition)
+
+    def test_concurrent_stop_cannot_be_overwritten_by_a_stale_hold_resume(self):
+        from integrations.dynamodb import Store
+        class Conflict(Exception):
+            response={'Error':{'Code':'ConditionalCheckFailedException'}}
+        table=Mock();table.update_item.side_effect=Conflict()
+        table.get_item.return_value={'Item':dict(kind='event',event=EVENT,state='IGNORED',reason='user_stop')}
+        result=Store(table,Mock()).resume_hold(dict(event=EVENT,state='HOLD',reason='capacity'),state='RECEIVED')
+        self.assertEqual(result['state'],'IGNORED')
+        table.update_item.assert_called_once()
+
     def test_malformed_stop_is_committed_without_registration_or_inbox_write(self):
         for changes in ({'event_id': None}, {'event_id': ' '}, {'type': 'job.stopped', 'cluster': None},
                         {'cluster': None, 'source': 'unknown'}):
