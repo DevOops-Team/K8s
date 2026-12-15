@@ -31,6 +31,7 @@ _CODES = {
     'node_identity_unresolved': 'node_identity_unresolved',
     'observe_mode_cancel': 'observe_mode_cancel',
     'verified original JobSet URI/digest missing': 'original_jobset_missing',
+    'submitted jobset.json URI and sha256 are required': 'original_jobset_missing',
     'complete placement for the old generation required for relocation': 'old_placement_incomplete',
     'waiting for complete placement for the old generation': 'old_placement_pending',
     'placement does not match the old generation, cluster or fault node': 'old_placement_mismatch',

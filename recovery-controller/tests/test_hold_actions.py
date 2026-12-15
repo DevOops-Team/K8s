@@ -16,6 +16,16 @@ class HoldActionsTests(unittest.TestCase):
     def test_stage_deadline_rechecks_the_controller_evidence_path(self):
         self.assertEqual(snapshot(self.record('stage deadline exceeded: REQUESTED'))['availableActions'],['recheck_after_repair'])
 
+    def test_missing_original_template_can_request_verified_repair(self):
+        for reason in ('submitted jobset.json URI and sha256 are required',
+                       'verified original JobSet URI/digest missing'):
+            with self.subTest(reason=reason):
+                result = snapshot(self.record(reason))
+                self.assertEqual(result['reasonCode'], 'original_jobset_missing')
+                self.assertEqual(result['availableActions'], ['recheck_after_repair'])
+                retired = snapshot(self.record(reason, hold_recheck_retired=True))
+                self.assertEqual(retired['availableActions'], ['recheck_fault'])
+
     def test_incomplete_cleanup_or_retirement_only_allows_read_only_lookup(self):
         for fields in (dict(init_stop_requested=True,init_cleanup_state='PENDING'),
                        dict(hold_recheck_retired=True),dict(relocation_cancelled=False)):

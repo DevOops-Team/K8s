@@ -16,6 +16,7 @@ ACTIONS = {
  'old_placement_mismatch':'recheck_fault', 'unclassified_job_failure':'recheck_fault',
  'init_non_transient_failure':REPAIR, 'config_mismatch':REPAIR, 'registration_missing':REPAIR,
  'api_attempts_exhausted':REPAIR, 'operation_error':REPAIR,
+ 'original_jobset_missing':REPAIR,
  'straggler_capacity_insufficient':REPAIR, 'straggler_capacity_unknown':REPAIR, 'stage_timeout':REPAIR,
 }
 CAPACITY = {'straggler_capacity_insufficient','straggler_capacity_unknown'}
