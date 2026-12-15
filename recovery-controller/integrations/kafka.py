@@ -7,7 +7,7 @@ JOB_LIFECYCLE_TOPIC = 'job.lifecycle'
 
 
 def lifecycle_failure(envelope):
-    if envelope.get('schema_version') != 1:
+    if type(envelope.get('schema_version')) is not int or envelope['schema_version'] != 1:
         raise ValueError('job.init_failed requires schema_version 1')
     payload = envelope.get('payload')
     if not isinstance(payload, dict):
@@ -42,34 +42,21 @@ def lifecycle_failure(envelope):
 REGISTRATION_TYPES = ('job.submitted', 'job.placed', 'job.placement', 'job.completed')  # GPU-276: integrations/job_registration.py
 
 
-def accept_message(consumer, workflow, msg, registry=None):
-    envelope=json.loads(msg.value())
+def prepare_message(msg):
+    """Parse and validate only; no inbox, registry or offset writes in this boundary."""
+    def invalid_constant(value):
+        raise ValueError('non-finite JSON number is not allowed')
+    envelope = json.loads(msg.value(), parse_constant=invalid_constant)
+    if not isinstance(envelope, dict):
+        raise ValueError('Kafka envelope must be an object')
     lifecycle = msg.topic() == JOB_LIFECYCLE_TOPIC if hasattr(msg, 'topic') else False
     if lifecycle:
-        if envelope.get('type') in REGISTRATION_TYPES and registry is not None:
-            # Infrastructure errors (DynamoDB) propagate: the offset stays uncommitted.
-            registry.ingest(envelope)
-            consumer.commit(message=msg, asynchronous=False)
-            return False
-        if envelope.get('type') not in ('job.init_failed', 'job.failed', 'job.cancelled', 'job.stopped'):
-            consumer.commit(message=msg, asynchronous=False)
-            return False
+        if envelope.get('type') not in (
+                'job.init_failed', 'job.failed', 'job.cancelled', 'job.stopped'):
+            return envelope, None, True
         if envelope['type'] in ('job.cancelled', 'job.stopped'):
             from recovery.cancellation import lifecycle_stop
-            from recovery.workflow import validate_event
             event = lifecycle_stop(envelope)
-            try:
-                validate_event(event)
-            except ValueError as exc:
-                print(json.dumps(dict(component='kafka-intake', result='rejected',
-                                      type=envelope['type'], reason=str(exc))), flush=True)
-                consumer.commit(message=msg, asynchronous=False)
-                return False
-            if envelope['type'] == 'job.cancelled' and registry is not None:
-                if event['cluster'] is None:
-                    registry.ingest(envelope, unplaced_only=True)
-                else:
-                    registry.ingest(envelope)
         elif envelope['type'] == 'job.failed':
             if type(envelope.get('schema_version')) is not int or envelope['schema_version'] != 1:
                 raise ValueError('job.failed requires schema_version 1')
@@ -83,22 +70,69 @@ def accept_message(consumer, workflow, msg, registry=None):
             event = lifecycle_failure(envelope)
     else:
         event = envelope.get('payload', envelope)
-        if isinstance(event, dict) and event.get('component') == 'job-stop':
+        if not isinstance(event, dict):
+            raise ValueError('Kafka recovery payload must be an object')
+        if event.get('component') == 'job-stop':
             raise ValueError('stop events require the job.lifecycle topic')
         if isinstance(envelope.get('payload'), dict) and envelope.get('type') in (
                 'fault.detected', 'fault.held', 'fault.reclassified'):
-            # The classifier decision time is not payload.ts (original signal time).
             event = dict(event, classification_type=envelope['type'],
                          classification_occurred_at=envelope.get('occurred_at'))
     headers = dict(msg.headers() or []) if hasattr(msg, 'headers') else {}
-    if headers.get('rule_version'):
-        event = dict(event, rule_version=headers['rule_version'].decode('utf-8'))
+    version = headers.get('rule_version')
+    if version:
+        try:
+            version = version.decode('utf-8') if isinstance(version, bytes) else version
+        except UnicodeDecodeError:
+            version = None  # Optional provenance must not discard a valid fault.
+        if isinstance(version, str):
+            event = dict(event, rule_version=version)
     from runtime.tracing import traceparent
     parent = traceparent(event.get('traceparent')) or traceparent(envelope.get('traceparent')) or traceparent(headers.get('traceparent'))
     if parent:
         event = dict(event, traceparent=parent)
     else:
         event = {key: value for key, value in event.items() if key not in ('traceparent', 'tracestate')}
+    from recovery.workflow import validate_event
+    validate_event(event)
+    return envelope, event, lifecycle
+
+
+def reject_message(msg, exc):
+    """Keep replay coordinates and a digest in logs, never the raw payload."""
+    import hashlib
+    raw = msg.value()
+    raw = raw.encode('utf-8') if isinstance(raw, str) else raw
+    diagnostic = dict(component='kafka-intake', result='rejected',
+                      error_type=type(exc).__name__, reason=str(exc)[:256],
+                      payload_sha256=hashlib.sha256(raw or b'').hexdigest())
+    for name in ('topic', 'partition', 'offset'):
+        method = getattr(msg, name, None)
+        value = method() if callable(method) else None
+        if type(value) in (str, int):
+            diagnostic[name] = value
+    print(json.dumps(diagnostic, ensure_ascii=False), flush=True)
+
+
+def accept_message(consumer, workflow, msg, registry=None):
+    try:
+        envelope, event, lifecycle = prepare_message(msg)
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+        # Only pure input validation is caught. A valid event's storage failures
+        # (even ValueError) must propagate and leave this offset uncommitted.
+        reject_message(msg, exc)
+        consumer.commit(message=msg, asynchronous=False)
+        return False
+    if event is None:
+        if envelope.get('type') in REGISTRATION_TYPES and registry is not None:
+            registry.ingest(envelope)
+        consumer.commit(message=msg, asynchronous=False)
+        return False
+    if lifecycle and envelope['type'] == 'job.cancelled' and registry is not None:
+        if event['cluster'] is None:
+            registry.ingest(envelope, unplaced_only=True)
+        else:
+            registry.ingest(envelope)
     workflow.accept(event)
     consumer.commit(message=msg, asynchronous=False)
     return not lifecycle

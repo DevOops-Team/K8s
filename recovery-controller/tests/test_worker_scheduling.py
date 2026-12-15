@@ -42,7 +42,75 @@ class ScheduleTests(unittest.TestCase):
             generation=1,actor='admin',note='fixed registration',expires_at=1100))
         records=[record('a'+str(i)) for i in range(50)]+[requested,record('new','RECEIVED'),record('active','REQUESTED')]
         selected=Schedule().operations(records,{},1000,True)
-        self.assertEqual([r['event']['event_id'] for r,_ in selected],['new','active','repair'])
+        self.assertEqual([r['event']['event_id'] for r,_ in selected],['new','active','repair','a0'])
+
+    def rr_hold(self, rid):
+        r = record(rid, relocation_request='training/'+rid, generation=2,
+                   stopped_stage='RESUMING', budget_stage='RESUMING', waiting_phase='RESUMING')
+        r['reason'] = 'stage deadline exceeded: RESUMING'
+        r['event']['job_id'] = 'job-'+rid
+        return r
+
+    def test_rr_hold_does_not_wait_for_fifty_two_historical_jobs(self):
+        history = [record('a'+str(i)) for i in range(52)]
+        for i, r in enumerate(history):r['event']['job_id']='history-'+str(i)
+        target = self.rr_hold('z-current')
+        selected = Schedule().operations(history+[target],{},1000,True)
+        self.assertEqual(selected[0][0],target)
+        self.assertEqual(len(selected),2)  # RR and one history, not 53 slow calls.
+
+    def test_rr_lane_is_bounded_and_keeps_history_moving(self):
+        scheduler = Schedule()
+        waits = [self.rr_hold('rr'+str(i)) for i in range(6)]
+        history = [record('history'+str(i)) for i in range(3)]
+        served = set()
+        for now in (1000,1005,1010):
+            selected = scheduler.operations(waits+history,{},now,True)
+            self.assertEqual(sum(bool(r.get('relocation_request')) for r,_ in selected),2)
+            self.assertEqual(len(selected),3)
+            served.update(r['event']['event_id'] for r,_ in selected if r.get('relocation_request'))
+        self.assertEqual(len(served),6)
+
+    def test_rr_poll_uses_five_second_cooldown_without_persisting_it(self):
+        r = self.rr_hold('r');scheduler = Schedule()
+        scheduler.operations([r],{},1000,True)
+        self.assertEqual(scheduler.operations([r],{},1004,True),[])
+        self.assertEqual(scheduler.operations([r],{},1005,True)[0][0],r)
+        self.assertNotIn('hold_poll_next_at',r)
+
+    def test_new_scan_evidence_bypasses_local_cooldown_but_not_api_backoff(self):
+        scheduler = Schedule();r = record('r')
+        jobs = {'job1':{'progress':{'completed_step':100}}}
+        scheduler.operations([r],jobs,1000,True)
+        jobs['job1']['progress']['completed_step']=101
+        self.assertEqual(scheduler.operations([r],jobs,1001,True)[0][0],r)
+        self.assertEqual(scheduler.operations([r],jobs,1002,True),[])
+        jobs['job1']['progress']['completed_step']=102
+        r['hold_poll_next_at']=1100
+        self.assertEqual(scheduler.operations([r],jobs,1003,True),[])
+        self.assertEqual(scheduler.operations([r],jobs,1100,True)[0][0],r)
+
+    def test_new_rr_proof_is_preferred_and_other_rr_keeps_a_fair_slot(self):
+        scheduler = Schedule();waits=[self.rr_hold('r'+str(i)) for i in range(4)]
+        scheduler.operations(waits,{},1000,True)
+        jobs={'job-r0':{'progress':{'completed_step':101}}}
+        selected=scheduler.operations(waits,jobs,1001,True)
+        self.assertEqual([r['event']['event_id'] for r,_ in selected],['r0','r2'])
+
+    def test_retired_or_latched_failure_still_cannot_reenter_priority_lane(self):
+        retired=self.rr_hold('retired');retired['hold_recheck_retired']=True
+        failed=self.rr_hold('failed');failed['reason']='trusted restore/training failure: Error'
+        scheduler=Schedule()
+        self.assertEqual(scheduler.operations([retired,failed],{},1000,True),[])
+        self.assertEqual(scheduler.operations([retired,failed],{'job-failed':{'progress':{'completed_step':101}}},1005,True),[])
+
+    def test_read_only_scan_changes_do_not_mutate_records_or_deadlines(self):
+        import copy
+        scheduler=Schedule();r=self.rr_hold('r');r['stop_wait_deadline']=1001
+        before=copy.deepcopy(r)
+        scheduler.operations([r],{},1000,True)
+        scheduler.operations([r],{'job-r':{'progress':{'completed_step':101}}},1001,True)
+        self.assertEqual(r,before)
 
     def test_expired_approval_does_not_bypass_job_fairness(self):
         expired=record('z',hold_recheck_request=dict(id='request',reason='registered recovery job metadata missing',

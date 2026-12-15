@@ -1,4 +1,6 @@
 """Keep historical HOLD I/O behind fresh faults, active recoveries and explicit stops."""
+import hashlib
+import json
 from recovery.evidence import whole
 from recovery.workflow import TERMINAL
 from recovery.hold_recheck import INIT_IDENTITY_HOLDS, METADATA, PLACEMENT_HOLDS, approval, relocation_barrier
@@ -79,16 +81,17 @@ class Schedule:
     def __init__(self):
         self.held_next, self.held_served, self.delivery_served, self.budget_served = {}, {}, {}, {}
         self.held_job_served = {}
+        self.held_evidence = {}
 
     def operations(self, records, jobs, now, execute):
         live = {r['event']['event_id'] for r in records}
-        for cache in (self.held_next,self.held_served,self.delivery_served,self.budget_served):
+        for cache in (self.held_next,self.held_served,self.delivery_served,self.budget_served,self.held_evidence):
             for rid in set(cache)-live:
                 cache.pop(rid,None)
         job_keys = {self.job_key(r) for r in records}
         for key in set(self.held_job_served) - job_keys:
             self.held_job_served.pop(key, None)
-        fast, background = [], []
+        fast, background, recovery_waits, refreshed = [], [], [], []
         for record in records:
             rid, state = record['event']['event_id'], record['state']
             request = record.get('explicit_cancel_request')
@@ -112,24 +115,59 @@ class Schedule:
             reason = None if historical_vpn else retirement_reason(record,job)
             if reason:
                 background.append((record,reason));continue
-            if (now >= max(int(record.get('hold_poll_next_at',0)),self.held_next.get(rid,0))
-                    and recheckable(record,now)):
-                background.append((record,None))
+            # Hints only change priority; the runner still verifies authority.
+            fingerprint = self.evidence_key(record, job)
+            previous = self.held_evidence.setdefault(rid, fingerprint)
+            changed = fingerprint != previous
+            if now < int(record.get('hold_poll_next_at',0)) or not recheckable(record,now):
+                continue  # Never bypass persisted API backoff.
+            requested = approval(record,now)
+            if not changed and not requested and now < self.held_next.get(rid,0):
+                continue
+            pair = (record,None)
+            if record.get('relocation_request'):
+                recovery_waits.append(pair)
+            elif changed or requested:
+                refreshed.append(pair)
+            else:
+                background.append(pair)
         fast.sort(key=lambda pair:(pair[0],int(pair[1].get('created_at',0)),pair[1]['event']['event_id']))
-        background.sort(key=lambda pair:(0 if approval(pair[0],now) else 1,
-                                          self.held_job_served.get(self.job_key(pair[0]),-1),
-                                          self.held_served.get(pair[0]['event']['event_id'],-1),
-                                          0 if pair[0].get('relocation_request') else 1,
-                                          pair[0]['event']['event_id']))
+        def fairness(pair):
+            record = pair[0]
+            return (self.held_job_served.get(self.job_key(record),-1),
+                    self.held_served.get(record['event']['event_id'],-1),
+                    record['event']['event_id'])
+
+        recovery_waits.sort(key=fairness)
+        preferred = min(recovery_waits,key=lambda p:(0 if approval(p[0],now) else 1,
+            0 if self.evidence_key(p[0],jobs.get(p[0]['event'].get('job_id'),{})) != self.held_evidence[p[0]['event']['event_id']] else 1,
+            *fairness(p)),default=None)
+        # One preferred proof/approval and one fair RR slot; a stream of fresh
+        # proofs must not starve a different RR whose proof is still pending.
+        recovery_selected = ([preferred] + [p for p in recovery_waits if p is not preferred][:1]) if preferred else []
+        refreshed.sort(key=lambda p:(0 if approval(p[0],now) else 1,*fairness(p)))
+        background.sort(key=fairness)
         selected = [(r,None) for _,r in fast]
-        # One background operation per pass prevents 50 old HOLDs monopolizing
-        # the serial worker. Cooldown/fairness is local, no noop DynamoDB writes.
-        for record,reason in background[:1]:
+        # Separate bounded lanes prevent old HOLDs delaying active RR evidence.
+        # A history slot remains available even under continuous urgent arrivals.
+        for record,reason in recovery_selected + refreshed[:1] + background[:1]:
             rid=record['event']['event_id'];self.held_served[rid]=now
             self.held_job_served[self.job_key(record)] = now
-            self.held_next[rid]=now+30
+            self.held_evidence[rid] = self.evidence_key(record,jobs.get(record['event'].get('job_id'),{}))
+            self.held_next[rid]=now+(5 if record.get('relocation_request') else 30)
             selected.append((record,reason))
         return selected
+
+    @staticmethod
+    def evidence_key(record, job):
+        # Cached scan rows only; no extra per-HOLD API calls or state writes.
+        fields = ('progress','placement_evidence','pending_recovery_placement',
+                  'initial_jobset_identity','placement_generation','jobset_uid',
+                  'cluster','active_nodes','jobset_uri','jobset_sha256','gpu_count')
+        proof = {key:job[key] for key in fields if key in job}
+        for key in ('hold_recheck_request','straggler_recheck_source','vpn_recovery_event_id'):
+            if key in record:proof[key]=record[key]
+        return hashlib.sha256(json.dumps(proof,sort_keys=True,default=str).encode()).hexdigest()
 
     @staticmethod
     def job_key(record):
