@@ -8,7 +8,7 @@ from integrations.dynamodb import RecoveryBlocked, RetryLimitReached
 from recovery.vpn_hold import config, down, recovered
 from recovery.retry_policy import Runner
 from recovery.workflow import Workflow
-from runtime.scheduling import recheckable
+from runtime.scheduling import Schedule, recheckable
 from test_init_wait import InboxStore
 from test_workflow import Requests
 
@@ -95,6 +95,23 @@ class VPNTests(unittest.TestCase):
         self.requests.vpn_worker_ready.return_value = 'credential-3'
         self.assertEqual(self.step(now=NOW+110)['vpn_stable_since'], NOW+110)
         self.assertEqual(self.requests.calls, [])
+
+    def test_stability_timer_completes_without_new_evidence_amid_historical_holds(self):
+        self.receive(outage())
+        self.restore()  # The linked normalization has already started the timer.
+        history = [dict(event=dict(event_id=f'a-history-{i}', job_id=f'history-{i}', generation=1),
+                        state='HOLD', published=True,
+                        reason='registered recovery job metadata missing') for i in range(71)]
+        scheduler = Schedule()
+        for now in range(NOW + 60, NOW + 91, 5):
+            records = history + [self.store.get('vpn-down'), self.store.get('vpn-up')]
+            for record, _ in scheduler.operations(records, {}, now, True):
+                if record['event']['event_id'] == 'vpn-down':
+                    self.step(now=now)
+        self.assertEqual(self.store.get('vpn-down')['state'], 'REQUESTED')
+        self.assertEqual(len(self.requests.calls), 1)
+        self.assertEqual(self.requests.calls[0][1], 'restartInPlace')
+        self.assertEqual(self.store.fencing.item['generation'], 2)
 
     def test_wrong_link_generation_cluster_or_stale_recovery_cannot_resume(self):
         self.receive(outage())

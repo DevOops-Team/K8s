@@ -6,7 +6,7 @@
 
 1. 명시 취소 요청 및 전송 재시도, 새 장애/생명주기 사건.
 2. CLAIMED·REQUESTED·SUBMITTED·RESUMING과 미완료 finalization. 종료 확인과 ACK도 이 활성 복구 단계에서 처리한다.
-3. 재개 가능한 HOLD 또는 확인된 종료 작업의 HOLD 제외 처리를 한 순회에 최대 1건만 수행한다. 순환 선택으로 특정 HOLD가 굶지 않게 한다.
+3. RR을 기다리는 HOLD와 유효한 정상화 사건이 연결된 VPN 중단 HOLD는 활성 확인 대상으로 순회당 최대 2건 처리한다. VPN 안정화 타이머가 시작된 뒤 새 메시지가 없어도 5초 로컬 cooldown으로 계속 확인한다. 실제 재개 권한·신원·연결·30초 안정화 조건은 기존 runner가 검증한다. 새 근거나 운영자 재검토가 있는 HOLD 1건과 기존 배경 HOLD 1건도 별도로 처리한다. 순환 선택으로 활성 확인과 과거 이력이 서로 굶지 않게 한다. VPN 정상화 근거 만료·대상 불일치는 활성 우선순위를 받지 않으며 영속 API backoff·취소·retirement를 존중한다.
 4. 결과 outbox는 위 복구 작업 뒤에 순회당 1개 레코드씩 전달한다. 갱신된 결과를 우선하고 미전달 이력은 다음 순회에도 보존한다. 오래된 복구의 retry-budget 유지보수도 제한해서 수행한다.
 
 재개 조건이 없는 설정/신원 오류 HOLD, 이미 종료 대상으로 제외한 HOLD, published terminal 이력은 workflow.operation·배치/진행 어댑터를 매번 실행하지 않는다. 미래 API backoff도 존중한다. 변화 없는 HOLD의 hold_poll_next_at을 매번 DB에 쓰는 대신 scheduler가 30초 cooldown을 메모리에 보관한다. 실제 오류 backoff·재개·retirement는 계속 영속화한다. 재시작 시 cooldown은 사라질 수 있으나 백그라운드 1건 제한과 영속 오류 backoff는 유지된다.

@@ -77,6 +77,19 @@ def delivery_due(record, now):
     return due(record) or any(due(p) for p in record.get('pending_results', []))
 
 
+def vpn_resume_wait(record, by_id, now):
+    """A fresh linked normalization needs repeated stability polls, not a new proof."""
+    if (not record.get('vpn_stop_pending') or not record.get('vpn_stop_requested')
+            or record.get('explicit_cancel_request') or record.get('relocation_cancelled') is not None):
+        return False
+    normalization = by_id.get(record.get('vpn_recovery_event_id'))
+    original = by_id.get(record.get('vpn_latest_down_event_id'), record)
+    if not normalization:
+        return False
+    from recovery.vpn_hold import recovered
+    return recovered(normalization['event'], original['event'], now)
+
+
 class Schedule:
     def __init__(self):
         self.held_next, self.held_served, self.delivery_served, self.budget_served = {}, {}, {}, {}
@@ -84,6 +97,7 @@ class Schedule:
         self.held_evidence = {}
 
     def operations(self, records, jobs, now, execute):
+        by_id = {r['event']['event_id']:r for r in records}
         live = {r['event']['event_id'] for r in records}
         for cache in (self.held_next,self.held_served,self.delivery_served,self.budget_served,self.held_evidence):
             for rid in set(cache)-live:
@@ -119,13 +133,14 @@ class Schedule:
             fingerprint = self.evidence_key(record, job)
             previous = self.held_evidence.setdefault(rid, fingerprint)
             changed = fingerprint != previous
-            if now < int(record.get('hold_poll_next_at',0)) or not recheckable(record,now):
+            if (now < int(record.get('hold_poll_next_at',0))
+                    or now < int(record.get('vpn_poll_next_at',0)) or not recheckable(record,now)):
                 continue  # Never bypass persisted API backoff.
             requested = approval(record,now)
             if not changed and not requested and now < self.held_next.get(rid,0):
                 continue
             pair = (record,None)
-            if record.get('relocation_request'):
+            if record.get('relocation_request') or vpn_resume_wait(record, by_id, now):
                 recovery_waits.append(pair)
             elif changed or requested:
                 refreshed.append(pair)
@@ -154,7 +169,7 @@ class Schedule:
             rid=record['event']['event_id'];self.held_served[rid]=now
             self.held_job_served[self.job_key(record)] = now
             self.held_evidence[rid] = self.evidence_key(record,jobs.get(record['event'].get('job_id'),{}))
-            self.held_next[rid]=now+(5 if record.get('relocation_request') else 30)
+            self.held_next[rid]=now+(5 if record.get('relocation_request') or vpn_resume_wait(record,by_id,now) else 30)
             selected.append((record,reason))
         return selected
 
