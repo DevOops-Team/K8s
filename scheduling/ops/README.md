@@ -49,7 +49,7 @@ Git에서 예비 Pod replicas를 1로 복원하고 Argo sync한 뒤 실행한다
 EKS OFF 중에 relocator가 같은 클러스터를 펜싱하면 표시가 `eks-off,relocator`가 되어 두 조건이 다 맞아야 풀린다.
 patch에는 읽을 때의 `resourceVersion`을 붙이므로, 디스패처가 읽은 뒤 relocator가 펜싱하면 해제가 실패하고 다음 루프에서 다시 본다.
 
-relocator 펜싱(장애복구 `evacuateCluster`)의 조건은 `scheduling/README.md` "펜싱 자동 해제"에 있다.
+relocator 펜싱(장애복구 `evacuateCluster`)의 조건은 [디스패처 README](../dispatcher/README.md#펜싱-확인과-자동-해제)에 있다.
 요약: 이번 회차에 펜싱한 요청 전부 옛 실행 종료가 기록되고 이 클러스터를 덮는 종료 증거가 있음, 워커에 옛 JobSet Pod 없음,
 연결·ClusterQueue 정상과 GPU 1장 이상(학습이든 예비든)이 100초 연속. `AUTO_UNFENCE_RELOCATOR=dry-run`이면 판정·로그만 남긴다.
 
