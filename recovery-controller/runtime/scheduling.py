@@ -78,12 +78,16 @@ def delivery_due(record, now):
 class Schedule:
     def __init__(self):
         self.held_next, self.held_served, self.delivery_served, self.budget_served = {}, {}, {}, {}
+        self.held_job_served = {}
 
     def operations(self, records, jobs, now, execute):
         live = {r['event']['event_id'] for r in records}
         for cache in (self.held_next,self.held_served,self.delivery_served,self.budget_served):
             for rid in set(cache)-live:
                 cache.pop(rid,None)
+        job_keys = {self.job_key(r) for r in records}
+        for key in set(self.held_job_served) - job_keys:
+            self.held_job_served.pop(key, None)
         fast, background = [], []
         for record in records:
             rid, state = record['event']['event_id'], record['state']
@@ -112,7 +116,9 @@ class Schedule:
                     and recheckable(record,now)):
                 background.append((record,None))
         fast.sort(key=lambda pair:(pair[0],int(pair[1].get('created_at',0)),pair[1]['event']['event_id']))
-        background.sort(key=lambda pair:(self.held_served.get(pair[0]['event']['event_id'],-1),
+        background.sort(key=lambda pair:(0 if approval(pair[0],now) else 1,
+                                          self.held_job_served.get(self.job_key(pair[0]),-1),
+                                          self.held_served.get(pair[0]['event']['event_id'],-1),
                                           0 if pair[0].get('relocation_request') else 1,
                                           pair[0]['event']['event_id']))
         selected = [(r,None) for _,r in fast]
@@ -120,9 +126,16 @@ class Schedule:
         # the serial worker. Cooldown/fairness is local, no noop DynamoDB writes.
         for record,reason in background[:1]:
             rid=record['event']['event_id'];self.held_served[rid]=now
+            self.held_job_served[self.job_key(record)] = now
             self.held_next[rid]=now+30
             selected.append((record,reason))
         return selected
+
+    @staticmethod
+    def job_key(record):
+        event = record['event']
+        # Unresolved events must not share a single artificial "unknown job".
+        return ('job',event['job_id']) if event.get('job_id') else ('event',event['event_id'])
 
     def deliveries(self, records, now, changed=(), execute=False):
         from integrations.rejected_jobset import due as rejection_due

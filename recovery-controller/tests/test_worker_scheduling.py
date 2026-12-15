@@ -27,6 +27,28 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(s.operations(records,{},1010,True),[])
         self.assertEqual(s.operations(records,{},1030,True)[0][0]['event']['event_id'],'a')
         self.assertNotIn('hold_poll_next_at',records[0])
+
+    def test_many_events_for_one_job_cannot_starve_another_jobs_hold(self):
+        history=[record('a'+str(i)) for i in range(50)]
+        current=record('z-current');current['event']['job_id']='job2'
+        scheduler=Schedule()
+        scheduler.operations(history+[current],{},1000,True)
+        selected=scheduler.operations(history+[current],{},1005,True)
+        self.assertEqual(selected[0][0]['event']['event_id'],'z-current')
+        self.assertEqual(len(selected),1)
+
+    def test_valid_operator_recheck_precedes_history_but_not_new_fault_or_active_recovery(self):
+        requested=record('repair',hold_recheck_request=dict(id='request',reason='registered recovery job metadata missing',
+            generation=1,actor='admin',note='fixed registration',expires_at=1100))
+        records=[record('a'+str(i)) for i in range(50)]+[requested,record('new','RECEIVED'),record('active','REQUESTED')]
+        selected=Schedule().operations(records,{},1000,True)
+        self.assertEqual([r['event']['event_id'] for r,_ in selected],['new','active','repair'])
+
+    def test_expired_approval_does_not_bypass_job_fairness(self):
+        expired=record('z',hold_recheck_request=dict(id='request',reason='registered recovery job metadata missing',
+            generation=1,actor='admin',note='old request',expires_at=999))
+        selected=Schedule().operations([expired,record('a')],{},1000,True)
+        self.assertEqual(selected[0][0]['event']['event_id'],'a')
     def test_completed_and_cancelled_holds_are_retired_only_for_matching_generation(self):
         for kind in ('job.completed','job.cancelled'):
             job=dict(terminal_execution=dict(generation=1,jobset_uid='uid',type=kind))

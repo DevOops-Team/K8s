@@ -37,7 +37,8 @@ def validate_stop_input(event):
             or not event.get('stop_schema_valid')
             or event.get('lifecycle_source') not in ('job-watcher', 'backend')
             or event.get('stop_reason') not in ('user', 'user_stop')
-            or event.get('recovery_id') is not None
+            or (event.get('recovery_id') is not None and
+                (not isinstance(event['recovery_id'], str) or not event['recovery_id'].strip()))
             or not isinstance(event.get('job_id'), str) or not event['job_id'].strip()
             or type(event.get('generation')) is not int or event['generation'] < 1):
         raise ValueError('cluster is required except for a pre-placement user cancellation')
@@ -68,12 +69,32 @@ def receive(runner, record, now):
         placement = store.placement(event['job_id'])
         active = fence.get('recovery_id')
         if event['cluster'] is None:
-            # A cancellation with no worker identity cannot cancel a placed run or RR.
-            if (active or (fence.get('generation') == event['generation'] and fence.get('owner'))
+            # A watcher can cancel the exact new manager JobSet before dispatch
+            # assigns it a worker. Bind that intent to persisted recovery/UID
+            # evidence; never infer a worker or accept a bare clusterless stop.
+            target = store.get(active) if active and event.get('recovery_id') == active else {}
+            old = target.get('event', {}).get('generation')
+            unplaced_recovery = (
+                whole(old) and target['event'].get('job_id') == event['job_id']
+                and event['generation'] == old + 1
+                and fence.get('generation') == old + 1
+                and fence.get('recovery_from_gen') == old
+                and fence.get('recovery_to_gen') == old + 1
+                and fence.get('new_jobset_uid') == event['jobset_uid']
+                and fence.get('recovery_phase') == 'NEW_RUN_SUBMITTED'
+                and not fence.get('owner')
+                and target.get('relocation_request')
+                and (not whole(placement.get('placement_generation'))
+                     or placement['placement_generation'] < event['generation']))
+            if unplaced_recovery:
+                pass  # The common new-run identity checks below still apply.
+            elif (active or event.get('recovery_id')
+                    or (fence.get('generation') == event['generation'] and fence.get('owner'))
                     or (whole(placement.get('placement_generation'))
                         and placement['placement_generation'] >= event['generation'])):
                 return store.save(rid, state='STALE', action='NONE', reason='stop_requires_worker_cluster')
-            return store.save(rid, state='IGNORED', action='NONE', reason='user_cancelled_before_placement')
+            else:
+                return store.save(rid, state='IGNORED', action='NONE', reason='user_cancelled_before_placement')
         if active:
             target = store.get(active)
             old = target['event']['generation']
