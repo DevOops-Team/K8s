@@ -147,3 +147,49 @@ class WorkerStopTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker_stop_config({'enabled': True, 'workers': {'eks-a': {
                 'server': 'http://worker', 'ca_file': '/tls/ca.crt', 'token_file': '/tls/token'}}})
+
+    def delayed_stop(self):
+        raw = self.input(self.event, self.request)
+        evidence = json.loads(raw)
+        self.request['metadata']['annotations'] = {ANNOTATION: raw}
+        self.echo(evidence)
+        self.request['status'].update(phase='Executing', stoppedAt=evidence['confirmed_at'])
+        self.now += 30
+        self.api.get.reset_mock()
+        return evidence
+
+    def test_delayed_predeadline_stop_requires_fresh_absence_on_every_worker(self):
+        evidence = self.delayed_stop()
+        self.assertTrue(self.input.validate_status(self.event, self.request, evidence))
+        self.assertEqual(self.api.get.call_count, 6)
+        self.api.get.side_effect = lambda cluster, path: (403, None)
+        self.assertFalse(self.input.validate_status(self.event, self.request, evidence))
+
+    def test_delayed_stop_rejects_late_missing_naive_and_held_stop(self):
+        evidence = self.delayed_stop()
+        original = copy.deepcopy(self.request['status'])
+        for changes in (dict(phase='Held'), dict(phase='WaitingForStop'),
+                        dict(stoppedAt=None), dict(stoppedAt='2033-05-18T03:33:20'),
+                        dict(stoppedAt=datetime.fromtimestamp(self.fence['stop_wait_deadline'], timezone.utc).isoformat()),
+                        dict(stoppedAt=datetime.fromtimestamp(1, timezone.utc).isoformat())):
+            with self.subTest(changes=changes):
+                self.request['status'] = original | changes
+                self.assertFalse(self.input.validate_status(self.event, self.request, evidence))
+        self.api.get.assert_not_called()
+
+    def test_delayed_stop_rejects_incomplete_lists_remaining_resources_and_authority_change(self):
+        evidence = self.delayed_stop()
+        response = self.response
+        for kind in ('PodList', 'WorkloadList'):
+            def incomplete(cluster, path):
+                code, doc = response(cluster, path)
+                if doc['kind'] == kind:
+                    doc['metadata']['continue'] = 'more'
+                return code, doc
+            self.api.get.side_effect = incomplete
+            self.assertFalse(self.input.validate_status(self.event, self.request, evidence))
+        self.api.get.side_effect = lambda cluster, path: (200, {})
+        self.assertFalse(self.input.validate_status(self.event, self.request, evidence))
+        self.api.get.side_effect = response
+        self.store.fencing_record.side_effect = [self.fence, dict(self.fence, recovery_id='other')]
+        self.assertFalse(self.input.validate_status(self.event, self.request, evidence))
