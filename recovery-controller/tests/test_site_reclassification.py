@@ -109,16 +109,17 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(self.flow.tick(self.store.get('site-1'))['state'], 'RECOVERED')
         self.assertEqual(len(self.requests.calls), 1)
 
-    def test_other_malformed_fields_still_do_not_commit(self):
+    def test_malformed_fields_are_rejected_without_wedging_the_partition(self):
         consumer, message = Mock(), Mock()
         message.topic.return_value = 'gpu.fault'
         message.headers.return_value = []
         for change in (dict(cluster=''), dict(event_id=''), dict(generation='1'), dict(job_id=3)):
             with self.subTest(change=change):
                 message.value.return_value = json.dumps(event(**change)).encode()
-                with self.assertRaises(ValueError):
-                    accept_message(consumer, self.flow, message)
-                consumer.commit.assert_not_called()
+                consumer.reset_mock()
+                self.assertFalse(accept_message(consumer, self.flow, message))
+                consumer.commit.assert_called_once_with(message=message, asynchronous=False)
+                self.assertEqual(self.store.events, {})
 
     def test_hold_before_claim_prevents_original_evacuation(self):
         original = self.accept(event())

@@ -6,7 +6,7 @@ class InboxTests(unittest.TestCase):
     def test_save_before_commit(self):
         calls=[]
         class Message:
-            def value(self): return b'{"event_id":"e1"}'
+            def value(self): return b'{"event_id":"e1","cluster":"eks-a","suggested_action":"hold"}'
         class Workflow:
             def accept(self,e): calls.append('saved')
         class Consumer:
@@ -18,7 +18,7 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(calls,['saved','committed'])
     def test_storage_failure_never_commits(self):
         class Message:
-            def value(self): return b'{}'
+            def value(self): return b'{"event_id":"e1","cluster":"eks-a","suggested_action":"hold"}'
         class Workflow:
             def accept(self,e): raise OSError('db unavailable')
         class Consumer:
@@ -29,7 +29,7 @@ class InboxTests(unittest.TestCase):
         seen=[]
         class Message:
             def value(self):
-                return b'{"occurred_at":"2026-11-09T00:00:00Z","payload":{"event_id":"e1"}}'
+                return b'{"occurred_at":"2026-11-09T00:00:00Z","payload":{"event_id":"e1","cluster":"eks-a","suggested_action":"hold"}}'
             def headers(self):
                 return [('rule_version', b'abc1234')]
         class Workflow:
@@ -39,7 +39,7 @@ class InboxTests(unittest.TestCase):
             def commit(self, **kw):
                 seen.append('committed')
         accept_message(Consumer(), Workflow(), Message())
-        self.assertEqual(seen, [{'event_id':'e1','rule_version':'abc1234'}, 'committed'])
+        self.assertEqual(seen, [{'event_id':'e1','cluster':'eks-a','suggested_action':'hold','rule_version':'abc1234'}, 'committed'])
 
     def test_lifecycle_only_accepts_init_failures(self):
         import json

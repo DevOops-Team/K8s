@@ -187,12 +187,10 @@ class CancellationTests(unittest.TestCase):
         msg.topic.return_value = 'gpu.fault'
         msg.headers.return_value = []
         msg.value.return_value = json.dumps(dict(EVENT, cluster=None)).encode()
-        with self.assertRaisesRegex(ValueError, 'event_id and cluster'):
-            accept_message(consumer, self.flow, msg)
+        self.assertFalse(accept_message(consumer, self.flow, msg))
         msg.value.return_value = json.dumps(lifecycle_stop(dict(envelope(), cluster=None))).encode()
-        with self.assertRaisesRegex(ValueError, 'job.lifecycle topic'):
-            accept_message(consumer, self.flow, msg)
-        consumer.commit.assert_not_called()
+        self.assertFalse(accept_message(consumer, self.flow, msg))
+        self.assertEqual(consumer.commit.call_count, 2)
 
     def test_generic_stopped_missing_reason_is_not_a_cancel(self):
         e=envelope('job.stopped');e['payload'].pop('reason')
