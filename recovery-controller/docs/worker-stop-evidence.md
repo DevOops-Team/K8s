@@ -32,6 +32,12 @@
 4. relocator는 현재 RR UID·요청 ID·옛 JobSet·옛/새 세대·현재 워커 합집합을 대조하고, 모든 워커에 검사가 하나씩 있어야 수용한다. 워커 목록이 바뀌면 새 증거를 기다린다. 종료 마감 전 `WaitingForStop`에서만 수용하고 `Held`를 이 주석으로 해제하지 않는다. 수용한 객체는 수정 없이 `status.recoveryProgress.oldRunStopEvidence`에 담고 `OLD_RUN_STOPPED`를 보고한다.
 5. 복구 컨트롤러는 status 객체와 RR 주석을 대조해 펜싱 표에 `OLD_RUN_STOPPED`를 조건부 기록한 뒤 기존 `devoops/recovery-stop-recorded: "true"`로 ACK한다. relocator는 ACK 뒤 새 JobSet을 제출한다.
 
+### HOLD-027: 마감 전에 기록됐지만 늦게 읽은 종료 결과
+
+컨트롤러의 status 조회가 늦어져 공통 stop deadline으로 HOLD한 경우, relocator가 **마감 전에** 수용·기록한 종료 결과는 동일 요청에서 다시 확인할 수 있다. RR은 `Executing`이어야 하고, `recoveryProgress.phase=OLD_RUN_STOPPED`, 주석과 일치하는 `confirmed_at`, `stoppedAt`이 모두 기존 deadline 전에 있어야 한다. 현재 워커 합집합의 JobSet·Workload·Pod 부재를 TLS/API로 다시 확인하고 조회 전후 펜싱 권한과 Secret 버전도 같을 때만 기존 stop barrier를 기록한다. 요청 ID·세대·재시도 횟수·공통 deadline은 유지한다.
+
+이는 늦은 최초 종료 증거를 허용하는 경로가 아니다. `Held` RR, 마감 뒤에 기록한 `stoppedAt`, 누락·불완전한 워커 응답, 남은 실행, 권한 변경은 계속 HOLD한다. 기존 VPN처럼 RR 자체가 Held인 경우의 서명된 종료 증거 요구는 그대로다.
+
 ## 활성화 및 전환
 
 `worker_stop_input` 기본값은 비활성이다. 활성화는 execute 모드와 `relocation_status_input`을 필요로 한다. 각 워커에서 `training`의 `jobsets/get`, `workloads/list`, `pods/list`만 허용하는 자격 증명을 발급하고 토큰·CA를 컨트롤러에 파일로 마운트한다. 토큰 값은 JSON 설정에 저장하지 않는다.

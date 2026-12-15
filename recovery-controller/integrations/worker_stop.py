@@ -254,5 +254,35 @@ class WorkerStopInput:
         fence = self.store.fencing_record(event['job_id'])
         # Previously recorded evidence can accompany NEW_RUN_SUBMITTED after the deadline.
         if fence.get('recovery_phase') == 'GENERATION_ADVANCED':
-            return request['status'].get('phase') != 'Held' and self.clock() < deadline(event, request, fence)
+            stop = deadline(event, request, fence)
+            if request['status'].get('phase') == 'Held' or not stop:
+                return False
+            if self.clock() < stop:
+                return True
+            # A delayed controller read must not discard a stop already confirmed
+            # by both producers before the immutable deadline. Never accept a
+            # first late proof, a Held RR, or old evidence without fresh absence.
+            try:
+                confirmed = datetime.fromisoformat(evidence['confirmed_at'].replace('Z', '+00:00'))
+                stopped = datetime.fromisoformat(request['status']['stoppedAt'].replace('Z', '+00:00'))
+                created = datetime.fromisoformat(request['metadata']['creationTimestamp'].replace('Z', '+00:00'))
+                if (request['status'].get('phase') != 'Executing'
+                        or request['status']['recoveryProgress'].get('phase') != 'OLD_RUN_STOPPED'
+                        or any(t.tzinfo is None for t in (confirmed, stopped, created))
+                        or not created.timestamp() - 30 <= confirmed.timestamp() <= stopped.timestamp() < stop):
+                    return False
+                versions = ({c: self.api.credential_version(c) for c in evidence['clusters']}
+                            if isinstance(self.api, WorkerAPI) else None)
+                if not all(self._gone(c, expected['namespace'], expected['jobset_name'])
+                           for c in evidence['clusters']):
+                    return False
+                if versions is not None and any(self.api.credential_version(c) != versions[c]
+                                                 for c in evidence['clusters']):
+                    return False
+            except (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError):
+                return False
+            after = self.store.fencing_record(event['job_id'])
+            return all(fence.get(k) == after.get(k) for k in (
+                'generation', 'recovery_id', 'recovery_from_gen', 'recovery_to_gen',
+                'recovery_phase', 'stop_wait_deadline'))
         return True
