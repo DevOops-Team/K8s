@@ -46,6 +46,7 @@ def rr(value=None, **status):
 def ctx(value=None, **status):
     x = relocator.Ctx(None, None, rr(value, **status))
     x.co = FakeCO()
+    x.co.live_rr = x.rr
     x.co.delete_namespaced_custom_object = mock.Mock()
     return x
 

@@ -59,6 +59,7 @@ def _run(config, stop, health, tracer):
                     if status_config(config.get('relocation_status_input'))['enabled'] else None)
     executor = RelocationClient(config.get('job_namespace', 'training'),
                 status_input=status_input, verified_stop_input=verified_stop, worker_stop_input=worker_stop,
+                authorize_submission=store.authorize_recovery_submission,
                 self_fence_input=SelfFenceInput(store) if self_fence_enabled else None,
                 inputs=RelocationInputs(store, boto3.client('s3', region_name=config['aws_region'],
                     config=Config(retries={'total_max_attempts': 1}, connect_timeout=5, read_timeout=10))) if execute else None)

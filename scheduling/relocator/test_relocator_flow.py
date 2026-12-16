@@ -18,6 +18,7 @@ class FakeCO:
     def __init__(self, delete_error=None, existing=None):
         self.created, self.deleted, self.cluster_patches, self.status = [], [], [], None
         self.delete_error = delete_error
+        self.live_rr = None
         self.existing = existing   # get_namespaced_custom_object가 돌려줄 JobSet (None이면 404)
 
     def patch_namespaced_custom_object_status(self, g, v, ns, plural, name, body):
@@ -32,6 +33,8 @@ class FakeCO:
         return made
 
     def get_namespaced_custom_object(self, g, v, ns, plural, name):
+        if plural == K.RR_PLURAL and self.live_rr is not None:
+            return copy.deepcopy(self.live_rr)
         if self.existing is None:
             raise client.ApiException(status=404)
         return copy.deepcopy(self.existing)
@@ -69,6 +72,7 @@ def rr(action="moveToSpare", annotations=None, spec=None, **status):
 def ctx(co, action="moveToSpare", annotations=None, spec=None, **status):
     x = relocator.Ctx(None, None, rr(action, annotations, spec, **status))
     x.co = co
+    co.live_rr = x.rr
     return x
 
 
@@ -104,6 +108,14 @@ class Resubmit(unittest.TestCase):
         relocator.resubmit(ctx(co, **stopped()))
         self.assertEqual(co.created, [])
         self.assertIn("확인 대기", co.status["message"])
+
+    def test_cancel_added_after_list_prevents_create(self):
+        co = FakeCO()
+        x = ctx(co, annotations=ACK, **stopped())
+        co.live_rr = copy.deepcopy(x.rr)
+        co.live_rr["metadata"]["annotations"][K.ANN_CANCEL] = "user_stop"
+        relocator.resubmit(x)
+        self.assertEqual(co.created, [])
 
     def test_ok_reports_new_run_in_status(self):
         co = FakeCO()

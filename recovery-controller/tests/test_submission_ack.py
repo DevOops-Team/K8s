@@ -32,6 +32,12 @@ class PublicationTests(unittest.TestCase):
                                     jobset_uid='manager-uid',rr_uid='rr-uid'))
         self.assertEqual(len(self.patches),2)
         self.client.refresh(EVENT,'rr');self.assertEqual(len(self.patches),2)
+    def test_cancellation_fence_withholds_both_acks(self):
+        self.client.authorize_submission = Mock(return_value=False)
+        self.client.refresh(EVENT, 'rr')
+        self.client.authorize_submission.assert_called_once_with(EVENT)
+        self.assertEqual(self.patches, [])
+
     def test_db_failure_has_no_ack(self):
         self.fence.lose_authority=True
         with self.assertRaises(ConditionalFailure):self.client.refresh(EVENT,'rr')

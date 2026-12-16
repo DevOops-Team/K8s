@@ -136,6 +136,44 @@ def receive(runner, record, now):
                           stop_input_next_at=now+min(300,5*2**min(failures-1,6)))
 
 
+def apply_fencing_stop(runner, record, now):
+    """Use the Backend's accepted stop before waiting for a watcher event."""
+    event = record['event']
+    old = event.get('generation')
+    if not event.get('job_id') or not whole(old) or record['state'] in ('IGNORED', 'STALE', 'OBSERVED', 'REJECTED'):
+        return None
+    if record.get('explicit_cancel_request'):
+        return None  # The existing CAS path owns retries and audit.
+    if event.get('source') == 'site' and event.get('suggested_action') == 'none':
+        return None  # A VPN normalization signal links to the original recovery record.
+    fence = runner.store.fencing_record(event['job_id'])
+    stopped = fence.get('user_stop_requested_generation')
+    if not whole(stopped) or stopped != fence.get('generation'):
+        return None
+    owns = fence.get('recovery_id') == event['event_id']
+    if stopped != old and not (owns and stopped == old + 1 and fence.get('recovery_from_gen') == old
+                               and fence.get('recovery_to_gen') == stopped):
+        return None
+    if not owns and record.get('relocation_request'):
+        return None  # Obsolete RR cannot stop a different recovery.
+    if owns and stopped == old + 1 and not record.get('relocation_request'):
+        lookup = getattr(runner.workflow.executor, 'existing_request', None)
+        name = lookup(event) if lookup else None
+        if name:
+            record = runner.store.save(event['event_id'], relocation_request=name, generation=stopped)
+    if record.get('relocation_request') and stopped == old + 1:
+        request = dict(id=f"backend-stop:{event['job_id']}:{stopped}", reason='user_stop',
+                       actor='backend', note='durable user stop intent', job_id=event['job_id'],
+                       recovery_id=event['event_id'], from_generation=old, to_generation=stopped,
+                       rr_name=record['relocation_request'], requested_at=int(fence['user_stop_requested_at']))
+        updated = runner.store.queue_explicit_cancel(record, request)
+        return apply(runner, updated, now)
+    if owns and fence.get('recovery_phase') == 'CLAIMED':
+        runner.store.release_stopped_claim(event)
+    # There is no submission ACK without a recorded RR. Leave fencing monotonic.
+    return runner.store.save(event['event_id'], state='IGNORED', action='NONE', reason='user_stop')
+
+
 def apply(runner, record, now):
     """Honor an explicit persisted request even in observe; never infer one from mode."""
     request = record.get('explicit_cancel_request')
@@ -158,7 +196,8 @@ def apply(runner, record, now):
     if record.get('explicit_cancel_applied') == request['id']:
         return runner.workflow.retry_cancel(record,now)
     pending = copy.deepcopy(record.get('pending_results', []))
-    if record['state'] in ('HOLD','RECOVERED','REJECTED') and not record.get('published'):
+    publishable = record['state'] in ('HOLD', 'REJECTED') or (record['state'] == 'RECOVERED' and record.get('finalized'))
+    if publishable and not record.get('published'):
         snapshot = copy.deepcopy(record);snapshot.pop('pending_results',None);pending.append(snapshot)
     audit = list(record.get('cancel_history', []))
     audit.append(dict(request_id=request['id'],reason=request['reason'],actor=request['actor'],at=now,

@@ -694,6 +694,19 @@ def resubmit(x: Ctx):
     ns, _ = x.job()
     new = build_new(x)
     name = new["metadata"]["name"]
+    # Re-read just before create: an ACK from the list snapshot may now be cancelled.
+    try:
+        current = x.co.get_namespaced_custom_object(K.RR_GROUP, K.RR_VERSION, x.ns, K.RR_PLURAL, x.name)
+    except client.ApiException as exc:
+        if exc.status == 404:
+            return
+        raise
+    if (current["metadata"]["uid"] != x.rr["metadata"]["uid"] or current["spec"] != x.spec
+            or (current.get("status") or {}).get("phase") in FINAL):
+        return
+    annotations = current["metadata"].get("annotations") or {}
+    if annotations.get(K.ANN_CANCEL) or annotations.get(K.ANN_STOP_RECORDED) != "true":
+        return
     try:
         made = x.co.create_namespaced_custom_object(K.JOBSET_GROUP, K.JOBSET_VERSION, ns, "jobsets", new)
     except client.ApiException as e:
