@@ -1095,7 +1095,10 @@ class Store:
             for item in response.get('Items', []):
                 if isinstance(item.get('pk'),str) and item['pk'].startswith('job#'):
                     self.job_snapshots[item['pk'][4:]] = {key:item[key] for key in (
-                        'terminal_execution','user_stop_generation','user_stop_jobset_uid') if key in item}
+                        'terminal_execution','user_stop_generation','user_stop_jobset_uid',
+                        'progress','placement_evidence','pending_recovery_placement',
+                        'initial_jobset_identity','placement_generation','jobset_uid',
+                        'cluster','active_nodes','jobset_uri','jobset_sha256','gpu_count') if key in item}
                 if item.get('kind') == 'event':
                     yield inbox_record(item)
             if not response.get('LastEvaluatedKey'):

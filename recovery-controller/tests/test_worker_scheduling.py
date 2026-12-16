@@ -251,3 +251,20 @@ class TerminalInputTests(unittest.TestCase):
         store=Store(table,Mock());records=list(store.records())
         self.assertEqual(len(records),1);self.assertIn('job1',store.job_snapshots)
         table.get_item.assert_not_called()
+
+    def test_late_uid_from_real_store_scan_prioritizes_vpn_hold(self):
+        held=record('z-vpn',vpn_stop_pending=True)
+        held['reason']='vpn_management_path_down'
+        history=[record('a'+str(i)) for i in range(71)]
+        for i,r in enumerate(history):r['event']['job_id']='history-'+str(i)
+        meta=dict(pk='job#job1',placement_generation=1,cluster='eks-a')
+        table=Mock();table.scan.side_effect=lambda **kw:dict(Items=[meta])
+        store=Store(table,Mock());scheduler=Schedule()
+        list(store.records())
+        scheduler.operations(history+[held],store.job_snapshots,1000,True)
+        meta['jobset_uid']='verified-manager-uid'
+        list(store.records())
+        selected=scheduler.operations(history+[held],store.job_snapshots,1005,True)
+        self.assertEqual(selected[0][0],held)
+        self.assertEqual(len(selected),2)
+        table.get_item.assert_not_called()
