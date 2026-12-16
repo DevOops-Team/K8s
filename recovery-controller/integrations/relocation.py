@@ -16,7 +16,7 @@ CANCEL_ANNOTATION = 'devoops/recovery-cancel'
 
 class RelocationClient:
     def __init__(self, namespace, transport=None, inputs=None, status_input=None, self_fence_input=None,
-                 verified_stop_input=None, worker_stop_input=None):
+                 verified_stop_input=None, worker_stop_input=None, authorize_submission=None):
         self.namespace = namespace
         self.transport = transport or self._request
         self.inputs = inputs
@@ -24,6 +24,7 @@ class RelocationClient:
         self.self_fence_input = self_fence_input
         self.verified_stop_input = verified_stop_input
         self.worker_stop_input = worker_stop_input
+        self.authorize_submission = authorize_submission
 
     def _request(self, method, path, document=None):
         token = (SERVICE_ACCOUNT / 'token').read_text().strip()
@@ -129,6 +130,17 @@ class RelocationClient:
             'annotations': {key: value}}})
         return True
 
+    def existing_request(self, event):
+        """Recover the RR name after a lost create response."""
+        name = 'recovery-' + hashlib.sha256(event['event_id'].encode()).hexdigest()[:40]
+        try:
+            self._owned(event, name)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+        return name
+
     def stop_for_hold(self, event):
         """Clean old resources without reserving GPUs; preserve any existing RR."""
         name = 'recovery-' + hashlib.sha256(event['event_id'].encode()).hexdigest()[:40]
@@ -213,7 +225,7 @@ class RelocationClient:
                 and not annotations.get(CANCEL_ANNOTATION)):
             # A stopped init HOLD records verified termination but deliberately
             # withholds the first ACK, so relocator cannot create a replacement.
-            if not allow_submission:
+            if not allow_submission or (self.authorize_submission and not self.authorize_submission(event)):
                 return
             # OLD_RUN_STOPPED is now in fencing: relocator may submit the new generation.
             changed = self._annotate(path, existing, STOP_RECORDED_ANNOTATION, 'true')

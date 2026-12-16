@@ -37,6 +37,28 @@ class CancellationTests(unittest.TestCase):
         self.assertTrue(target['relocation_cancelled'])
         self.assertEqual(len(self.requests.calls),1)
         self.assertEqual(self.store.fence['generation'],2)
+    def test_backend_stop_before_watcher_event_cancels_current_recovery(self):
+        self.store.fence.update(user_stop_requested_generation=2, user_stop_requested_at=999)
+        result = self.runner.operation(self.store.get('e1'), 1000, False)
+        self.assertEqual(result['state'], 'IGNORED')
+        self.requests.cancel.assert_called_once_with(EVENT, 'recovery-stable', 'user_stop')
+        self.assertNotIn('stop1', self.store.events)
+
+    def test_stop_wins_over_evidence_awaiting_finalization(self):
+        self.store.fence.update(user_stop_requested_generation=2, user_stop_requested_at=999)
+        self.store.save('e1', state='RECOVERED', finalized=False)
+        result = self.runner.operation(self.store.get('e1'), 1000, False)
+        self.assertEqual(result['state'], 'IGNORED')
+        self.assertEqual(result['pending_results'], [])
+
+    def test_backend_stop_before_fault_does_not_create_recovery(self):
+        self.store.fence = dict(generation=1, owner='eks-a', user_stop_requested_generation=1,
+                                user_stop_requested_at=999)
+        self.flow.accept(dict(EVENT, event_id='late-fault'))
+        result = self.runner.operation(self.store.get('late-fault'), 1000, False)
+        self.assertEqual(result['reason'], 'user_stop')
+        self.assertEqual(len(self.requests.calls), 1)
+
     def test_kafka_intake_preserves_user_stop_identity_before_commit(self):
         msg,consumer=Mock(),Mock();msg.topic.return_value='job.lifecycle';msg.headers.return_value=[]
         msg.value.return_value=json.dumps(envelope()).encode()

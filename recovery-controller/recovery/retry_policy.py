@@ -125,12 +125,26 @@ class Runner:
     def _operation(self, record, now, monitoring_hold):
         from recovery.workflow import TERMINAL
         rid = record['event']['event_id']
-        from recovery.cancellation import LIFECYCLE, receive, apply
+        from recovery.cancellation import LIFECYCLE, receive, apply, apply_fencing_stop
         if record['event'].get('lifecycle_type') in LIFECYCLE:
             return receive(self, record, now)
         # Scan snapshots can be older than a just-persisted explicit stop intent.
         record = self.store.get(rid)
         cancelled = apply(self, record, now)
+        if cancelled is None and (record['state'] not in TERMINAL or record.get('relocation_request')):
+            # An unavailable fencing read must also block advancement and finalization.
+            held = record['state'] == 'HOLD'
+            retry_at = 'hold_poll_next_at' if held else 'user_stop_read_next_at'
+            if now >= int(record.get(retry_at, 0)):
+                try:
+                    cancelled = apply_fencing_stop(self, record, now)
+                except (TimeoutError, ConnectionError, OSError) as exc:
+                    errors_key = 'hold_poll_errors' if held else 'user_stop_read_errors'
+                    failures = int(record.get(errors_key, 0)) + 1
+                    return self.store.save(rid, **{errors_key: failures, retry_at: now + min(300, 5 * 2 ** min(failures - 1, 6)),
+                                                  'user_stop_read_error': type(exc).__name__})
+            elif not held:
+                return record
         if cancelled is not None:
             return cancelled
         if not monitoring_hold:

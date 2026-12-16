@@ -599,6 +599,34 @@ class Store:
                     raise
         raise AssertionError('unreachable')
 
+    def release_stopped_claim(self, event):
+        """Release a never-advanced claim so a later manual restart can proceed."""
+        self.fencing.update_item(Key={'job_id': event['job_id']},
+            UpdateExpression='REMOVE recovery_id, recovery_from_gen, recovery_to_gen, recovery_phase',
+            ConditionExpression=('generation = :gen AND user_stop_requested_generation = :gen '
+                                 'AND recovery_id = :rid AND recovery_phase = :claimed'),
+            ExpressionAttributeValues={':gen': event['generation'], ':rid': event['event_id'], ':claimed': 'CLAIMED'})
+
+    def authorize_recovery_submission(self, event):
+        """Serialize the first submission ACK with the Backend's stop write."""
+        old = event['generation']
+        try:
+            self.fencing.update_item(
+                Key={'job_id': event['job_id']},
+                UpdateExpression='SET recovery_submission_authorized = :rid',
+                ConditionExpression=('recovery_id = :rid AND generation = :next AND recovery_from_gen = :old '
+                                     'AND recovery_to_gen = :next AND recovery_phase IN (:stopped, :submitted, :resuming) '
+                                     'AND (attribute_not_exists(user_stop_requested_generation) '
+                                     'OR user_stop_requested_generation <> :next)'),
+                ExpressionAttributeValues={':rid': event['event_id'], ':old': old, ':next': old + 1,
+                                           ':stopped': 'OLD_RUN_STOPPED', ':submitted': 'NEW_RUN_SUBMITTED',
+                                           ':resuming': 'RESUMING'})
+        except Exception as exc:
+            if self._conditional_failed(exc):
+                return False
+            raise
+        return True
+
     def update_execution_fence(self, event, **request):
         try:
             return self.fencing.update_item(**request)
@@ -686,7 +714,8 @@ class Store:
                         'recovery_resume_gen = :resume_gen, recovery_resume_step = :resume, '
                         f'{marker_field} = :marker' + (', ' + stop_fields if stop_fields else ' ')
                         + 'REMOVE ' + remove_fields),
-                    ConditionExpression='generation = :old AND (' + owner + ') AND (' + lock + ')',
+                    ConditionExpression=('generation = :old AND (attribute_not_exists(user_stop_requested_generation) '
+                                         'OR user_stop_requested_generation <> :old) AND (' + owner + ') AND (' + lock + ')'),
                     ExpressionAttributeNames={'#owner': 'owner'}, ExpressionAttributeValues=values)
                 return dict(generation=old + 1, stop_event_id=rid)
             except Exception as exc:
@@ -899,6 +928,7 @@ class Store:
             UpdateExpression=update,
             ConditionExpression=('generation = :old AND (attribute_not_exists(#owner) OR #owner = :source) '
                                  'AND ('+lock_condition+') AND (attribute_not_exists(rejected_generation) OR rejected_generation <> :old) '
+                                 'AND (attribute_not_exists(user_stop_requested_generation) OR user_stop_requested_generation <> :old) '
                                  'AND (attribute_not_exists(retry_count) OR retry_count < :limit) AND ('+approval_condition+')' + site_condition),
             ExpressionAttributeNames={'#owner':'owner'}, ExpressionAttributeValues=values)
         # This turn only claims the recovery: old generation/owner/retry_count remain.
@@ -940,6 +970,7 @@ class Store:
             ConditionExpression=('generation = :old AND recovery_id = :rid AND recovery_phase = :claimed '
                                  'AND recovery_from_gen = :old AND recovery_to_gen = :new '
                                  'AND (attribute_not_exists(rejected_generation) OR rejected_generation <> :old) '
+                                 'AND (attribute_not_exists(user_stop_requested_generation) OR user_stop_requested_generation <> :old) '
                                  'AND (attribute_not_exists(retry_count) OR retry_count < :limit) '
                                  'AND (attribute_not_exists(#owner) OR #owner = :source)' + count_condition + site_condition),
             ExpressionAttributeNames={'#owner':'owner'},
@@ -986,7 +1017,9 @@ class Store:
         if current.get('recovery_id')==event['event_id']:
             self.fencing.update_item(Key=key,
                 UpdateExpression='SET recovery_phase = :phase, recovery_updated_at = :now REMOVE recovery_id, recovery_from_gen, recovery_to_gen',
-                ConditionExpression='recovery_id = :rid AND generation = :generation AND #owner = :target AND new_jobset_uid = :uid',
+                ConditionExpression=('recovery_id = :rid AND generation = :generation AND #owner = :target AND new_jobset_uid = :uid '
+                                     'AND (attribute_not_exists(user_stop_requested_generation) '
+                                     'OR user_stop_requested_generation <> :generation)'),
                 ExpressionAttributeNames={'#owner':'owner'},
                 ExpressionAttributeValues={':rid':event['event_id'], ':generation':generation, ':target':target, ':phase':'COMPLETED', ':uid':record['evidence_jobset_uid'],
                                            ':now':datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')})
