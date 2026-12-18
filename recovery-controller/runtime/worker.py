@@ -69,7 +69,7 @@ def _run(config, stop, health, tracer):
     workflow = Workflow(store, executor, execute, evidence_policy=config.get('evidence_policy'),
                         straggler_capacity=capacity, tracer=tracer, vpn_policy=config.get('vpn_hold'),
                         flags=feature_flags.create(config.get('feature_flags')),
-                        straggler_candidate=feature_flags.straggler_candidate(config.get('straggler_candidate')))
+                        straggler_criteria=feature_flags.straggler_criteria(config))
     watchdog_config = config.get('watchdog', {})
     guard = Watchdog(store, watchdog_config['url'],
                      watchdog_config.get('timeout_seconds', 300),

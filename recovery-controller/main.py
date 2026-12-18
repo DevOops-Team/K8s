@@ -20,7 +20,7 @@ def validate_config(config):
     straggler_capacity(config, config.get('mode') == 'execute')
     from integrations import feature_flags
     feature_flags.config(config.get('feature_flags'))
-    feature_flags.straggler_candidate(config.get('straggler_candidate'))
+    feature_flags.straggler_criteria(config)
     source=config.get('event_source')
     if type(config.get('execution_enabled')) is not bool:
         raise ValueError('execution_enabled must be boolean')
