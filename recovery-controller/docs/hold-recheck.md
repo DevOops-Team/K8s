@@ -51,3 +51,21 @@ HOLD 알림이 Kafka 장애로 아직 발행되지 않았어도 pending_results�
 재조회 전후 현재 recovery_id·generation·from/to 세대 일치를 확인한다. 기존 status 입력 검증과 조건부 DB 기록, 신원에 묶인 ACK PATCH가 성공한 경우에만 새 UID가 있는 NEW_RUN_SUBMITTED/RESUMING으로 기존 복구를 재개한다. 아직 RR이 OLD_RUN_STOPPED면 HOLD를 유지하고 제출 마감을 새로 시작하지 않는다. API/ACK 실패는 기존 5~300초 backoff를 사용한다. 정상 미진행 확인은 기존 30초 주기를 따른다.
 
 취소·권한 상실·설정 오류·신뢰된 복원 실패 HOLD는 이 경로의 대상이 아니다. RR을 새로 생성하거나 세대/작업 재시도 횟수/공유 종료 마감을 초기화하지 않는다. HOLD의 미발행 결과와 재개 감사 이력은 기존 outbox/CAS 경로로 보존한다. 실제 복구 완료는 이후 배치·복원·첫 step 증거 검증을 거쳐야 한다.
+
+### Refusal of the resumed execution
+
+A controller-recorded refusal of the current new generation also stops its parent
+recovery from waiting for progress until RESUME expires. The parent must still own
+the fencing claim and match its from/to generation, owner and manager JobSet UID.
+The refusal marker must point to a committed REJECTED inbox event for that same
+job, generation and cluster. Missing, mismatched or unavailable evidence never
+becomes a successful recovery or an invented training-progress message.
+
+The parent becomes HOLD with `restore_or_training_failed` and stores
+`resume_failure_event_id`, `resume_failure_generation` and
+`resume_failure_jobset_uid`. Existing timeout HOLDs may be reclassified on their
+next reconciliation; unpublished prior results remain in the outbox. No new RR,
+generation, cancellation or retry-budget reset is issued by this linkage. Failure
+is latched: repair approval alone cannot resume this failed RR. This path covers
+committed controller refusals; a failure without a refusal marker still requires
+the normal trusted failure evidence or timeout handling.

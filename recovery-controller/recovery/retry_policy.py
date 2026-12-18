@@ -147,6 +147,21 @@ class Runner:
                 return record
         if cancelled is not None:
             return cancelled
+        if now < int(record.get('resume_failure_next_at', 0)):
+            return record
+        if (getattr(self.workflow, 'execute', False) and not monitoring_hold
+                and now >= int(record.get('hold_poll_next_at', 0))
+                and now >= int(record.get('resume_failure_next_at', 0))):
+            from recovery.resume_failure import reconcile as resume_failure
+            try:
+                failure = resume_failure(self, record)
+            except Exception as exc:
+                errors = int(record.get('resume_failure_errors', 0)) + 1
+                return self.store.save(rid, resume_failure_errors=errors,
+                    resume_failure_next_at=now + min(300, 5 * 2 ** min(errors - 1, 6)),
+                    resume_failure_error=type(exc).__name__)
+            if failure is not None:
+                return failure
         if not monitoring_hold:
             from recovery.vpn_hold import reconcile as vpn_reconcile
             vpn = vpn_reconcile(self.workflow, record, now)
