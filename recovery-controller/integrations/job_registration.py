@@ -71,6 +71,11 @@ def submitted_original(envelope):
         if type(interval) is not int or interval < 1:
             raise ValueError('checkpoint_every_steps must be a positive integer')
         fields['checkpoint_every_steps'] = interval
+    if 'ff_test' in payload:  # ADR-55: test name (JobSet label devoops/ff-test) for criterion flags
+        from integrations.feature_flags import valid_ff_test
+        if not valid_ff_test(payload['ff_test']):
+            raise ValueError('ff_test must be a lowercase DNS label')
+        fields['ff_test'] = payload['ff_test']
     return fields
 
 

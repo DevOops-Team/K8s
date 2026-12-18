@@ -1029,7 +1029,8 @@ class Store:
     def _conditional_failed(exc):
         return getattr(exc, 'response', {}).get('Error', {}).get('Code') == 'ConditionalCheckFailedException'
 
-    def register_original(self, job_id, jobset_uri, jobset_sha256, gpu_count, event_id, checkpoint_every_steps=None):
+    def register_original(self, job_id, jobset_uri, jobset_sha256, gpu_count, event_id, checkpoint_every_steps=None,
+                          ff_test=None):
         """job.submitted: first original wins; a different original latches a conflict (HOLD)."""
         values = {':kind': 'job', ':uri': jobset_uri, ':sha': jobset_sha256, ':gpus': gpu_count,
                   ':event': event_id, ':now': int(self.clock())}
@@ -1039,6 +1040,9 @@ class Store:
             interval_update = ', checkpoint_every_steps = if_not_exists(checkpoint_every_steps, :interval)'
             interval_condition = (' AND (attribute_not_exists(checkpoint_every_steps) '
                                   'OR checkpoint_every_steps = :interval)')
+        if ff_test is not None:  # ADR-55: first registration wins, like the original itself
+            values[':ff_test'] = ff_test
+            interval_update += ', ff_test = if_not_exists(ff_test, :ff_test)'
         try:
             self.table.update_item(Key={'pk': 'job#' + job_id},
                 UpdateExpression=('SET #kind = :kind, jobset_uri = :uri, jobset_sha256 = :sha, '

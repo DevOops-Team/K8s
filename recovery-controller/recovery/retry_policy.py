@@ -308,6 +308,8 @@ class Runner:
         for key in ('related_event_id', 'related_hold_reason'):
             if record.get(key) is not None:
                 payload[key] = record[key]
+        if isinstance(record.get('criteria'), dict) and record['criteria']:
+            payload['criteria'] = dict(record['criteria'])  # ADR-55: criterion actually used per flag
         if record.get('related_hold_event_ids'):
             payload['related_hold_event_ids'] = sorted(record['related_hold_event_ids'])
         if record['state'] in ('HOLD', 'REVIEW'):

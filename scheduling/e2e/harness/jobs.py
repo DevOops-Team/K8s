@@ -30,9 +30,11 @@ def _duration(d):
     return f"{d}s" if isinstance(d, int) else d
 
 
-def jobset_body(job_id, gpus, queue, duration, annotations=None):
+def jobset_body(job_id, gpus, queue, duration, annotations=None, ff_test=None):
     name = jsname(job_id)
     labels = {K.LABEL_JOB_ID: job_id, K.LABEL_GENERATION: "1"}
+    if ff_test:   # 장애 판단 기준 시험 대상 (ADR-55): Unleash 「시험 라벨」 전략의 ffTest 값
+        labels[K.LABEL_FF_TEST] = ff_test
     return {
         "apiVersion": f"{K.JOBSET_GROUP}/{K.JOBSET_VERSION}", "kind": "JobSet",
         "metadata": {"name": name, "namespace": NS,
@@ -70,8 +72,8 @@ def _apply_cm(kube, name, data):
         kube.core.replace_namespaced_config_map(name, STORE_NS, body, _request_timeout=REQUEST_TIMEOUT)
 
 
-def submit(kube, job_id, gpus, queue, duration="20m", annotations=None):
-    body = jobset_body(job_id, gpus, queue, duration, annotations)
+def submit(kube, job_id, gpus, queue, duration="20m", annotations=None, ff_test=None):
+    body = jobset_body(job_id, gpus, queue, duration, annotations, ff_test)
     _apply_cm(kube, f"recovery-code-{job_id}", {"jobset.json": json.dumps(copy.deepcopy(body))})
     _apply_cm(kube, f"recovery-fencing-{job_id}", {"job_id": job_id, "generation": "1", "retry_count": "0"})
     try:
@@ -86,5 +88,5 @@ def submit(kube, job_id, gpus, queue, duration="20m", annotations=None):
     log.info("  제출: %s (GPU %d, %s, %s)", jsname(job_id), gpus, queue, _duration(duration))
 
 
-def submit_auto(kube, job_id, gpus, duration="20m", annotations=None):
-    submit(kube, job_id, gpus, queue_for(gpus), duration, annotations)
+def submit_auto(kube, job_id, gpus, duration="20m", annotations=None, ff_test=None):
+    submit(kube, job_id, gpus, queue_for(gpus), duration, annotations, ff_test)

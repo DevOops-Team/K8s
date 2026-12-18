@@ -205,6 +205,26 @@ relocator 2.0.0은 펜싱 표를 쓰지 않으므로 execute 배포는 `relocati
 컨트롤러가 RR status의 종료·재제출 결과를 펜싱 표에 조건부 기록한 뒤 `devoops/recovery-stop-recorded`
 주석을 붙이고, 권한을 잃으면 `devoops/recovery-cancel`을 붙입니다. [계약](docs/relocation-request-inputs.md)
 
+## 장애 판단 기준 피처 플래그 (ADR-55 · GPU-437)
+
+판단 기준을 바꿀 때는 기존(`baseline`) · 신규(`candidate`)를 함께 두고 Unleash 플래그로 작업마다 고른다.
+규칙 · 폐기 기준 · 화면 조작은 Confluence ADR-55가 원본이다.
+
+| 항목 | 내용 |
+|---|---|
+| 설정 | `feature_flags: {url, app_name, refresh_seconds}` + env `UNLEASH_API_TOKEN`. 둘 중 하나라도 없으면 모든 판단이 `baseline` |
+| 시험 대상 | `job.submitted` payload `ff_test`(JobSet 라벨 `devoops/ff-test`) → `job#ID.ff_test` → Unleash context `ffTest` |
+| 운영 비율 | Unleash context `jobId` (stickiness). 같은 작업은 항상 같은 기준 |
+| 고정 | 처음 판단할 때 `event#ID.criteria = {flag_key: baseline\|candidate}`로 저장, 재시도 · 재시작 · HOLD 재검토는 저장값을 쓴다 |
+| 결과 | `recovery.action` 사건 · payload에 `criteria` |
+| 장애 시 | Unleash 응답 없음 · SDK 오류 · 잘못된 `ff_test` = `baseline` |
+
+현재 플래그:
+
+| 키 | baseline | candidate |
+|---|---|---|
+| `recovery.straggler_policy` | 지속 180초 이상 · 예상 이득 > 0초 | `straggler_candidate` 설정값 (없으면 baseline과 같음) |
+
 ## 일반 Pod/Node 재시작과 GPU 이전
 
 일반 Pod/Node 신호는 restartInPlace, GPU/드라이버 격리 및 Spot은 moveToSpare로 분리한다.
