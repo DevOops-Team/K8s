@@ -18,6 +18,9 @@ def validate_config(config):
         raise ValueError('schema_version must be 1')
     from integrations.relocation import straggler_capacity
     straggler_capacity(config, config.get('mode') == 'execute')
+    from integrations import feature_flags
+    feature_flags.config(config.get('feature_flags'))
+    feature_flags.straggler_candidate(config.get('straggler_candidate'))
     source=config.get('event_source')
     if type(config.get('execution_enabled')) is not bool:
         raise ValueError('execution_enabled must be boolean')

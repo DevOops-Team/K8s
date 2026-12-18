@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 from email import policy
 from email.parser import BytesParser
+import argparse
 import io
 import json
 from pathlib import Path
@@ -205,6 +206,32 @@ class SubmissionTest(unittest.TestCase):
         self.assertEqual({sp["exp_id"] for sp in specs}, {"exp-ds-1"})
         self.assertEqual([v["type"] for _, _, v in producer.sent], ["experiment.started", "experiment.ended"])
 
+    def test_ff_test_cli_sends_spec_ff_test(self):
+        """--ff-test: 모든 잡 spec에 ff_test (Backend가 JobSet 라벨 devoops/ff-test로 단다, ADR-55)"""
+        with tempfile.TemporaryDirectory() as tmp:
+            scenario, results = Path(tmp) / "scenario.csv", Path(tmp) / "results.csv"
+            scenario.write_text("0, 1, 300, ddp\n", encoding="utf-8")
+            sent = []
+
+            def respond(request, timeout):
+                sent.append(parse_multipart(request))
+                r = io.StringIO(json.dumps({"id": "j1"}))
+                r.status = 201
+                return r
+            with patch.object(submit.urllib.request, "urlopen", side_effect=respond), \
+                 redirect_stdout(io.StringIO()):
+                code = submit.main([str(scenario), "--out", str(results), "--no-kafka", "--no-wait",
+                                    "--dataset", "smollm2-wikitext2:2", "--ff-test", "straggler-v2"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(sent[0][0][1])["ff_test"], "straggler-v2")
+        self.assertNotIn("ff_test", submit.backend_spec(1, {"gpus": 1, "steps": 1, "strategy": "ddp"}, "p", "e"))
+
+    def test_parse_ff_test(self):
+        self.assertEqual(submit.parse_ff_test("straggler-v2"), "straggler-v2")
+        for bad in ("Straggler", "-x", "a" * 64, "a_b"):
+            with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
+                submit.parse_ff_test(bad)
+
     def test_parse_dataset(self):
         self.assertEqual(submit.parse_dataset("smollm2-wikitext2:2"), {"id": "smollm2-wikitext2", "version": 2})
         self.assertEqual(submit.parse_dataset("a-b:12"), {"id": "a-b", "version": 12})
@@ -280,6 +307,15 @@ class SubmissionTest(unittest.TestCase):
         source_data = kind.client.V1ConfigMap.call_args_list[0].kwargs["data"]
         source = json.loads(source_data["jobset.json"])
         self.assertEqual(source["metadata"]["annotations"]["devoops/exp-id"], "exp-kind-r1")
+
+    def test_kind_ff_test_label_in_jobset_and_recovery_source(self):
+        kind = submit.KindSubmitter.__new__(submit.KindSubmitter)
+        kind.client, kind.co, kind.core, kind.ff_test = Mock(), Mock(), Mock(), "straggler-v2"
+        kind(1, {"gpus": 1, "steps": 10, "strategy": "ddp", "duration": 60}, "t", "e")
+        jobset = kind.co.create_namespaced_custom_object.call_args.args[-1]
+        self.assertEqual(jobset["metadata"]["labels"]["devoops/ff-test"], "straggler-v2")
+        source = json.loads(kind.client.V1ConfigMap.call_args_list[0].kwargs["data"]["jobset.json"])
+        self.assertEqual(source["metadata"]["labels"]["devoops/ff-test"], "straggler-v2")
 
 
 class DoneTest(unittest.TestCase):

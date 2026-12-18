@@ -200,7 +200,7 @@ def inspect(workflow, record, now):
     if reason.startswith('straggler_'):
         # A capacity recovery alone does not prove that an old slowdown persists.
         # An operator can attest the current condition without a new Kafka event.
-        if not (approved or refreshed) or workflow.straggler_hold_reason(event):
+        if not (approved or refreshed) or workflow.straggler_hold_reason(event, workflow.straggler_criterion(record)):
             return None
     return dict(state='CLAIMED' if own else 'RECEIVED', phase='CLAIMED' if own else 'RECEIVED',
                 action=workflow.recovery_action(record), generation=fence['generation'],
