@@ -38,11 +38,11 @@ def validate_event(event):
 
 class Workflow:
     def __init__(self, store, executor, execute=False, evidence_policy=None, clock=time.time, straggler_capacity=None, tracer=None, vpn_policy=None,
-                 flags=None, straggler_candidate=None):
+                 flags=None, straggler_criteria=None):
         from recovery.vpn_hold import config as vpn_config
         # ADR-55: which straggler criterion a job uses comes from Unleash; no flags = baseline.
         self.flags = flags or Flags()
-        self.straggler_candidate = straggler_candidate
+        self.straggler_criteria = straggler_criteria  # name → thresholds (feature_flags.straggler_criteria)
         self.vpn_policy = vpn_config(vpn_policy)
         self.tracer = tracer
         self.straggler_capacity = straggler_capacity
@@ -222,7 +222,7 @@ class Workflow:
         if fence.get('straggler_migration_count', 0) >= 1:
             return 'straggler_migration_limit'
         facts = event.get('straggler_evidence')
-        rules = straggler_rules(criterion, self.straggler_candidate)
+        rules = straggler_rules(criterion, self.straggler_criteria)
         if (event.get('collector_healthy') is not True
                 or event.get('suggested_action') != 'evacuate_preemptive'
                 or not isinstance(facts, dict)
