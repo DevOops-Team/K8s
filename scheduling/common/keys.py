@@ -36,6 +36,7 @@ ANN_QUOTA_BYPASSES = "devoops/quota-bypasses"  # 대기 시작 시각·새치기
 # --- 잡 라벨 (백엔드가 최초 제출 때 붙임. 세대 = 같은 학습의 몇 번째 실행인지, 원본은 DynamoDB)
 LABEL_JOB_ID = "devoops/job-id"
 LABEL_GENERATION = "devoops/generation"
+LABEL_FF_TEST = "devoops/ff-test"             # 장애 판단 기준 시험 이름 (ADR-55)
 ANN_RECOVERY_ID = "devoops/recovery-id"      # 재제출본에만. = 재배치 요청 spec.requestId = 펜싱 기록 recovery_id
 ANN_TRACEPARENT = "devoops/traceparent"     # W3C 추적 문맥. RR(복구 컨트롤러가 씀)·재제출 JobSet·Pod template(relocator가 씀, GPU-324)
 

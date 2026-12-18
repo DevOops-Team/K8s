@@ -7,6 +7,7 @@ from recovery.evidence import assess, policy_config, whole
 from recovery.policy import is_straggler, plan, native_node_restart
 from recovery.init_failure import decision as init_decision
 from integrations.dynamodb import ExecutionRejected, RecoveryBlocked, RetryLimitReached
+from integrations.feature_flags import BASELINE, STRAGGLER_POLICY, Flags, straggler_rules
 
 TERMINAL = {'RECOVERED', 'REJECTED', 'REVIEW', 'HOLD', 'IGNORED', 'STALE', 'OBSERVED'}
 RELOCATION_ACTIONS = {'RETRY_GROUP': 'restartInPlace',
@@ -36,8 +37,12 @@ def validate_event(event):
 
 
 class Workflow:
-    def __init__(self, store, executor, execute=False, evidence_policy=None, clock=time.time, straggler_capacity=None, tracer=None, vpn_policy=None):
+    def __init__(self, store, executor, execute=False, evidence_policy=None, clock=time.time, straggler_capacity=None, tracer=None, vpn_policy=None,
+                 flags=None, straggler_candidate=None):
         from recovery.vpn_hold import config as vpn_config
+        # ADR-55: which straggler criterion a job uses comes from Unleash; no flags = baseline.
+        self.flags = flags or Flags()
+        self.straggler_candidate = straggler_candidate
         self.vpn_policy = vpn_config(vpn_policy)
         self.tracer = tracer
         self.straggler_capacity = straggler_capacity
@@ -189,7 +194,24 @@ class Workflow:
             return None
         return dict(phase=phase, action=action, generation=generation)
 
-    def straggler_hold_reason(self, event):
+    def straggler_criterion(self, record):
+        """The criterion frozen in this recovery record (ADR-55). Records before ADR-55 are baseline."""
+        criteria = record.get('criteria')
+        return criteria.get(STRAGGLER_POLICY, BASELINE) if isinstance(criteria, dict) else BASELINE
+
+    def freeze_straggler_criterion(self, record, event):
+        """Ask Unleash once per recovery and keep the answer; retries and restarts reuse it."""
+        criteria = record.get('criteria') if isinstance(record.get('criteria'), dict) else {}
+        if STRAGGLER_POLICY in criteria:
+            return record
+        job_id = event.get('job_id')
+        ff_test = self.store.placement(job_id).get('ff_test') if job_id else None
+        criterion = self.flags.criterion(STRAGGLER_POLICY, job_id, ff_test)
+        print(json.dumps(dict(component='recovery', event_id=event['event_id'], job_id=job_id,
+                              flag_key=STRAGGLER_POLICY, criterion=criterion, ff_test=ff_test)), flush=True)
+        return self.store.save(event['event_id'], criteria=dict(criteria, **{STRAGGLER_POLICY: criterion}))
+
+    def straggler_hold_reason(self, event, criterion=BASELINE):
         if not event.get('job_id') or not event.get('generation') or not event.get('node'):
             return 'straggler_identity_unresolved'
         fence = self.store.fencing_record(event['job_id'])
@@ -200,14 +222,15 @@ class Workflow:
         if fence.get('straggler_migration_count', 0) >= 1:
             return 'straggler_migration_limit'
         facts = event.get('straggler_evidence')
+        rules = straggler_rules(criterion, self.straggler_candidate)
         if (event.get('collector_healthy') is not True
                 or event.get('suggested_action') != 'evacuate_preemptive'
                 or not isinstance(facts, dict)
                 or type(facts.get('duration_seconds')) is not int
-                or facts['duration_seconds'] < 180
+                or facts['duration_seconds'] < rules['min_duration_seconds']
                 or facts.get('cause_node') != event['node']
                 or type(facts.get('estimated_gain_seconds')) is not int
-                or facts['estimated_gain_seconds'] <= 0):
+                or facts['estimated_gain_seconds'] < rules['min_gain_seconds']):
             return 'straggler_evidence_incomplete'
         job = self.store.placement(event['job_id'])
         try:
@@ -304,7 +327,8 @@ class Workflow:
         if is_straggler(e):
             if monitoring_hold and state == 'RECEIVED':
                 return record
-            reason = self.straggler_hold_reason(e)
+            record = self.freeze_straggler_criterion(record, e)
+            reason = self.straggler_hold_reason(e, self.straggler_criterion(record))
             if reason:
                 return self.store.save(rid, state='HOLD', action='HOLD', reason=reason)
             action = 'QUARANTINE_AND_RETRY'

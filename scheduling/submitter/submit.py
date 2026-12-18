@@ -142,9 +142,22 @@ def multipart(spec, files, boundary=None):
     return f"multipart/form-data; boundary={b}", length, body()
 
 
-def backend_spec(i, row, prefix, exp_id):
-    return {"name": f"{prefix}-{i:04d}", "strategy": row["strategy"], "gpus": row["gpus"],
+FF_TEST = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")   # JobSet 라벨 값 (ADR-55)
+
+
+def backend_spec(i, row, prefix, exp_id, ff_test=None):
+    spec = {"name": f"{prefix}-{i:04d}", "strategy": row["strategy"], "gpus": row["gpus"],
             "hyperparameters": {"max_steps": row["steps"]}, "exp_id": exp_id}
+    if ff_test:   # 장애 판단 기준 시험 이름 -> Backend가 JobSet 라벨 devoops/ff-test로 단다 (ADR-55)
+        spec["ff_test"] = ff_test
+    return spec
+
+
+def parse_ff_test(value):
+    """--ff-test <시험 이름>: Unleash 플래그의 「시험 라벨」 전략 ffTest 값과 같아야 새 기준을 탄다 (ADR-55)"""
+    if not FF_TEST.match(value):
+        raise argparse.ArgumentTypeError(f"{value!r}: 소문자·숫자·'-' 63자 이하 (예: straggler-v2)")
+    return value
 
 
 def parse_dataset(value):
@@ -161,14 +174,15 @@ def parse_dataset(value):
 class BackendSubmitter:
     """백엔드 POST /api/jobs (multipart). dataset이면 spec.dataset만 (파일 파트 없음), 아니면 spec + inputs 파일"""
 
-    def __init__(self, inputs=None, url=None, timeout=None, dataset=None):
+    def __init__(self, inputs=None, url=None, timeout=None, dataset=None, ff_test=None):
         if (inputs is None) == (dataset is None):
             raise ValueError("inputs와 dataset 중 하나만 줘야 함")
         self.inputs, self.dataset, self.url = inputs, dataset, f"{url or BACKEND_URL}/api/jobs"
+        self.ff_test = ff_test
         self.timeout = BACKEND_TIMEOUT if timeout is None else timeout
 
     def __call__(self, i, row, prefix, exp_id):
-        spec = backend_spec(i, row, prefix, exp_id)
+        spec = backend_spec(i, row, prefix, exp_id, self.ff_test)
         if self.dataset:
             spec, files = {**spec, "dataset": self.dataset}, []
         else:
@@ -189,9 +203,10 @@ class BackendSubmitter:
 class KindSubmitter:
     """kind 전용: 백엔드 대신 1세대 JobSet + 복구 원본·펜싱 기록 ConfigMap (e2e/harness/jobs.py submit과 같은 모양)"""
 
-    def __init__(self, context):
+    def __init__(self, context, ff_test=None):
         from kubernetes import client, config   # 백엔드 모드에서는 필요 없게
         self.client = client
+        self.ff_test = ff_test
         api = config.new_client_from_config(context=context)
         self.co, self.core = client.CustomObjectsApi(api), client.CoreV1Api(api)
 
@@ -205,7 +220,8 @@ class KindSubmitter:
         js = {"apiVersion": "jobset.x-k8s.io/v1alpha2", "kind": "JobSet",
               "metadata": {"name": name, "namespace": "training",
                            "labels": {"kueue.x-k8s.io/queue-name": q, "kueue.x-k8s.io/priority-class": "training",
-                                      "devoops/job-id": job_id, "devoops/generation": "1"},
+                                      "devoops/job-id": job_id, "devoops/generation": "1",
+                                      **({"devoops/ff-test": self.ff_test} if getattr(self, "ff_test", None) else {})},
                            "annotations": {"devoops/strategy": row["strategy"], "devoops/world-size": str(gpus),
                                            "submitter/steps": str(row["steps"]), "devoops/exp-id": exp_id}},
               "spec": {"failurePolicy": {"maxRestarts": 0},
@@ -349,6 +365,8 @@ def main(argv=None):
     b.add_argument("--model-dir", help="잡마다 올릴 Hugging Face 모델 폴더 (config.json 포함)")
     b.add_argument("--data", nargs="+", help="잡마다 올릴 학습 데이터 .jsonl (1개 이상)")
     b.add_argument("--train-py", help="잡마다 올릴 학습 코드 .py")
+    ap.add_argument("--ff-test", type=parse_ff_test, default=None, metavar="NAME",
+                    help="장애 판단 기준 시험 이름. 모든 잡에 라벨 devoops/ff-test=NAME (ADR-55, 예: straggler-v2)")
     g = ap.add_argument_group("실험 기록 (experiment.started payload = experiments 테이블 열)")
     g.add_argument("--exp-id", default=None, help="기본 exp-<prefix>")
     g.add_argument("--name", default=None, help="기본 시나리오 파일 이름")
@@ -372,16 +390,16 @@ def main(argv=None):
                   "checkpoint_every_steps": a.checkpoint_every_steps}
     events = None if a.no_kafka else KafkaEvents()
     if a.kind:
-        submit = KindSubmitter(a.context)
+        submit = KindSubmitter(a.context, a.ff_test)
     elif a.dataset:
         if a.model_dir or a.data or a.train_py:
             ap.error("--dataset이면 --model-dir · --data · --train-py를 주지 않음 (Backend가 파일 파트를 거절)")
-        submit = BackendSubmitter(dataset=a.dataset)
+        submit = BackendSubmitter(dataset=a.dataset, ff_test=a.ff_test)
     else:
         if not (a.model_dir and a.data and a.train_py):
             ap.error("백엔드 제출에는 --dataset 또는 --model-dir · --data · --train-py가 필요함 (--kind면 필요 없음)")
         try:
-            submit = BackendSubmitter(Inputs(a.model_dir, a.data, a.train_py))
+            submit = BackendSubmitter(Inputs(a.model_dir, a.data, a.train_py), ff_test=a.ff_test)
         except ValueError as e:
             ap.error(str(e))
     list_jobsets = None if a.no_wait else jobset_lister(a.context)   # 제출 전에 접속 설정부터 확인

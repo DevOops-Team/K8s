@@ -65,8 +65,11 @@ def _run(config, stop, health, tracer):
                     config=Config(retries={'total_max_attempts': 1}, connect_timeout=5, read_timeout=10))) if execute else None)
     from integrations.relocation import straggler_capacity
     capacity = straggler_capacity(config, execute)
+    from integrations import feature_flags
     workflow = Workflow(store, executor, execute, evidence_policy=config.get('evidence_policy'),
-                        straggler_capacity=capacity, tracer=tracer, vpn_policy=config.get('vpn_hold'))
+                        straggler_capacity=capacity, tracer=tracer, vpn_policy=config.get('vpn_hold'),
+                        flags=feature_flags.create(config.get('feature_flags')),
+                        straggler_candidate=feature_flags.straggler_candidate(config.get('straggler_candidate')))
     watchdog_config = config.get('watchdog', {})
     guard = Watchdog(store, watchdog_config['url'],
                      watchdog_config.get('timeout_seconds', 300),
