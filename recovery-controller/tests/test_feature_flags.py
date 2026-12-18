@@ -9,6 +9,8 @@ from recovery.workflow import Workflow
 from test_workflow import EVENT, MemoryStore, Requests
 
 CANDIDATE_RULES = {'min_duration_seconds': 120, 'min_gain_seconds': 1}
+CRITERIA = feature_flags.straggler_criteria({'straggler_criteria': {
+    CANDIDATE: CANDIDATE_RULES, 'fast': {'min_duration_seconds': 60, 'min_gain_seconds': 1}}})
 
 
 def straggler(duration):
@@ -18,16 +20,21 @@ def straggler(duration):
 
 
 class FakeClient:
-    """Unleash answer per job: candidate for the test label or the listed job IDs."""
-    def __init__(self, jobs=(), tests=('straggler-v2',), error=None):
-        self.jobs, self.tests, self.error, self.calls = set(jobs), set(tests), error, []
+    """Unleash answer per job: the test label or the listed job IDs match a strategy whose variant is
+    ``variant`` (None = a strategy without variants, as flags made before GPU-439)."""
+    def __init__(self, jobs=(), tests=('straggler-v2',), error=None, variant=CANDIDATE):
+        self.jobs, self.tests, self.error, self.variant, self.calls = set(jobs), set(tests), error, variant, []
 
-    def is_enabled(self, key, context, fallback_function=None):
+    def get_variant(self, key, context):
         self.calls.append((key, context))
         if self.error:
             raise self.error
         props = context['properties']
-        return props['ffTest'] in self.tests or props['jobId'] in self.jobs
+        if not (props['ffTest'] in self.tests or props['jobId'] in self.jobs):
+            return {'name': 'disabled', 'enabled': False, 'feature_enabled': False}
+        if self.variant is None:
+            return {'name': 'disabled', 'enabled': False, 'feature_enabled': True}
+        return {'name': self.variant, 'enabled': True, 'feature_enabled': True}
 
 
 class FlagsTests(unittest.TestCase):
@@ -40,6 +47,14 @@ class FlagsTests(unittest.TestCase):
         self.assertEqual(flags.criterion(STRAGGLER_POLICY, 'j1', 'straggler-v2'), CANDIDATE)
         self.assertEqual(flags.criterion(STRAGGLER_POLICY, 'j9'), CANDIDATE)
         self.assertEqual(flags.criterion(STRAGGLER_POLICY, 'j1'), BASELINE)
+
+    def test_variant_name_is_the_criterion(self):
+        self.assertEqual(Flags(FakeClient(variant='fast')).criterion(STRAGGLER_POLICY, 'j1', 'straggler-v2'), 'fast')
+        self.assertEqual(Flags(FakeClient(variant=BASELINE)).criterion(STRAGGLER_POLICY, 'j1', 'straggler-v2'),
+                         BASELINE)
+        self.assertEqual(Flags(FakeClient(variant=None)).criterion(STRAGGLER_POLICY, 'j1', 'straggler-v2'), CANDIDATE)
+        self.assertEqual(Flags(FakeClient(variant='Bad Name!')).criterion(STRAGGLER_POLICY, 'j1', 'straggler-v2'),
+                         BASELINE)
 
     def test_invalid_label_is_not_sent_and_sdk_error_is_baseline(self):
         client = FakeClient(tests={'Bad Label'})
@@ -54,9 +69,18 @@ class FlagsTests(unittest.TestCase):
         for bad in ({'url': 'unleash'}, {'token': 'x'}, {'refresh_seconds': 1}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 feature_flags.config(bad)
-        self.assertIsNone(feature_flags.straggler_candidate(None))
-        with self.assertRaises(ValueError):
-            feature_flags.straggler_candidate({'min_duration_seconds': 0, 'min_gain_seconds': 1})
+        self.assertEqual(feature_flags.straggler_criteria({}), {BASELINE: feature_flags.STRAGGLER_BASELINE})
+        legacy = feature_flags.straggler_criteria({'straggler_candidate': CANDIDATE_RULES})
+        self.assertEqual(legacy[CANDIDATE], CANDIDATE_RULES)
+        self.assertEqual(set(CRITERIA), {BASELINE, CANDIDATE, 'fast'})
+        for bad in ({'straggler_candidate': {'min_duration_seconds': 0, 'min_gain_seconds': 1}},
+                    {'straggler_criteria': {BASELINE: CANDIDATE_RULES}},
+                    {'straggler_criteria': {'Bad Name': CANDIDATE_RULES}},
+                    {'straggler_criteria': {'x': {'min_duration_seconds': 60}}},
+                    {'straggler_criteria': {CANDIDATE: CANDIDATE_RULES}, 'straggler_candidate': CANDIDATE_RULES}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                feature_flags.straggler_criteria(bad)
+        self.assertEqual(feature_flags.straggler_rules('unknown', CRITERIA), feature_flags.STRAGGLER_BASELINE)
 
     def test_missing_url_or_token_disables(self):
         self.assertIsNone(feature_flags.create({'url': 'http://u:4242/api'}, token='').client)
@@ -64,7 +88,7 @@ class FlagsTests(unittest.TestCase):
 
 
 class StragglerCriterionTests(unittest.TestCase):
-    def run_flow(self, duration, client, ff_test=None, candidate=CANDIDATE_RULES):
+    def run_flow(self, duration, client, ff_test=None, criteria=CRITERIA):
         store, requests = MemoryStore(), Requests()
         store.nodes['gpu_count'] = 4
         if ff_test:
@@ -72,7 +96,7 @@ class StragglerCriterionTests(unittest.TestCase):
         capacity = Mock()
         capacity.check.return_value = True
         flow = Workflow(store, requests, execute=True, straggler_capacity=capacity,
-                        flags=Flags(client), straggler_candidate=candidate)
+                        flags=Flags(client), straggler_criteria=criteria)
         signal = straggler(duration)
         flow.accept(signal)
         return flow, store, requests, flow.tick(store.get(signal['event_id']))
@@ -89,8 +113,13 @@ class StragglerCriterionTests(unittest.TestCase):
         self.assertEqual((result['state'], result['reason']), ('HOLD', 'straggler_evidence_incomplete'))
         self.assertEqual(requests.calls, [])
 
+    def test_third_criterion_uses_its_threshold(self):
+        _, _, requests, result = self.run_flow(90, FakeClient(variant='fast'), ff_test='straggler-v2')
+        self.assertEqual(result['criteria'], {STRAGGLER_POLICY: 'fast'})
+        self.assertEqual(result['state'], 'REQUESTED')
+
     def test_candidate_without_configured_thresholds_behaves_as_baseline(self):
-        _, _, _, result = self.run_flow(150, FakeClient(), ff_test='straggler-v2', candidate=None)
+        _, _, _, result = self.run_flow(150, FakeClient(), ff_test='straggler-v2', criteria=None)
         self.assertEqual(result['criteria'], {STRAGGLER_POLICY: CANDIDATE})
         self.assertEqual(result['reason'], 'straggler_evidence_incomplete')
 

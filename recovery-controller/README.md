@@ -215,15 +215,22 @@ relocator 2.0.0은 펜싱 표를 쓰지 않으므로 execute 배포는 `relocati
 | 설정 | `feature_flags: {url, app_name, refresh_seconds}` + env `UNLEASH_API_TOKEN`. 둘 중 하나라도 없으면 모든 판단이 `baseline` |
 | 시험 대상 | `job.submitted` payload `ff_test`(JobSet 라벨 `devoops/ff-test`) → `job#ID.ff_test` → Unleash context `ffTest` |
 | 운영 비율 | Unleash context `jobId` (stickiness). 같은 작업은 항상 같은 기준 |
-| 고정 | 처음 판단할 때 `event#ID.criteria = {flag_key: baseline\|candidate}`로 저장, 재시도 · 재시작 · HOLD 재검토는 저장값을 쓴다 |
+| 고정 | 처음 판단할 때 `event#ID.criteria = {flag_key: 기준 이름}`로 저장, 재시도 · 재시작 · HOLD 재검토는 저장값을 쓴다 |
 | 결과 | `recovery.action` 사건 · payload에 `criteria` |
 | 장애 시 | Unleash 응답 없음 · SDK 오류 · 잘못된 `ff_test` = `baseline` |
 
-현재 플래그:
+기준 여러 개 (GPU-439): 맞은 전략의 variant 이름이 기준 이름이다. Admin 화면에서 고른 기준들이 같은 가중치(1/n)로 들어가고 stickiness는 `jobId`다.
+플래그가 꺼졌거나 어느 전략에도 안 맞으면 `baseline`이다. variant 없는 전략(GPU-439 이전 플래그)이 맞으면 `candidate`다.
+컨트롤러가 모르는 이름은 `baseline` 기준값으로 판단하고 로그를 남긴다(기록에는 받은 이름).
 
-| 키 | baseline | candidate |
-|---|---|---|
-| `recovery.straggler_policy` | 지속 180초 이상 · 예상 이득 > 0초 | `straggler_candidate` 설정값 (없으면 baseline과 같음) |
+현재 플래그 `recovery.straggler_policy`의 기준 (설정 `straggler_criteria: {이름: {min_duration_seconds, min_gain_seconds}}`):
+
+| 기준 | 값 |
+|---|---|
+| `baseline` | 지속 180초 이상 · 예상 이득 > 0초 (코드에 고정) |
+| `candidate` 등 | `straggler_criteria`에 적은 값. 예전 `straggler_candidate`는 `candidate`로 읽는다 |
+
+기준을 추가하려면 이 설정과 Backend 설정 `recovery_criteria`(화면 문구)에 같은 이름을 넣는다.
 
 ## 일반 Pod/Node 재시작과 GPU 이전
 
